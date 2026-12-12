@@ -1009,11 +1009,29 @@ function mdRender(src) {
     // 引用
     if (/^\s{0,3}>/.test(line)) {
       const buf = [];
-      while (i < n && (/^\s{0,3}>/.test(lines[i]) || (buf.length && lines[i].trim()))) {
-        buf.push(lines[i].replace(/^\s{0,3}>\s?/, ""));
+      while (i < n) {
+        const cur = lines[i];
+        if (/^\s{0,3}>/.test(cur)) {
+          buf.push(cur.replace(/^\s{0,3}>\s?/, ""));
+          i++;
+          continue;
+        }
+        if (!cur.trim()) break;
+        // 懒续行只接普通文字：碰到块级语法就断开，否则整篇文档都会被吞进引用
+        if (/^\s{0,3}(#{1,6}\s|`{3,}|~{3,})/.test(cur)) break;
+        if (/^\s*([-*+]|\d+[.)])\s+/.test(cur)) break;
+        if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(cur)) break;
+        if (
+          cur.includes("|") &&
+          i + 1 < n &&
+          /^[\s|:-]*-[\s|:-]*$/.test(lines[i + 1]) &&
+          lines[i + 1].includes("-")
+        )
+          break;
+        buf.push(cur);
         i++;
       }
-      out.push(`<blockquote>${mdInline(buf.join("\n")).replace(/\n/g, "<br>")}</blockquote>`);
+      out.push(`<blockquote>${mdRender(buf.join("\n"))}</blockquote>`);
       continue;
     }
 
@@ -1052,13 +1070,20 @@ function mdRender(src) {
 
     // 段落
     const buf = [];
-    while (
-      i < n &&
-      lines[i].trim() &&
-      !/^\s{0,3}(#{1,6}\s|>|`{3,}|~{3,})/.test(lines[i]) &&
-      !/^\s*([-*+]|\d+[.)])\s+/.test(lines[i]) &&
-      !/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(lines[i])
-    ) {
+    while (i < n && lines[i].trim()) {
+      const cur = lines[i];
+      if (/^\s{0,3}(#{1,6}\s|>|`{3,}|~{3,})/.test(cur)) break;
+      if (/^\s*([-*+]|\d+[.)])\s+/.test(cur)) break;
+      if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(cur)) break;
+      // 表格紧贴在正文后面（中间没有空行）时也要断开，否则整张表被吞进段落
+      if (
+        buf.length &&
+        cur.includes("|") &&
+        i + 1 < n &&
+        /^[\s|:-]*-[\s|:-]*$/.test(lines[i + 1]) &&
+        lines[i + 1].includes("-")
+      )
+        break;
       buf.push(lines[i++]);
     }
     out.push(`<p>${mdInline(buf.join("\n")).replace(/\n/g, "<br>")}</p>`);
