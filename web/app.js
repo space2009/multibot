@@ -858,6 +858,235 @@ $("#input").addEventListener("paste", (e) => {
   uploadFiles(files);
 });
 
+/* ---------------- Markdown 渲染（自写，先转义再拼标签） ---------------- */
+
+const MD_TOKEN = /\u0000(\d+)\u0000/g;
+
+function mdInline(src) {
+  let s = escapeHtml(src);
+  const codes = [];
+  s = s.replace(/`([^`\n]+)`/g, (_, c) => {
+    codes.push(c);
+    return "\u0000" + (codes.length - 1) + "\u0000";
+  });
+  s = s.replace(
+    /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    (_, t, u) => `<a href="${u}" target="_blank" rel="noreferrer">${t}</a>`
+  );
+  s = s.replace(
+    /(^|[\s>（(])(https?:\/\/[^\s<)）]+)/g,
+    (_, lead, u) => `${lead}<a href="${u}" target="_blank" rel="noreferrer">${u}</a>`
+  );
+  s = s.replace(/\*\*\*([^*\n]+)\*\*\*/g, "<strong><em>$1</em></strong>");
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+  s = s.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
+  s = s.replace(MD_TOKEN, (_, i) => "<code>" + (codes[+i] ?? "") + "</code>");
+  return s;
+}
+
+function mdListItem(nd) {
+  let body = nd.text;
+  let check = "";
+  const tm = body.match(/^\[([ xX])\]\s+([\s\S]*)$/);
+  if (tm) {
+    check = `<span class="md-check${tm[1].toLowerCase() === "x" ? " on" : ""}"></span>`;
+    body = tm[2];
+  }
+  let html = check + mdInline(body).replace(/\n/g, "<br>");
+  if (nd.children.length) html += mdNodes(nd.children);
+  return `<li${check ? ' class="md-task"' : ""}>${html}</li>`;
+}
+
+function mdNodes(nodes) {
+  let html = "";
+  let i = 0;
+  while (i < nodes.length) {
+    const ordered = nodes[i].ordered;
+    const group = [];
+    while (i < nodes.length && nodes[i].ordered === ordered) group.push(nodes[i++]);
+    const tag = ordered ? "ol" : "ul";
+    html += `<${tag}>${group.map(mdListItem).join("")}</${tag}>`;
+  }
+  return html;
+}
+
+function mdList(items) {
+  const root = { children: [] };
+  const stack = [{ indent: -1, node: root }];
+  for (const it of items) {
+    while (stack.length > 1 && it.indent <= stack[stack.length - 1].indent) stack.pop();
+    const node = { ordered: it.ordered, text: it.text, children: [] };
+    stack[stack.length - 1].node.children.push(node);
+    stack.push({ indent: it.indent, node });
+  }
+  return mdNodes(root.children);
+}
+
+function mdCells(line) {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|")) s = s.slice(0, -1);
+  return s.split("|").map((c) => c.trim());
+}
+
+function mdRender(src) {
+  const whole = String(src ?? "").trim();
+  const wrapped = whole.match(/^(`{3,}|~{3,})\s*(?:md|markdown)\s*\n([\s\S]*?)\n?\1\s*$/i);
+  if (wrapped) return mdRender(wrapped[2]);
+
+  const lines = whole.replace(/\r\n?/g, "\n").split("\n");
+  const n = lines.length;
+  const out = [];
+  let i = 0;
+
+  while (i < n) {
+    const line = lines[i];
+
+    // 代码块
+    let m = line.match(/^\s{0,3}(`{3,}|~{3,})\s*([\w+#.-]*)\s*$/);
+    if (m) {
+      const fenceCh = m[1][0];
+      const close = new RegExp("^\\s{0,3}" + fenceCh + "{3,}\\s*$");
+      const buf = [];
+      i++;
+      while (i < n && !close.test(lines[i])) buf.push(lines[i++]);
+      i++;
+      out.push(`<pre class="md-code"><code>${escapeHtml(buf.join("\n"))}</code></pre>`);
+      continue;
+    }
+
+    // 分割线
+    if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line)) {
+      out.push("<hr>");
+      i++;
+      continue;
+    }
+
+    // 标题
+    m = line.match(/^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/);
+    if (m) {
+      const lv = Math.min(m[1].length, 4);
+      out.push(`<h${lv}>${mdInline(m[2])}</h${lv}>`);
+      i++;
+      continue;
+    }
+
+    // 表格
+    if (
+      line.includes("|") &&
+      i + 1 < n &&
+      /^[\s|:-]*-[\s|:-]*$/.test(lines[i + 1]) &&
+      lines[i + 1].includes("-")
+    ) {
+      const head = mdCells(line);
+      const aligns = mdCells(lines[i + 1]).map((c) => {
+        const l = c.startsWith(":");
+        const r = c.endsWith(":");
+        return l && r ? "center" : r ? "right" : l ? "left" : "";
+      });
+      i += 2;
+      const rows = [];
+      while (i < n && lines[i].includes("|") && lines[i].trim()) rows.push(mdCells(lines[i++]));
+      const cell = (tag, text, k) =>
+        `<${tag}${aligns[k] ? ` style="text-align:${aligns[k]}"` : ""}>${mdInline(text || "")}</${tag}>`;
+      out.push(
+        `<table><thead><tr>${head.map((c, k) => cell("th", c, k)).join("")}</tr></thead>` +
+          `<tbody>${rows
+            .map((r) => `<tr>${head.map((_, k) => cell("td", r[k], k)).join("")}</tr>`)
+            .join("")}</tbody></table>`
+      );
+      continue;
+    }
+
+    // 引用
+    if (/^\s{0,3}>/.test(line)) {
+      const buf = [];
+      while (i < n && (/^\s{0,3}>/.test(lines[i]) || (buf.length && lines[i].trim()))) {
+        buf.push(lines[i].replace(/^\s{0,3}>\s?/, ""));
+        i++;
+      }
+      out.push(`<blockquote>${mdInline(buf.join("\n")).replace(/\n/g, "<br>")}</blockquote>`);
+      continue;
+    }
+
+    // 列表
+    m = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+    if (m) {
+      const items = [];
+      while (i < n) {
+        const cur = lines[i];
+        const mm = cur.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+        if (mm) {
+          items.push({
+            indent: mm[1].replace(/\t/g, "    ").length,
+            ordered: /\d/.test(mm[2]),
+            text: mm[3],
+          });
+          i++;
+          continue;
+        }
+        if (items.length && cur.trim() && /^\s{2,}/.test(cur)) {
+          items[items.length - 1].text += "\n" + cur.trim();
+          i++;
+          continue;
+        }
+        break;
+      }
+      out.push(mdList(items));
+      continue;
+    }
+
+    // 空行
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+
+    // 段落
+    const buf = [];
+    while (
+      i < n &&
+      lines[i].trim() &&
+      !/^\s{0,3}(#{1,6}\s|>|`{3,}|~{3,})/.test(lines[i]) &&
+      !/^\s*([-*+]|\d+[.)])\s+/.test(lines[i]) &&
+      !/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(lines[i])
+    ) {
+      buf.push(lines[i++]);
+    }
+    out.push(`<p>${mdInline(buf.join("\n")).replace(/\n/g, "<br>")}</p>`);
+  }
+
+  return out.join("");
+}
+
+let mdQueue = new Set();
+let mdFrame = 0;
+
+function paintMd(el) {
+  el.innerHTML = mdRender(el._raw || "");
+}
+
+function setMd(el, raw) {
+  el._raw = raw || "";
+  paintMd(el);
+}
+
+function streamMd(el, chunk) {
+  el._raw = (el._raw || "") + chunk;
+  mdQueue.add(el);
+  if (!mdFrame) {
+    mdFrame = requestAnimationFrame(() => {
+      mdFrame = 0;
+      mdQueue.forEach((node) => {
+        if (node.isConnected) paintMd(node);
+      });
+      mdQueue.clear();
+      scrollBottom();
+    });
+  }
+}
+
 /* ---------------- 会话 ---------------- */
 
 function addMessage(role, text, atts) {
@@ -885,7 +1114,7 @@ function addMessage(role, text, atts) {
 
     textEl = document.createElement("div");
     textEl.className = "msg-text";
-    textEl.textContent = text || "";
+    setMd(textEl, text || "");
 
     body.append(name, textEl);
     if (atts && atts.length) body.append(buildAttachmentPreview(atts));
@@ -989,8 +1218,7 @@ function handleEvent(ev) {
     case "delta": {
       hideStatus();
       if (!liveBubble) liveBubble = addMessage("assistant", "");
-      liveBubble.textContent += ev.text || "";
-      scrollBottom();
+      streamMd(liveBubble, ev.text || "");
       break;
     }
     case "tool": {
@@ -1016,8 +1244,9 @@ function handleEvent(ev) {
     }
     case "done": {
       hideStatus();
-      if (liveBubble && !liveBubble.textContent.trim() && ev.text) {
-        liveBubble.textContent = ev.text;
+      if (liveBubble && !(liveBubble._raw || "").trim() && ev.text) {
+        setMd(liveBubble, ev.text);
+        scrollBottom();
       }
       liveBubble = null;
       scrollBottom();

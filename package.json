@@ -1,7 +1,7 @@
 {
   "name": "multibot",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "多 Bot 协作系统 · 桌面壳",
   "scripts": {
     "backend": "powershell -NoProfile -ExecutionPolicy Bypass -File packaging/build-backend.ps1",
