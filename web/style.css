@@ -43,8 +43,8 @@
   --danger: #A85448;
   --danger-soft: rgba(168, 84, 72, .10);
 
-  --glass-bg: rgba(251, 250, 248, .72);
-  --glass-hi: rgba(255, 255, 255, .9);
+  --glass-bg: rgba(253, 252, 250, .58);
+  --glass-hi: rgba(255, 255, 255, .96);
 
   --sh-1: 0 1px 2px rgba(28, 26, 22, .06), 0 4px 12px rgba(28, 26, 22, .05);
   --sh-2: 0 2px 6px rgba(28, 26, 22, .07), 0 14px 36px rgba(28, 26, 22, .10);
@@ -153,14 +153,37 @@ body::after {
 .main::before {
   content: ""; position: absolute; inset: 0; pointer-events: none;
   background:
-    radial-gradient(760px 520px at 14% 0%, rgba(212, 205, 190, .40), transparent 68%),
-    radial-gradient(680px 460px at 96% 100%, rgba(198, 203, 196, .30), transparent 70%);
+    radial-gradient(880px 620px at 8% -6%, rgba(206, 197, 178, .62), transparent 66%),
+    radial-gradient(720px 520px at 102% 8%, rgba(196, 204, 199, .46), transparent 68%),
+    radial-gradient(760px 560px at 88% 108%, rgba(210, 200, 186, .52), transparent 70%);
   z-index: 0;
 }
 [data-theme="dark"] .main::before {
   background:
-    radial-gradient(760px 520px at 14% 0%, rgba(62, 58, 50, .45), transparent 68%),
-    radial-gradient(680px 460px at 96% 100%, rgba(44, 52, 50, .40), transparent 70%);
+    radial-gradient(880px 620px at 8% -6%, rgba(74, 68, 56, .55), transparent 66%),
+    radial-gradient(720px 520px at 102% 8%, rgba(48, 60, 58, .48), transparent 68%),
+    radial-gradient(760px 560px at 88% 108%, rgba(66, 60, 52, .5), transparent 70%);
+}
+/* 底部环境光：给液态玻璃提供可折射的内容 */
+.main::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 66%;
+  pointer-events: none; z-index: 0;
+  background:
+    radial-gradient(460px 270px at 22% 100%, rgba(138, 152, 170, .72), transparent 70%),
+    radial-gradient(400px 240px at 72% 92%, rgba(202, 164, 132, .66), transparent 72%),
+    radial-gradient(340px 220px at 48% 108%, rgba(166, 190, 176, .6), transparent 74%);
+  filter: blur(30px) saturate(1.15);
+  animation: ambient 26s var(--e-io) infinite alternate;
+}
+[data-theme="dark"] .main::after {
+  background:
+    radial-gradient(420px 250px at 24% 98%, rgba(58, 74, 92, .6), transparent 72%),
+    radial-gradient(360px 220px at 74% 90%, rgba(96, 74, 56, .55), transparent 74%),
+    radial-gradient(320px 210px at 50% 106%, rgba(52, 68, 64, .55), transparent 76%);
+}
+@keyframes ambient {
+  from { transform: translate3d(-1.5%, 1%, 0) scale(1); }
+  to   { transform: translate3d(2%, -1.5%, 0) scale(1.08); }
 }
 
 /* ---------------- 侧栏 ---------------- */
@@ -230,7 +253,7 @@ body::after {
 }
 .bot:hover { background: rgba(28, 26, 22, .04); }
 [data-theme="dark"] .bot:hover { background: rgba(255, 255, 255, .045); }
-.bot:active { transform: scale(.985); transition-duration: var(--d-press); }
+.bot:active { transform: scale(.972); transition-duration: var(--d-press); }
 .bot.active { background: var(--raised); box-shadow: var(--sh-1); }
 [data-theme="dark"] .bot.active { box-shadow: 0 1px 2px rgba(0, 0, 0, .4); }
 
@@ -271,7 +294,7 @@ body::after {
 [data-theme="dark"] .bot-more:hover { background: rgba(255, 255, 255, .09); }
 .bot-more:active { transform: scale(.86); transition-duration: var(--d-press); }
 
-@keyframes botIn { from { opacity: 0; transform: translateY(-6px) scale(.97); } to { opacity: 1; transform: none; } }
+@keyframes botIn { from { transform: translateY(-6px) scale(.97); } to { transform: none; } }
 
 .side-foot {
   flex: 0 0 auto;
@@ -390,12 +413,12 @@ body::after {
 }
 .messages::-webkit-scrollbar-track { background: transparent; }
 
-@keyframes msgIn { from { opacity: 0; transform: translateY(9px); } to { opacity: 1; transform: none; } }
+@keyframes msgIn { from { transform: translateY(9px); } to { transform: none; } }
 
 .msg {
   display: flex; align-items: flex-start; gap: 11px;
   max-width: 720px;
-  animation: msgIn .5s var(--e-out) both;
+  animation: msgIn .5s var(--e-out);
 }
 .msg.me { align-self: flex-end; justify-content: flex-end; max-width: 620px; }
 
@@ -484,7 +507,7 @@ body::after {
   position: absolute; inset: 0;
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px;
   color: var(--ink-3); font-size: 12.8px;
-  animation: msgIn .5s var(--e-out) both;
+  animation: msgIn .5s var(--e-out);
   pointer-events: none;
 }
 .empty svg { opacity: .42 }
@@ -495,7 +518,7 @@ body::after {
   display: inline-flex; align-items: center; gap: 7px;
   margin-left: 41px;
   color: var(--ink-3); font-size: 12px;
-  animation: msgIn .4s var(--e-out) both;
+  animation: msgIn .4s var(--e-out);
 }
 .status::before {
   content: ""; width: 6px; height: 6px; border-radius: 50%;
@@ -511,7 +534,7 @@ body::after {
   max-width: 620px;
   padding: 7px 11px; border-radius: 9px;
   background: var(--surface); border: 1px solid var(--line);
-  animation: msgIn .42s var(--e-out) both;
+  animation: msgIn .42s var(--e-out);
   transition: transform var(--d-spring) var(--e-spring),
     border-color 200ms var(--e-io), background-color 200ms var(--e-io);
 }
@@ -537,7 +560,7 @@ body::after {
   padding: 8px 11px;
   font-size: 12.5px;
   white-space: pre-wrap;
-  animation: msgIn .4s var(--e-out) both;
+  animation: msgIn .4s var(--e-out);
 }
 
 /* ---------------- 输入区（玻璃，背后有滚动内容） ---------------- */
@@ -568,13 +591,14 @@ body::after {
 .glass {
   position: relative;
   background: var(--glass-bg);
-  -webkit-backdrop-filter: blur(24px) saturate(135%);
-  backdrop-filter: blur(24px) saturate(135%);
+  -webkit-backdrop-filter: blur(30px) saturate(160%);
+  backdrop-filter: blur(30px) saturate(160%);
   box-shadow:
     inset 0 1px 0 var(--glass-hi),
-    inset 0 -1px 0 rgba(28, 26, 22, .035),
-    0 1px 2px rgba(28, 26, 22, .05),
-    0 14px 34px rgba(28, 26, 22, .09);
+    inset 0 -1px 0 rgba(28, 26, 22, .045),
+    inset 0 14px 28px -22px rgba(255, 255, 255, .9),
+    0 1px 2px rgba(28, 26, 22, .06),
+    0 18px 40px rgba(28, 26, 22, .12);
 }
 [data-theme="dark"] .glass {
   box-shadow:
@@ -653,7 +677,7 @@ body::after {
 .chip:hover { background: rgba(28, 26, 22, .045); border-color: var(--line-2); color: var(--ink); }
 [data-theme="dark"] .chip:hover { background: rgba(255, 255, 255, .07); }
 .chip:active {
-  transform: scale(.955); border-radius: 10px;
+  transform: scale(.93); border-radius: 10px;
   transition: transform var(--d-press) var(--e-out), border-radius 90ms var(--e-out),
     background-color 120ms var(--e-io), border-color 120ms var(--e-io), color 120ms var(--e-io);
 }
@@ -707,7 +731,7 @@ body::after {
   border: 1px solid var(--line-2);
   border-radius: 8px;
   font-size: 11.5px; color: var(--ink-2);
-  animation: chipPop .44s var(--e-spring) both;
+  animation: chipPop .44s var(--e-spring);
 }
 .attach-chip img { width: 24px; height: 24px; object-fit: cover; border-radius: 5px; }
 
@@ -757,7 +781,7 @@ body::after {
 .btn:hover { background: rgba(28, 26, 22, .045); border-color: var(--ink-3); }
 [data-theme="dark"] .btn:hover { background: rgba(255, 255, 255, .06); }
 .btn:active {
-  transform: scale(.955); border-radius: 10px;
+  transform: scale(.93); border-radius: 10px;
   transition: transform var(--d-press) var(--e-out), border-radius 90ms var(--e-out),
     background-color 120ms var(--e-io), border-color 120ms var(--e-io), color 120ms var(--e-io);
 }
@@ -809,7 +833,7 @@ body::after {
 .pop-item .kbd { margin-left: auto; font-size: 10.5px; color: var(--ink-3); letter-spacing: .4px; }
 .pop-item:hover { background: var(--accent-soft); }
 .pop-item:hover svg { color: var(--ink-2); }
-.pop-item:active { transform: scale(.985); transition-duration: var(--d-press); }
+.pop-item:active { transform: scale(.972); transition-duration: var(--d-press); }
 .pop-item.danger { color: var(--danger); }
 .pop-item.danger svg { color: var(--danger); }
 .pop-item.danger:hover { background: var(--danger-soft); }
@@ -834,7 +858,7 @@ body::after {
 }
 .opt:hover { background: rgba(28, 26, 22, .045); }
 [data-theme="dark"] .opt:hover { background: rgba(255, 255, 255, .06); }
-.opt:active { transform: scale(.985); transition-duration: var(--d-press); }
+.opt:active { transform: scale(.972); transition-duration: var(--d-press); }
 .opt-txt { flex: 1; min-width: 0; }
 .opt-n {
   font-size: 12.5px; color: var(--ink); font-weight: 500;
@@ -849,7 +873,7 @@ body::after {
 .opt.on .radio { border-color: var(--accent); background: var(--accent); }
 .opt.on .radio::after {
   content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--accent-ink);
-  animation: tickIn .42s var(--e-spring) both;
+  animation: tickIn .42s var(--e-spring);
 }
 .opt.on .opt-n { font-weight: 600; }
 
@@ -896,14 +920,14 @@ dialog.editor::backdrop {
 }
 [data-theme="dark"] dialog.editor::backdrop { background: rgba(0, 0, 0, .5); }
 
-dialog.editor[open] { animation: modalIn var(--d-spring) var(--e-spring) both; }
-dialog.editor[open]::backdrop { animation: fadeIn 200ms var(--e-out) both; }
+dialog.editor[open] { animation: modalIn var(--d-spring) var(--e-spring); }
+dialog.editor[open]::backdrop { animation: fadeIn 200ms var(--e-out); }
 dialog.editor.closing { animation: modalOut 180ms var(--e-out) both; }
 dialog.editor.closing::backdrop { animation: fadeOut 180ms var(--e-out) both; }
 
 @keyframes modalIn {
-  from { opacity: 0; transform: translate(-50%, -50%) scale(.955) translateY(10px); }
-  to   { opacity: 1; transform: translate(-50%, -50%); }
+  from { transform: translate(-50%, -50%) scale(.955) translateY(10px); }
+  to   { transform: translate(-50%, -50%); }
 }
 @keyframes modalOut {
   from { opacity: 1; transform: translate(-50%, -50%); }
@@ -1048,7 +1072,7 @@ select {
   border-radius: 10px;
   background: var(--surface);
   overflow: hidden;
-  animation: msgIn .42s var(--e-out) both;
+  animation: msgIn .42s var(--e-out);
   transition: border-color 200ms var(--e-io), box-shadow var(--d-spring) var(--e-spring);
 }
 .task-card:hover { border-color: var(--line-2); box-shadow: var(--sh-1); }

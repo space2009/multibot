@@ -40,7 +40,14 @@ function springCurve(k, c, dur, n) {
       x += v * dt / sub;
     }
   }
-  return "linear(" + out.map((p) => +p.toFixed(4)).join(",") + ")";
+  // 末点钉到 1：否则过渡结束瞬间会从 1.01x 弹回位，看得见一下「顿」
+  out[out.length - 1] = 1;
+  const seg = 100 / n;
+  return (
+    "linear(" +
+    out.map((p, i) => `${+p.toFixed(4)} ${+(i * seg).toFixed(2)}%`).join(",") +
+    ")"
+  );
 }
 try {
   document.documentElement.style.setProperty("--e-spring", springCurve(190, 21, 460, 44));
@@ -1188,7 +1195,16 @@ function setRunning(on) {
 }
 
 let statusEl = null;
+let statusTimer = 0;
+let statusBase = "";
+let statusAt = 0;
 let liveBubble = null; // 本轮正在写的那条回答：靠变量记住，不靠 DOM 选择器猜
+
+function paintStatus() {
+  if (!statusEl) return;
+  const sec = Math.floor((Date.now() - statusAt) / 1000);
+  statusEl.textContent = sec >= 2 ? `${statusBase} · ${sec}s` : statusBase;
+}
 
 function showStatus(text) {
   if (!statusEl) {
@@ -1196,11 +1212,21 @@ function showStatus(text) {
     statusEl.className = "status";
     $("#messages").append(statusEl);
   }
-  statusEl.textContent = text;
+  if (statusBase !== text) {
+    statusBase = text;
+    statusAt = Date.now();
+  }
+  paintStatus();
+  if (!statusTimer) statusTimer = setInterval(paintStatus, 1000);
   scrollBottom();
 }
 
 function hideStatus() {
+  if (statusTimer) {
+    clearInterval(statusTimer);
+    statusTimer = 0;
+  }
+  statusBase = "";
   if (statusEl) statusEl.remove();
   statusEl = null;
 }
@@ -1282,6 +1308,7 @@ async function send() {
   renderAttachments();
   setRunning(true);
   $("#hint").textContent = "";
+  showStatus(`正在启动 ${bot.cliId}`);
 
   const controller = new AbortController();
   state.streamAbort = controller;
@@ -2203,10 +2230,14 @@ window.addEventListener("hashchange", () => {
   syncChips();
   syncSend();
   autoGrow();
-  await loadClis();
+  showVersion();
+  // Bot 列表不等 CLI 探测：探测本机十几个 CLI 要几秒，等它首屏就白着。
+  const clis = loadClis();
   await loadBots();
   if (!state.bots.length) renderHead();
-  showVersion();
+  await clis;
+  renderBots();
+  renderHead();
 })();
 
 /* 版本号 + 更新按钮都由桌面壳提供；浏览器里打开时整行收起来，不留空白条 */

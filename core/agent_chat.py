@@ -1344,6 +1344,9 @@ class AgentChatService:
         args = _wrap_for_windows(args)
         started = time.monotonic()
 
+        # 先给前端一条回执：CLI 冷启动 + 模型首字要好几秒，什么都不发会像卡死。
+        yield {"type": "status", "phase": "spawn", "text": f"正在启动 {cli_id}"}
+
         try:
             proc = subprocess.Popen(
                 args,
