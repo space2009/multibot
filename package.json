@@ -7,7 +7,8 @@
     "backend": "powershell -NoProfile -ExecutionPolicy Bypass -File packaging/build-backend.ps1",
     "icon": "powershell -NoProfile -ExecutionPolicy Bypass -File packaging/make-icon.ps1",
     "dev": "tauri dev",
-    "build": "tauri build"
+    "build": "tauri build",
+    "tauri": "tauri"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2"
