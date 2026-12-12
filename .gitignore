@@ -10,3 +10,5 @@ src-tauri/.keys/
 发布/
 *.log
 .cargo/
+.preview-data/
+.workbuddy/
