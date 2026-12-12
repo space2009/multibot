@@ -1,0 +1,15 @@
+{
+  "name": "multibot",
+  "private": true,
+  "version": "0.3.0",
+  "description": "多 Bot 协作系统 · 桌面壳",
+  "scripts": {
+    "backend": "powershell -NoProfile -ExecutionPolicy Bypass -File packaging/build-backend.ps1",
+    "icon": "powershell -NoProfile -ExecutionPolicy Bypass -File packaging/make-icon.ps1",
+    "dev": "tauri dev",
+    "build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

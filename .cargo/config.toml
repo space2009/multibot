@@ -1,0 +1,9 @@
+# 国内直连 crates.io 索引经常卡住，走 rsproxy 镜像；只作用于本项目的编译。
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+
+[net]
+git-fetch-with-cli = true

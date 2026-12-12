@@ -1,0 +1,1 @@
+{"main-default":{"identifier":"main-default","description":"主窗口权限。页面由本地后端提供（http://127.0.0.1:8790），属于远程来源，命令需逐条放行。","remote":{"urls":["http://127.0.0.1:8790","http://127.0.0.1:8790/*"]},"local":true,"windows":["main"],"permissions":["core:default","allow-app-info","allow-check-update","allow-download-update","allow-install-update"]}}

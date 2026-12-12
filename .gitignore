@@ -1,0 +1,11 @@
+data/
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+build/
+dist/
+src-tauri/target/
+src-tauri/.keys/
+发布/
+*.log

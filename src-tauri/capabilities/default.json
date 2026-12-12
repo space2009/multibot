@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/remote-schema.json",
+  "identifier": "main-default",
+  "description": "主窗口权限。页面由本地后端提供（http://127.0.0.1:8790），属于远程来源，命令需逐条放行。",
+  "windows": ["main"],
+  "remote": {
+    "urls": ["http://127.0.0.1:8790", "http://127.0.0.1:8790/*"]
+  },
+  "permissions": [
+    "core:default",
+    "allow-app-info",
+    "allow-check-update",
+    "allow-download-update",
+    "allow-install-update"
+  ]
+}

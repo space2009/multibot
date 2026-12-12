@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>多 Bot 协作系统</title>
+<link rel="stylesheet" href="/web/style.css" />
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span>多 Bot 协作</span>
+    </div>
+
+    <div class="side-head">
+      <span>Bots</span>
+      <button id="btnNew" class="btn ghost" title="新建 Bot">+ 新建</button>
+    </div>
+
+    <ul id="botList" class="bot-list"></ul>
+
+    <div class="side-foot">
+      <span id="cliSummary">CLI 探测中…</span>
+      <button id="btnRescan" class="btn tiny ghost">重扫</button>
+      <button id="btnCliPanel" class="btn tiny ghost">管理</button>
+    </div>
+
+    <div class="side-foot side-foot-update">
+      <span id="appVersion" class="ver"></span>
+      <button id="btnUpdate" class="btn tiny ghost" hidden>检查更新</button>
+    </div>
+  </aside>
+
+  <main class="chat">
+    <header class="chat-head">
+      <div class="tabs">
+        <button class="tab active" data-tab="chat">对话</button>
+        <button class="tab" data-tab="tasks">任务<span id="taskBadge" class="tab-badge" hidden></span></button>
+      </div>
+      <div class="who">
+        <div class="who-name" id="whoName">未选择 Bot</div>
+        <div class="who-role" id="whoRole"></div>
+      </div>
+      <div class="head-tools">
+        <label class="field inline">
+          <span>模型</span>
+          <select id="selModel"><option value="">跟随 CLI 默认</option></select>
+        </label>
+        <label class="field inline" id="customModelWrap" hidden>
+          <span>模型名</span>
+          <input id="customModel" placeholder="自己填一个模型 id" />
+        </label>
+        <label class="field inline">
+          <span>强度</span>
+          <select id="selEffort"><option value="">默认</option></select>
+        </label>
+        <label class="field inline">
+          <span>档位</span>
+          <select id="selLevel">
+            <option value="read">只读</option>
+            <option value="act">执行</option>
+          </select>
+        </label>
+        <button id="btnEdit" class="btn ghost">配置</button>
+        <button id="btnClear" class="btn ghost">清空</button>
+        <button id="btnStop" class="btn danger" hidden>中断</button>
+      </div>
+      <div class="task-tools" hidden>
+        <button id="btnNewTask" class="btn primary">+ 新任务</button>
+        <button id="btnTaskRefresh" class="btn ghost">刷新</button>
+      </div>
+    </header>
+
+    <div id="chatPane" class="pane">
+      <div id="messages" class="messages">
+        <div class="empty" id="emptyHint">左侧选一个 Bot，右侧直接说话。</div>
+      </div>
+
+      <form id="composer" class="composer">
+        <textarea id="input" rows="3" placeholder="给这个 Bot 说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <div class="composer-bar">
+          <span id="hint" class="hint"></span>
+          <button type="submit" id="btnSend" class="btn primary">发送</button>
+        </div>
+      </form>
+    </div>
+
+    <div id="taskPane" class="pane" hidden>
+      <div class="task-bar">
+        <span class="task-counts" id="taskCounts"></span>
+        <span class="hint">任务由 Bot 在后台执行；派了子任务会显示「等子任务 / 待汇总」，子任务齐了自动汇总，跑完进「待复核」。</span>
+      </div>
+      <div id="taskList" class="task-list">
+        <div class="empty">还没有任务。点右上角「+ 新任务」派一件活出去。</div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<dialog id="taskEditor" class="editor">
+  <form id="taskForm" method="dialog">
+    <h2>新任务</h2>
+    <label class="field">
+      <span>交给谁</span>
+      <select name="botId" id="taskBot"></select>
+    </label>
+    <label class="field">
+      <span>标题</span>
+      <input name="title" required maxlength="80" placeholder="一句话说清要什么，例如：写上线回滚检查" />
+    </label>
+    <label class="field">
+      <span>目标（会原样进它的 prompt）</span>
+      <textarea name="goal" rows="5" required maxlength="4000"
+        placeholder="要什么结果、按什么标准算完成、有什么约束"></textarea>
+    </label>
+    <label class="field">
+      <span>工作区（可空；填 git 仓库路径就开隔离目录给它改代码）</span>
+      <input name="workspace" maxlength="260" placeholder="例如 E:/myworkspace/交易系统" />
+    </label>
+    <label class="check">
+      <input type="checkbox" name="autoRun" checked />
+      <span>保存后立刻开跑</span>
+    </label>
+    <p class="note" id="taskNote"></p>
+    <div class="editor-actions">
+      <span class="spacer"></span>
+      <button type="button" id="btnTaskCancel" class="btn ghost">取消</button>
+      <button type="submit" class="btn primary">派出去</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="editor" class="editor">
+  <form id="editorForm" method="dialog">
+    <h2 id="editorTitle">新建 Bot</h2>
+
+    <label class="field">
+      <span>名称</span>
+      <input name="name" required maxlength="40" placeholder="例如：架构师" />
+    </label>
+
+    <label class="field">
+      <span>角色 / 人格（写进它的 SOUL.md）</span>
+      <textarea name="task" rows="5" maxlength="2000"
+        placeholder="你是一个……：负责……，只做……"></textarea>
+    </label>
+
+    <div class="grid2">
+      <label class="field">
+        <span>驱动它的 CLI</span>
+        <select name="cliId" id="edCli"></select>
+      </label>
+      <label class="field">
+        <span>授权档位</span>
+        <select name="level">
+          <option value="read">只读（只看不动）</option>
+          <option value="act">执行（可写可跑）</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="grid2">
+      <label class="field">
+        <span>默认模型（可空 = 跟随 CLI）</span>
+        <input name="defaultModel" id="edModel" list="modelList" placeholder="留空即跟随 CLI 默认" />
+      </label>
+      <label class="field">
+        <span>默认强度</span>
+        <select name="defaultEffort" id="edEffort"></select>
+      </label>
+    </div>
+
+    <label class="check">
+      <input type="checkbox" name="enabled" checked />
+      <span>启用</span>
+    </label>
+
+    <p class="note" id="editorNote"></p>
+
+    <div class="editor-actions">
+      <button type="button" id="btnDelete" class="btn danger ghost">删除</button>
+      <span class="spacer"></span>
+      <button type="button" id="btnCancel" class="btn ghost">取消</button>
+      <button type="submit" id="btnSave" class="btn primary">保存</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="cliPanel" class="editor cli-panel">
+  <h2>CLI 管理</h2>
+  <p class="note" id="cliPanelNote">正在读取本机 CLI…</p>
+  <div class="cli-rows" id="cliRows"></div>
+  <section class="install-log" id="installLog" hidden>
+    <div class="install-log-head">
+      <span id="installLogTitle">安装日志</span>
+      <button type="button" id="btnInstallHide" class="btn tiny ghost">收起</button>
+    </div>
+    <pre id="installLogBody"></pre>
+  </section>
+  <div class="editor-actions">
+    <button type="button" id="btnCliRescan" class="btn ghost">重新检测</button>
+    <span class="spacer"></span>
+    <button type="button" id="btnCliPanelClose" class="btn">关闭</button>
+  </div>
+</dialog>
+
+<datalist id="modelList"></datalist>
+<script src="/web/app.js"></script>
+<script src="/web/update.js"></script>
+</body>
+</html>

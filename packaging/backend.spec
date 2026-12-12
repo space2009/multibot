@@ -1,0 +1,85 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""把多 bot 协作系统后端打成一个 onedir 目录（Tauri 的 sidecar）。
+
+用法（**必须在项目根执行**）：
+    py -3.12 -m PyInstaller packaging/backend.spec --noconfirm --clean
+
+产物：dist/multibot-backend/multibot-backend.exe + _internal/
+不用 onefile：每次启动要解压几十 MB 到 temp，慢且容易被杀软盯上。
+"""
+
+from pathlib import Path
+
+# PyInstaller 执行 spec 时不注入 __file__，SPECPATH 在不同版本语义也不一致，
+# 所以认工作目录：构建脚本保证先 cd 到项目根。
+ROOT = Path.cwd()
+if not (ROOT / "app.py").is_file():
+    raise SystemExit(f"请在项目根执行（当前 {ROOT} 里没有 app.py）")
+
+# uvicorn 用字符串名动态导入 loop / protocol 实现，静态分析看不到，必须显式列。
+HIDDEN = [
+    "uvicorn.logging",
+    "uvicorn.loops",
+    "uvicorn.loops.auto",
+    "uvicorn.loops.asyncio",
+    "uvicorn.loops.uvloop",
+    "uvicorn.protocols",
+    "uvicorn.protocols.http",
+    "uvicorn.protocols.http.auto",
+    "uvicorn.protocols.http.h11_impl",
+    "uvicorn.protocols.http.httptools_impl",
+    "uvicorn.protocols.websockets",
+    "uvicorn.protocols.websockets.auto",
+    "uvicorn.protocols.websockets.websockets_impl",
+    "uvicorn.protocols.websockets.wsproto_impl",
+    "uvicorn.lifespan",
+    "uvicorn.lifespan.on",
+    "uvicorn.lifespan.off",
+]
+
+a = Analysis(
+    [str(ROOT / "app.py")],
+    pathex=[str(ROOT)],
+    binaries=[],
+    datas=[
+        (str(ROOT / "web"), "web"),
+        # 建表语句是 .sql 文件，不带上就是空库，启动时 recover() 直接报 no such table
+        (str(ROOT / "core" / "migrations"), "core/migrations"),
+    ],
+    hiddenimports=HIDDEN,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=["tkinter", "unittest", "pydoc", "doctest"],
+    noarchive=False,
+)
+
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="multibot-backend",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,  # UPX 压缩会显著提高杀软误报，别开
+    console=False,  # 无控制台窗口：它是被壳拉起来的后台服务
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name="multibot-backend",
+)
