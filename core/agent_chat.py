@@ -398,6 +398,24 @@ def _adapter_args(
         if model:
             args += ["--model", model]
         return args + effort_argv + [prompt]
+    if cli_id == "kiro":
+        # kiro-cli 的第一个位置参数是子命令，直接把 prompt 塞进去会被当成子命令名，
+        # 报 `unrecognized subcommand '# 助手5'`（prompt 首行是 Markdown 标题）。
+        # 非交互形态是 `chat --no-interactive`；prompt 走 stdin（见 _prompt_via_stdin）。
+        # --trust-all-tools：非交互下没人能点确认；--trust-workspace：跳过工作区信任询问。
+        args = [path, "chat", "--no-interactive", "--trust-all-tools", "--trust-workspace"]
+        if model:
+            args += ["--model", model]
+        return args + effort_argv
+    if cli_id in {"kilo", "kilocode"}:
+        # kilo 是 opencode 的分叉：一次性任务必须走 `run` 子命令，裸 `kilo [project]`
+        # 会把第一个位置参数当工作目录，于是报
+        # `Failed to change directory to ...\助手4-2c4844\# 助手4`。
+        # --auto：非交互下自动批准未被显式拒绝的权限。
+        args = [path, "run", "--auto"]
+        if model:
+            args += ["--model", model]
+        return args + effort_argv
     if cli_id == "aider":
         args = [path, "--message", prompt, "--no-auto-commits", "--yes-always"]
         if model:
@@ -410,7 +428,13 @@ def _adapter_args(
 
 def _prompt_via_stdin(cli_id: str) -> bool:
     """prompt 走 stdin 的 CLI：argv 传多行上下文在 Windows 上会被 cmd.exe 拆坏。"""
-    return cli_id in {"claude", "codebuddy", "doubao"}
+    return cli_id in {"claude", "codebuddy", "doubao", "kiro", "kilo", "kilocode"}
+
+
+# 逐行吐纯文本的 CLI，换行被 splitlines 吃掉后要补回去，否则整篇 Markdown 会被
+# 压成一行（标题、列表、表格全糊成一段，前端渲染不出来）。只有按 JSON 事件流
+# 输出的这几家自带换行，不能补，否则每行多一个空行。
+_JSON_LINE_CLIS = {"claude", "codex"}
 
 
 def _wrap_for_windows(args: list[str]) -> list[str]:
@@ -1135,6 +1159,13 @@ class AgentChatService:
         events: list[dict[str, Any]] = []
         text = line.strip()
         if not text:
+            # 纯文本逐行输出的 CLI：空行本身是正文（段落分隔、代码块里的空行），
+            # strip 掉就等于把两段黏成一段，Markdown 结构跟着塌。
+            if not plain_lines:
+                return events
+            st.chunks.append("\n")
+            if not st.suppressed:
+                events.append({"type": "delta", "text": "\n"})
             return events
         if _is_cli_diagnostic(text):
             # 模型名诊断只记录一次，不进正文、不影响成败判定。
@@ -1447,10 +1478,10 @@ class AgentChatService:
                         break
                     line = buf[:index]
                     buf = buf[index + 1:]
-                    for event in self._consume_line(line, st, plain_lines=(cli_id == "doubao")):
+                    for event in self._consume_line(line, st, plain_lines=(cli_id not in _JSON_LINE_CLIS)):
                         yield event
             if buf.strip():
-                for event in self._consume_line(buf, st, plain_lines=(cli_id == "doubao")):
+                for event in self._consume_line(buf, st, plain_lines=(cli_id not in _JSON_LINE_CLIS)):
                     yield event
             # 收尾前给 stderr 线程一个排空窗口：诊断行可能晚于 stdout EOF 到达，
             # 不等它就会把「只有诊断」的失败误判成「CLI 没有输出」。
