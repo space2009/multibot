@@ -959,7 +959,9 @@ function mdRender(src) {
       i++;
       while (i < n && !close.test(lines[i])) buf.push(lines[i++]);
       i++;
-      out.push(`<pre class="md-code"><code>${escapeHtml(buf.join("\n"))}</code></pre>`);
+      const lang = (m[2] || "").toLowerCase();
+      const cls = lang ? ` class="language-${lang}"` : "";
+      out.push(`<pre class="md-code"><code${cls}>${escapeHtml(buf.join("\n"))}</code></pre>`);
       continue;
     }
 
@@ -1097,6 +1099,23 @@ let mdFrame = 0;
 
 function paintMd(el) {
   el.innerHTML = mdRender(el._raw || "");
+  highlightIn(el);
+}
+
+/* 代码块上色：highlight.js 本地内置，离线可用 */
+function highlightIn(root) {
+  if (typeof hljs === "undefined") return;
+  const blocks = root.querySelectorAll("pre.md-code code:not([data-hl])");
+  blocks.forEach((code) => {
+    code.dataset.hl = "1";
+    const raw = code.textContent;
+    if (raw.length > 40000) return;
+    try {
+      hljs.highlightElement(code);
+    } catch {
+      /* 高亮失败不影响正文 */
+    }
+  });
 }
 
 function setMd(el, raw) {

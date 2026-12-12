@@ -1,0 +1,115 @@
+/* 代码高亮配色：暖中性底 + 克制的彩色 token，深浅色两套 */
+
+.msg-text pre.md-code code.hljs {
+  color: var(--ink);
+  background: none;
+}
+
+.hljs-comment,
+.hljs-quote {
+  color: #8C857A;
+  font-style: italic;
+}
+
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-doctag,
+.hljs-name {
+  color: #9C4A6B;
+}
+
+.hljs-string,
+.hljs-regexp,
+.hljs-addition,
+.hljs-meta .hljs-string {
+  color: #3F7A57;
+}
+
+.hljs-number,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-attribute {
+  color: #A9612C;
+}
+
+.hljs-title,
+.hljs-title.function_,
+.hljs-section,
+.hljs-selector-id {
+  color: #3D5E8C;
+}
+
+.hljs-type,
+.hljs-class .hljs-title,
+.hljs-title.class_,
+.hljs-built_in,
+.hljs-builtin-name {
+  color: #7A5AA6;
+}
+
+.hljs-attr,
+.hljs-selector-attr,
+.hljs-selector-class,
+.hljs-selector-pseudo,
+.hljs-property {
+  color: #2F6F76;
+}
+
+.hljs-meta,
+.hljs-params {
+  color: #6B6459;
+}
+
+.hljs-deletion {
+  color: #A33B36;
+}
+
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 600; }
+
+/* 深色主题 */
+[data-theme="dark"] .hljs-comment,
+[data-theme="dark"] .hljs-quote { color: #7F7A70; }
+
+[data-theme="dark"] .hljs-keyword,
+[data-theme="dark"] .hljs-selector-tag,
+[data-theme="dark"] .hljs-literal,
+[data-theme="dark"] .hljs-doctag,
+[data-theme="dark"] .hljs-name { color: #E39AB8; }
+
+[data-theme="dark"] .hljs-string,
+[data-theme="dark"] .hljs-regexp,
+[data-theme="dark"] .hljs-addition,
+[data-theme="dark"] .hljs-meta .hljs-string { color: #8FCFA6; }
+
+[data-theme="dark"] .hljs-number,
+[data-theme="dark"] .hljs-symbol,
+[data-theme="dark"] .hljs-bullet,
+[data-theme="dark"] .hljs-variable,
+[data-theme="dark"] .hljs-template-variable,
+[data-theme="dark"] .hljs-attribute { color: #E0A872; }
+
+[data-theme="dark"] .hljs-title,
+[data-theme="dark"] .hljs-title.function_,
+[data-theme="dark"] .hljs-section,
+[data-theme="dark"] .hljs-selector-id { color: #93B7E6; }
+
+[data-theme="dark"] .hljs-type,
+[data-theme="dark"] .hljs-class .hljs-title,
+[data-theme="dark"] .hljs-title.class_,
+[data-theme="dark"] .hljs-built_in,
+[data-theme="dark"] .hljs-builtin-name { color: #C3A6EA; }
+
+[data-theme="dark"] .hljs-attr,
+[data-theme="dark"] .hljs-selector-attr,
+[data-theme="dark"] .hljs-selector-class,
+[data-theme="dark"] .hljs-selector-pseudo,
+[data-theme="dark"] .hljs-property { color: #86CFD4; }
+
+[data-theme="dark"] .hljs-meta,
+[data-theme="dark"] .hljs-params { color: #A9A399; }
+
+[data-theme="dark"] .hljs-deletion { color: #E5857E; }
