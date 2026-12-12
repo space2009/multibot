@@ -867,121 +867,117 @@ $("#input").addEventListener("paste", (e) => {
 
 /* ---------------- Markdown 渲染（自写，先转义再拼标签） ---------------- */
 
-const MD_TOKEN = /\u0000(\d+)\u0000/g;
+const MD_PH = /\u0000(\d+)\u0000/g;
 
-function mdInline(src) {
-  let s = escapeHtml(src);
-  const codes = [];
-  s = s.replace(/`([^`\n]+)`/g, (_, c) => {
-    codes.push(c);
-    return "\u0000" + (codes.length - 1) + "\u0000";
-  });
-  s = s.replace(
-    /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
-    (_, t, u) => `<a href="${u}" target="_blank" rel="noreferrer">${t}</a>`
-  );
-  s = s.replace(
-    /(^|[\s>（(])(https?:\/\/[^\s<)）]+)/g,
-    (_, lead, u) => `${lead}<a href="${u}" target="_blank" rel="noreferrer">${u}</a>`
-  );
-  s = s.replace(/\*\*\*([^*\n]+)\*\*\*/g, "<strong><em>$1</em></strong>");
-  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-  s = s.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
-  s = s.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
-  s = s.replace(MD_TOKEN, (_, i) => "<code>" + (codes[+i] ?? "") + "</code>");
-  return s;
+
+function mdCode(text, lang) {
+  const cls = lang ? ` class="language-${lang}"` : "";
+  return `<pre class="md-code"><code${cls}>${escapeHtml(text)}</code></pre>`;
 }
 
-function mdListItem(nd) {
-  let body = nd.text;
-  let check = "";
-  const tm = body.match(/^\[([ xX])\]\s+([\s\S]*)$/);
-  if (tm) {
-    check = `<span class="md-check${tm[1].toLowerCase() === "x" ? " on" : ""}"></span>`;
-    body = tm[2];
+/* 收集引用式链接定义与脚注定义，返回去掉定义行后的正文 */
+function mdCollectDefs(lines, ctx) {
+  const keep = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fn = line.match(/^ {0,3}\[\^([^\]]+)\]:\s*(.*)$/);
+    if (fn) {
+      const body = [fn[2]];
+      while (i + 1 < lines.length && /^ {2,}\S/.test(lines[i + 1])) body.push(lines[++i].trim());
+      ctx.fn[fn[1]] = body.join("\n");
+      continue;
+    }
+    const ref = line.match(/^ {0,3}\[([^\]]+)\]:\s*<?([^\s>]+)>?(?:\s+["'(]([^"')]*)["')])?\s*$/);
+    if (ref) {
+      ctx.refs[ref[1].toLowerCase()] = { href: ref[2], title: ref[3] || "" };
+      continue;
+    }
+    keep.push(line);
   }
-  let html = check + mdInline(body).replace(/\n/g, "<br>");
-  if (nd.children.length) html += mdNodes(nd.children);
-  return `<li${check ? ' class="md-task"' : ""}>${html}</li>`;
-}
-
-function mdNodes(nodes) {
-  let html = "";
-  let i = 0;
-  while (i < nodes.length) {
-    const ordered = nodes[i].ordered;
-    const group = [];
-    while (i < nodes.length && nodes[i].ordered === ordered) group.push(nodes[i++]);
-    const tag = ordered ? "ol" : "ul";
-    html += `<${tag}>${group.map(mdListItem).join("")}</${tag}>`;
-  }
-  return html;
-}
-
-function mdList(items) {
-  const root = { children: [] };
-  const stack = [{ indent: -1, node: root }];
-  for (const it of items) {
-    while (stack.length > 1 && it.indent <= stack[stack.length - 1].indent) stack.pop();
-    const node = { ordered: it.ordered, text: it.text, children: [] };
-    stack[stack.length - 1].node.children.push(node);
-    stack.push({ indent: it.indent, node });
-  }
-  return mdNodes(root.children);
-}
-
-function mdCells(line) {
-  let s = line.trim();
-  if (s.startsWith("|")) s = s.slice(1);
-  if (s.endsWith("|")) s = s.slice(0, -1);
-  return s.split("|").map((c) => c.trim());
+  return keep;
 }
 
 function mdRender(src) {
-  const whole = String(src ?? "").trim();
-  const wrapped = whole.match(/^(`{3,}|~{3,})\s*(?:md|markdown)\s*\n([\s\S]*?)\n?\1\s*$/i);
+  let whole = String(src ?? "").replace(/\r\n?/g, "\n");
+  const wrapped = whole
+    .trim()
+    .match(/^(`{3,}|~{3,})\s*(?:md|markdown)\s*\n([\s\S]*?)\n?\1\s*$/i);
   if (wrapped) return mdRender(wrapped[2]);
 
-  const lines = whole.replace(/\r\n?/g, "\n").split("\n");
-  const n = lines.length;
+  const ctx = { refs: Object.create(null), fn: Object.create(null), fnOrder: [] };
+  const lines = mdCollectDefs(whole.split("\n"), ctx);
+  let html = mdBlocks(lines, ctx);
+
+  if (ctx.fnOrder.length) {
+    const items = ctx.fnOrder
+      .map((id, k) => {
+        const back = `<a class="md-fn-back" href="#fnref-${k + 1}">↩</a>`;
+        return `<li id="fn-${k + 1}">${mdInline(ctx.fn[id] || "", ctx)}${back}</li>`;
+      })
+      .join("");
+    html += `<div class="md-footnotes"><ol>${items}</ol></div>`;
+  }
+  return html.trim();
+}
+
+function mdBlocks(lines, ctx) {
   const out = [];
+  const n = lines.length;
   let i = 0;
 
   while (i < n) {
     const line = lines[i];
 
-    // 代码块
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+
+    /* 围栏代码 */
     let m = line.match(/^\s{0,3}(`{3,}|~{3,})\s*([\w+#.-]*)\s*$/);
     if (m) {
-      const fenceCh = m[1][0];
-      const close = new RegExp("^\\s{0,3}" + fenceCh + "{3,}\\s*$");
+      const fence = m[1];
+      const ch = fence[0];
+      const lang = (m[2] || "").toLowerCase();
+      const close = new RegExp("^\\s{0,3}" + ch + "{" + fence.length + ",}\\s*$");
       const buf = [];
       i++;
       while (i < n && !close.test(lines[i])) buf.push(lines[i++]);
       i++;
-      const lang = (m[2] || "").toLowerCase();
-      const cls = lang ? ` class="language-${lang}"` : "";
-      out.push(`<pre class="md-code"><code${cls}>${escapeHtml(buf.join("\n"))}</code></pre>`);
+      out.push(mdCode(buf.join("\n"), lang));
       continue;
     }
 
-    // 分割线
+    /* 分割线 */
     if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line)) {
       out.push("<hr>");
       i++;
       continue;
     }
 
-    // 标题
+    /* Setext 标题：下一行是 === 或 --- */
+    if (
+      line.trim() &&
+      !/^\s*\|/.test(line) &&
+      i + 1 < n &&
+      /^\s{0,3}(=+|-+)\s*$/.test(lines[i + 1])
+    ) {
+      const lv = lines[i + 1].trim()[0] === "=" ? 1 : 2;
+      out.push(`<h${lv}>${mdInline(line.trim(), ctx)}</h${lv}>`);
+      i += 2;
+      continue;
+    }
+
+    /* ATX 标题 */
     m = line.match(/^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/);
     if (m) {
-      const lv = Math.min(m[1].length, 4);
-      out.push(`<h${lv}>${mdInline(m[2])}</h${lv}>`);
+      const lv = Math.min(m[1].length, 6);
+      out.push(`<h${lv}>${mdInline(m[2], ctx)}</h${lv}>`);
       i++;
       continue;
     }
 
-    // 表格
+    /* 表格 */
     if (
       line.includes("|") &&
       i + 1 < n &&
@@ -998,17 +994,17 @@ function mdRender(src) {
       const rows = [];
       while (i < n && lines[i].includes("|") && lines[i].trim()) rows.push(mdCells(lines[i++]));
       const cell = (tag, text, k) =>
-        `<${tag}${aligns[k] ? ` style="text-align:${aligns[k]}"` : ""}>${mdInline(text || "")}</${tag}>`;
+        `<${tag}${aligns[k] ? ` style="text-align:${aligns[k]}"` : ""}>${mdInline(text || "", ctx)}</${tag}>`;
       out.push(
-        `<table><thead><tr>${head.map((c, k) => cell("th", c, k)).join("")}</tr></thead>` +
+        `<div class="md-table"><table><thead><tr>${head.map((c, k) => cell("th", c, k)).join("")}</tr></thead>` +
           `<tbody>${rows
             .map((r) => `<tr>${head.map((_, k) => cell("td", r[k], k)).join("")}</tr>`)
-            .join("")}</tbody></table>`
+            .join("")}</tbody></table></div>`
       );
       continue;
     }
 
-    // 引用
+    /* 引用 */
     if (/^\s{0,3}>/.test(line)) {
       const buf = [];
       while (i < n) {
@@ -1019,7 +1015,6 @@ function mdRender(src) {
           continue;
         }
         if (!cur.trim()) break;
-        // 懒续行只接普通文字：碰到块级语法就断开，否则整篇文档都会被吞进引用
         if (/^\s{0,3}(#{1,6}\s|`{3,}|~{3,})/.test(cur)) break;
         if (/^\s*([-*+]|\d+[.)])\s+/.test(cur)) break;
         if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(cur)) break;
@@ -1033,65 +1028,214 @@ function mdRender(src) {
         buf.push(cur);
         i++;
       }
-      out.push(`<blockquote>${mdRender(buf.join("\n"))}</blockquote>`);
+      out.push(`<blockquote>${mdBlocks(buf, ctx)}</blockquote>`);
       continue;
     }
 
-    // 列表
-    m = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
-    if (m) {
-      const items = [];
-      while (i < n) {
-        const cur = lines[i];
-        const mm = cur.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
-        if (mm) {
-          items.push({
-            indent: mm[1].replace(/\t/g, "    ").length,
-            ordered: /\d/.test(mm[2]),
-            text: mm[3],
-          });
-          i++;
-          continue;
-        }
-        if (items.length && cur.trim() && /^\s{2,}/.test(cur)) {
-          items[items.length - 1].text += "\n" + cur.trim();
+    /* 列表 */
+    if (/^\s*([-*+]|\d+[.)])\s+/.test(line)) {
+      const res = mdList(lines, i, ctx);
+      out.push(res[0]);
+      i = res[1];
+      continue;
+    }
+
+    /* 缩进代码块 */
+    if (/^( {4}|\t)/.test(line)) {
+      const buf = [];
+      while (i < n && (/^( {4}|\t)/.test(lines[i]) || !lines[i].trim())) {
+        if (!lines[i].trim() && i + 1 < n && !/^( {4}|\t)/.test(lines[i + 1])) break;
+        buf.push(lines[i].replace(/^( {4}|\t)/, ""));
+        i++;
+      }
+      out.push(mdCode(buf.join("\n"), ""));
+      continue;
+    }
+
+    /* 段落 */
+    const buf = [];
+    while (i < n && lines[i].trim()) {
+      const cur = lines[i];
+      if (buf.length) {
+        if (/^\s{0,3}(#{1,6}\s|>|`{3,}|~{3,})/.test(cur)) break;
+        if (/^\s*([-*+]|\d+[.)])\s+/.test(cur)) break;
+        if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(cur)) break;
+        if (/^\s{0,3}(=+|-+)\s*$/.test(cur)) break;
+        if (
+          cur.includes("|") &&
+          i + 1 < n &&
+          /^[\s|:-]*-[\s|:-]*$/.test(lines[i + 1]) &&
+          lines[i + 1].includes("-")
+        )
+          break;
+      }
+      buf.push(cur);
+      i++;
+    }
+    out.push(`<p>${mdInline(buf.join("\n"), ctx)}</p>`);
+  }
+
+  return out.join("");
+}
+
+function mdList(lines, start, ctx) {
+  const base = lines[start].match(/^(\s*)([-*+]|\d+[.)])\s+/);
+  const baseIndent = base[1].replace(/\t/g, "    ").length;
+  const ordered = /\d/.test(base[2]);
+  const items = [];
+  let i = start;
+
+  while (i < lines.length) {
+    const cur = lines[i];
+    const mm = cur.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+    if (!mm) break;
+    const ind = mm[1].replace(/\t/g, "    ").length;
+    if (ind < baseIndent) break;
+    if (ind > baseIndent) break;
+    if (/\d/.test(mm[2]) !== ordered) break;
+
+    const contentIndent = baseIndent + mm[2].length + 1;
+    const body = [mm[3]];
+    i++;
+
+    while (i < lines.length) {
+      const c = lines[i];
+      if (!c.trim()) {
+        const next = lines[i + 1] || "";
+        const nextInd = (next.match(/^(\s*)/)[1] || "").replace(/\t/g, "    ").length;
+        const nextIsItem = /^(\s*)([-*+]|\d+[.)])\s+/.test(next);
+        if (next.trim() && (nextInd > baseIndent || nextIsItem)) {
+          body.push("");
           i++;
           continue;
         }
         break;
       }
-      out.push(mdList(items));
-      continue;
-    }
-
-    // 空行
-    if (!line.trim()) {
+      const cInd = (c.match(/^(\s*)/)[1] || "").replace(/\t/g, "    ").length;
+      if (cInd >= contentIndent) {
+        body.push(c.slice(Math.min(cInd - contentIndent, c.length)));
+        i++;
+        continue;
+      }
+      if (/^(\s*)([-*+]|\d+[.)])\s+/.test(c)) break;
+      if (/^\s{0,3}(#{1,6}\s|>|`{3,}|~{3,})/.test(c)) break;
+      if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(c)) break;
+      body.push(c.trim());
       i++;
-      continue;
     }
-
-    // 段落
-    const buf = [];
-    while (i < n && lines[i].trim()) {
-      const cur = lines[i];
-      if (/^\s{0,3}(#{1,6}\s|>|`{3,}|~{3,})/.test(cur)) break;
-      if (/^\s*([-*+]|\d+[.)])\s+/.test(cur)) break;
-      if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(cur)) break;
-      // 表格紧贴在正文后面（中间没有空行）时也要断开，否则整张表被吞进段落
-      if (
-        buf.length &&
-        cur.includes("|") &&
-        i + 1 < n &&
-        /^[\s|:-]*-[\s|:-]*$/.test(lines[i + 1]) &&
-        lines[i + 1].includes("-")
-      )
-        break;
-      buf.push(lines[i++]);
-    }
-    out.push(`<p>${mdInline(buf.join("\n")).replace(/\n/g, "<br>")}</p>`);
+    items.push(body);
   }
 
-  return out.join("");
+  const tag = ordered ? "ol" : "ul";
+  const html = items
+    .map((body) => {
+      let text = body.join("\n");
+      let check = "";
+      const tm = text.match(/^\[([ xX])\]\s+([\s\S]*)$/);
+      if (tm) {
+        check = `<span class="md-check${tm[1].toLowerCase() === "x" ? " on" : ""}"></span>`;
+        text = tm[2];
+      }
+      let inner = mdBlocks(text.split("\n"), ctx);
+      const single = inner.match(/^<p>([\s\S]*)<\/p>$/);
+      if (single) inner = single[1];
+      return `<li${check ? ' class="md-task"' : ""}>${check}${inner}</li>`;
+    })
+    .join("");
+
+  return [`<${tag}>${html}</${tag}>`, i];
+}
+
+function mdCells(line) {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|")) s = s.slice(0, -1);
+  return s.split("|").map((c) => c.trim());
+}
+
+function mdInline(src, ctx) {
+  const slots = [];
+  const keep = (html) => {
+    slots.push(html);
+    return "\u0000" + (slots.length - 1) + "\u0000";
+  };
+
+  let s = escapeHtml(src);
+
+  /* 反斜杠转义 */
+  s = s.replace(/\\([\\`*_{}\[\]()#+\-.!~|>&])/g, (_, c) => keep(c));
+
+  /* 行内代码（支持多反引号） */
+  s = s.replace(/(`+)([^`]|[\s\S]*?[^`])\1(?!`)/g, (mm, tick, code) => {
+    if (!String(code).trim()) return mm;
+    return keep("<code>" + String(code).trim() + "</code>");
+  });
+
+  /* 图片 */
+  s = s.replace(/!\[([^\]\n]*)\]\(\s*([^\s)]+)(?:\s+(?:&quot;|["'])([^&"'\)]*)(?:&quot;|["']))?\s*\)/g, (_, alt, url, title) =>
+    keep(
+      `<img src="${url}" alt="${alt}"${title ? ` title="${title}"` : ""} loading="lazy" decoding="async">`
+    )
+  );
+
+  /* 行内链接 */
+  s = s.replace(
+    /\[([^\]\n]+)\]\(\s*([^\s)]+)(?:\s+(?:&quot;|["'])([^&"'\)]*)(?:&quot;|["']))?\s*\)/g,
+    (_, text, url, title) =>
+      keep(
+        `<a href="${url}"${title ? ` title="${title}"` : ""} target="_blank" rel="noreferrer">${mdInline(text, ctx)}</a>`
+      )
+  );
+
+  /* 引用式链接 [text][id] / [id] */
+  s = s.replace(/\[([^\]\n]+)\]\[([^\]\n]*)\]/g, (mm, text, id) => {
+    const def = ctx.refs[(id || text).toLowerCase()];
+    if (!def) return mm;
+    return keep(
+      `<a href="${def.href}"${def.title ? ` title="${def.title}"` : ""} target="_blank" rel="noreferrer">${mdInline(text, ctx)}</a>`
+    );
+  });
+  s = s.replace(/(^|[^!\\])\[([^\]\n^]+)\](?!\()/g, (mm, lead, text) => {
+    const def = ctx.refs[text.toLowerCase()];
+    if (!def) return mm;
+    return lead + keep(
+      `<a href="${def.href}"${def.title ? ` title="${def.title}"` : ""} target="_blank" rel="noreferrer">${mdInline(text, ctx)}</a>`
+    );
+  });
+
+  /* 脚注引用 */
+  s = s.replace(/\[\^([^\]]+)\]/g, (_, id) => {
+    if (!ctx.fn[id]) return "";
+    ctx.fnOrder.push(id);
+    const k = ctx.fnOrder.length;
+    return keep(`<sup class="md-fn"><a href="#fn-${k}" id="fnref-${k}">${k}</a></sup>`);
+  });
+
+  /* 自动链接 <url> */
+  s = s.replace(/&lt;(https?:\/\/[^\s&]+|mailto:[^\s&]+)&gt;/g, (_, url) =>
+    keep(
+      `<a href="${url}" target="_blank" rel="noreferrer">${url.replace(/^mailto:/, "")}</a>`
+    )
+  );
+
+  /* 裸链接 */
+  s = s.replace(/(^|[\s>（(])(https?:\/\/[^\s<)）]+)/g, (_, lead, url) =>
+    lead + keep(`<a href="${url}" target="_blank" rel="noreferrer">${url}</a>`)
+  );
+
+  /* 强调 */
+  s = s.replace(/\*\*\*([^*\n]+)\*\*\*/g, "<strong><em>$1</em></strong>");
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+  s = s.replace(/(^|[^\w])__([^_\n]+)__(?!\w)/g, "$1<strong>$2</strong>");
+  s = s.replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, "$1<em>$2</em>");
+  s = s.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
+
+  /* 换行（段内单个换行按软换行处理，行尾两空格或 \ 为硬换行） */
+  s = s.replace(/ {2,}\n/g, "<br>").replace(/\\\n/g, "<br>").replace(/\n/g, "<br>");
+
+  s = s.replace(MD_PH, (_, k) => slots[+k] ?? "");
+  return s;
 }
 
 let mdQueue = new Set();
