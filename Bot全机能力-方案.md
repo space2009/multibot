@@ -164,6 +164,6 @@ opencode 本机版本没有 `--dangerously-skip-permissions`，`--auto`（自动
 
 **验证已做：**
 - 三份改动文件语法通过，后端 `/ai/bots` 返回 `level: "act"`。
-- 真实家目录（`%APPDATA%\com.duobao.multibot\home\bots\助手-0001\AGENTS.md`）启动即被重写为新契约。
+- 真实家目录（`%APPDATA%\com.duobot.multibot\home\bots\助手-0001\AGENTS.md`）启动即被重写为新契约。
 - codebuddy 以家目录为 cwd、成功写入家目录之外的 `Temp\mb-test\probe.txt` 并读回。
 - doubao 带 `--permission-mode always_allow` 正常返回。

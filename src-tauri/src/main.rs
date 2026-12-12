@@ -1,7 +1,7 @@
 // 多 Bot 协作系统 · 桌面壳
 //
 // 壳只干四件事：
-//   1. 决定数据目录（%APPDATA%\com.duobao.multibot），起后端时用环境变量传进去
+//   1. 决定数据目录（%APPDATA%\com.duobot.multibot），起后端时用环境变量传进去
 //   2. 拉后端（PyInstaller 打的 onedir，放在 resources/backend）
 //   3. 等后端端口通了再开窗口，窗口直接加载它自己的页面
 //   4. 退出时把后端进程树收掉，更新前也要先收，否则安装器换不掉文件
