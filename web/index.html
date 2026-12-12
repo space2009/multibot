@@ -79,9 +79,13 @@
       </div>
 
       <form id="composer" class="composer">
-        <textarea id="input" rows="3" placeholder="给这个 Bot 说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <div id="attachments" class="attachments" hidden></div>
+        <textarea id="input" rows="3" placeholder="给这个 Bot 说点什么…（Enter 发送，Shift+Enter 换行；可直接粘贴截图）"></textarea>
         <div class="composer-bar">
           <span id="hint" class="hint"></span>
+          <label class="btn ghost attach-btn" for="fileInput" title="添加附件：文本文件或图片，单个不超过 10MB">附件</label>
+          <input id="fileInput" type="file" multiple hidden
+            accept=".png,.jpg,.jpeg,.gif,.webp,.bmp,.txt,.md,.csv,.tsv,.json,.log,.py,.yaml,.yml,.toml,.ini,.cfg,.conf,.xml,.html,.sql,.sh,.ps1,.bat" />
           <button type="submit" id="btnSend" class="btn primary">发送</button>
         </div>
       </form>

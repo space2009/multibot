@@ -284,9 +284,119 @@ $("#selModel").addEventListener("change", (e) => {
   fillEfforts($("#selEffort"), effortsForModel(data, e.target.value || ""));
 });
 
+/* ---------------- 附件 ---------------- */
+
+let pendingAtts = [];
+const MAX_ATTACH_BYTES = 10 * 1024 * 1024;
+
+function buildAttachmentPreview(atts) {
+  const box = document.createElement("div");
+  box.className = "msg-atts";
+  for (const a of atts) {
+    if (a.kind === "image") {
+      const img = document.createElement("img");
+      img.src = `/ai/uploads/${a.id}`;
+      img.alt = a.name || "图片";
+      img.loading = "lazy";
+      box.append(img);
+    } else {
+      const tag = document.createElement("span");
+      tag.className = "msg-file";
+      tag.textContent = a.name || "文本文件";
+      box.append(tag);
+    }
+  }
+  return box;
+}
+
+function renderAttachments() {
+  const box = $("#attachments");
+  box.innerHTML = "";
+  box.hidden = pendingAtts.length === 0;
+  for (const a of pendingAtts) {
+    const chip = document.createElement("span");
+    chip.className = "attach-chip";
+    chip.title = a.name;
+    if (a.kind === "image") {
+      const img = document.createElement("img");
+      img.src = `/ai/uploads/${a.id}`;
+      img.alt = "";
+      chip.append(img);
+    } else {
+      const dot = document.createElement("span");
+      dot.className = "attach-dot";
+      dot.textContent = "文";
+      chip.append(dot);
+    }
+    const name = document.createElement("span");
+    name.className = "attach-name";
+    name.textContent = a.name;
+    chip.append(name);
+    const x = document.createElement("button");
+    x.type = "button";
+    x.className = "attach-x";
+    x.textContent = "×";
+    x.title = "移除";
+    x.addEventListener("click", () => {
+      pendingAtts = pendingAtts.filter((p) => p.id !== a.id);
+      renderAttachments();
+    });
+    chip.append(x);
+    box.append(chip);
+  }
+}
+
+async function uploadFiles(files) {
+  const bot = currentBot();
+  for (const file of files) {
+    if (!file) continue;
+    const name =
+      file.name ||
+      (String(file.type || "").startsWith("image/") ? `截图-${Date.now()}.png` : "attachment.txt");
+    if (file.size > MAX_ATTACH_BYTES) {
+      $("#hint").textContent = `${name} 超过 10MB，传不了`;
+      continue;
+    }
+    try {
+      const res = await fetch(
+        `/ai/chat/upload?botId=${encodeURIComponent(bot?.id || "")}&name=${encodeURIComponent(name)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: file,
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) throw new Error(data.reason || `HTTP ${res.status}`);
+      pendingAtts.push({ id: data.id, name: data.name, kind: data.kind, bytes: data.bytes });
+      renderAttachments();
+      $("#hint").textContent = "";
+    } catch (err) {
+      $("#hint").textContent = `上传失败：${err.message}`;
+    }
+  }
+}
+
+$("#fileInput").addEventListener("change", async (e) => {
+  await uploadFiles(Array.from(e.target.files || []));
+  e.target.value = ""; // 清掉，同一个文件还能再选一次
+});
+
+// 截图直接 Ctrl+V 贴进来：剪贴板里的图片不会被当文本塞进输入框。
+$("#input").addEventListener("paste", (e) => {
+  const items = Array.from((e.clipboardData && e.clipboardData.items) || []);
+  const files = items
+    .filter((item) => item.kind === "file")
+    .map((item) => item.getAsFile())
+    .filter(Boolean);
+  if (!files.length) return;
+  e.preventDefault();
+  uploadFiles(files);
+});
+
 /* ---------------- 会话 ---------------- */
 
-function addMessage(role, text) {
+function addMessage(role, text, atts) {
   const wrap = document.createElement("div");
   wrap.className = `msg ${role}`;
 
@@ -297,6 +407,7 @@ function addMessage(role, text) {
   const bubble = document.createElement("div");
   bubble.className = "bubble";
   bubble.textContent = text || "";
+  if (atts && atts.length) bubble.append(buildAttachmentPreview(atts));
 
   wrap.append(avatar, bubble);
   $("#messages").append(wrap);
@@ -317,7 +428,7 @@ async function loadHistory() {
     }
     $("#messages").innerHTML = "";
     for (const row of rows) {
-      addMessage(row.role === "user" ? "user" : "assistant", row.text || "");
+      addMessage(row.role === "user" ? "user" : "assistant", row.text || "", row.attachments || []);
     }
     scrollBottom();
   } catch (err) {
@@ -432,14 +543,18 @@ async function send() {
     $("#hint").textContent = "这个 Bot 还没绑 CLI，先去「配置」里选一个。";
     return;
   }
-  if (!text || state.running) return;
+  if (!text && !pendingAtts.length) return;
+  if (state.running) return;
 
   const empty = $("#messages").querySelector(".empty");
   if (empty) empty.remove();
 
-  addMessage("user", text);
+  const atts = pendingAtts.slice();
+  addMessage("user", text, atts);
   liveBubble = null;
   input.value = "";
+  pendingAtts = [];
+  renderAttachments();
   setRunning(true);
   $("#hint").textContent = "";
 
@@ -455,6 +570,7 @@ async function send() {
         message: text,
         model: pickedModel(),
         effort: $("#selEffort").value || null,
+        attachments: atts.map((a) => a.id),
       }),
       signal: controller.signal,
     });

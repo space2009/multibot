@@ -115,7 +115,10 @@ class AgentBotStore:
         if not isinstance(data, dict):
             return {"bots": _bot_defaults()}
         bots = data.get("bots")
-        if not isinstance(bots, dict) or not bots:
+        # 空字典是合法状态：用户把 Bot 全删了就得保持空。
+        # 之前这里写的是 `not bots` 也回默认值，结果删掉最后一个 Bot 之后
+        # 下一次读取又把「助手」塞回来，表现就是"删不掉"。
+        if not isinstance(bots, dict):
             data["bots"] = _bot_defaults()
         else:
             migrated = _migrate_levels(data)
