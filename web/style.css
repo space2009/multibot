@@ -147,6 +147,7 @@ body::after {
   min-height: 0;
   position: relative;
   background: var(--surface);
+  box-shadow: inset 14px 0 26px -24px rgba(28, 26, 22, .45);
 }
 
 /* 主区一层极淡的暖光，只用在中性底上，不引入彩色 */
@@ -164,28 +165,6 @@ body::after {
     radial-gradient(720px 520px at 102% 8%, rgba(48, 60, 58, .48), transparent 68%),
     radial-gradient(760px 560px at 88% 108%, rgba(66, 60, 52, .5), transparent 70%);
 }
-/* 底部环境光：给液态玻璃提供可折射的内容 */
-.main::after {
-  content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 66%;
-  pointer-events: none; z-index: 0;
-  background:
-    radial-gradient(460px 270px at 22% 100%, rgba(138, 152, 170, .72), transparent 70%),
-    radial-gradient(400px 240px at 72% 92%, rgba(202, 164, 132, .66), transparent 72%),
-    radial-gradient(340px 220px at 48% 108%, rgba(166, 190, 176, .6), transparent 74%);
-  filter: blur(30px) saturate(1.15);
-  animation: ambient 26s var(--e-io) infinite alternate;
-}
-[data-theme="dark"] .main::after {
-  background:
-    radial-gradient(420px 250px at 24% 98%, rgba(58, 74, 92, .6), transparent 72%),
-    radial-gradient(360px 220px at 74% 90%, rgba(96, 74, 56, .55), transparent 74%),
-    radial-gradient(320px 210px at 50% 106%, rgba(52, 68, 64, .55), transparent 76%);
-}
-@keyframes ambient {
-  from { transform: translate3d(-1.5%, 1%, 0) scale(1); }
-  to   { transform: translate3d(2%, -1.5%, 0) scale(1.08); }
-}
-
 /* ---------------- 侧栏 ---------------- */
 
 .brand {
