@@ -87,13 +87,12 @@ function escapeHtml(text) {
     .replace(/"/g, "&quot;");
 }
 
-function avatarClass(index) {
-  return "av-" + (((index < 0 ? 0 : index) % 3) + 1);
-}
+// 一个 Bot 一种颜色：按它在 Bot 列表里的位置取色板，10 个播完才循环。
+const AV_COLORS = 10;
 
 function botAvatarClass(bot) {
   const i = state.bots.findIndex((b) => b.id === bot?.id);
-  return avatarClass(i);
+  return "av-" + ((Math.max(i, 0) % AV_COLORS) + 1);
 }
 
 function scrollBottom() {

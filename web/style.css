@@ -52,9 +52,18 @@
 
   --r-xl: 20px; --r-lg: 14px; --r-md: 10px; --r-sm: 8px; --r-xs: 6px;
 
-  --av1-bg: #E4E1D8; --av1-ink: #6B6459;
-  --av2-bg: #E1E5DE; --av2-ink: #57685C;
-  --av3-bg: #E9E2DC; --av3-ink: #7B6055;
+  /* Bot 头像色板：一个 Bot 一种色，按 Bot 在列表里的位置取，最多 10 个不重样。
+     全部选高饱和、压得住白字的深色调，浅色主题和深色主题共用同一套。 */
+  --av-1: #E03131;  /* 红 */
+  --av-2: #E8590C;  /* 橙 */
+  --av-3: #5C940D;  /* 橄榄 */
+  --av-4: #2F9E44;  /* 绿 */
+  --av-5: #0C8599;  /* 青 */
+  --av-6: #1971C2;  /* 蓝 */
+  --av-7: #4263EB;  /* 靛 */
+  --av-8: #7048E8;  /* 紫 */
+  --av-9: #9C36B5;  /* 品红 */
+  --av-10: #C2255C; /* 玫红 */
 
   --sidebar: 272px;
   color-scheme: light;
@@ -91,10 +100,6 @@
   --sh-1: 0 1px 2px rgba(0, 0, 0, .4), 0 4px 12px rgba(0, 0, 0, .25);
   --sh-2: 0 2px 8px rgba(0, 0, 0, .45), 0 16px 40px rgba(0, 0, 0, .45);
   --sh-3: 0 10px 24px rgba(0, 0, 0, .5), 0 34px 80px rgba(0, 0, 0, .6);
-
-  --av1-bg: #3A3833; --av1-ink: #C3BCAE;
-  --av2-bg: #333A35; --av2-ink: #9DBAA8;
-  --av3-bg: #3C3532; --av3-ink: #C6A79B;
 
   color-scheme: dark;
 }
@@ -228,9 +233,16 @@ body::after {
   font-size: 13px; font-weight: 500; letter-spacing: 0;
   transition: transform var(--d-spring) var(--e-spring), opacity 200ms var(--e-io);
 }
-.av-1 { background: var(--av1-bg); color: var(--av1-ink); }
-.av-2 { background: var(--av2-bg); color: var(--av2-ink); }
-.av-3 { background: var(--av3-bg); color: var(--av3-ink); }
+.av-1 { background: var(--av-1); color: #fff; }
+.av-2 { background: var(--av-2); color: #fff; }
+.av-3 { background: var(--av-3); color: #fff; }
+.av-4 { background: var(--av-4); color: #fff; }
+.av-5 { background: var(--av-5); color: #fff; }
+.av-6 { background: var(--av-6); color: #fff; }
+.av-7 { background: var(--av-7); color: #fff; }
+.av-8 { background: var(--av-8); color: #fff; }
+.av-9 { background: var(--av-9); color: #fff; }
+.av-10 { background: var(--av-10); color: #fff; }
 .bot:active .av { transform: scale(.94); transition-duration: var(--d-press); }
 .bot.off .av { opacity: .42; }
 .bot.off .bot-n { color: var(--ink-3); }
@@ -390,13 +402,12 @@ body::after {
 .bubble {
   padding: 10px 14px;
   border-radius: 14px; border-bottom-right-radius: 5px;
-  background: var(--ink); color: #FBFAF8;
+  background: var(--accent); color: var(--accent-ink);
   font-size: 13.3px; line-height: 1.68;
   box-shadow: 0 1px 2px rgba(28, 26, 22, .12), 0 6px 16px rgba(28, 26, 22, .10);
   max-width: 560px;
   white-space: pre-wrap; word-break: break-word;
 }
-[data-theme="dark"] .bubble { background: var(--accent); color: var(--accent-ink); }
 
 .msg.ai .av { margin-top: 1px; }
 .msg-body { min-width: 0; flex: 1; padding-top: 1px; }
