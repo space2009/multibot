@@ -389,6 +389,13 @@ function renderBots() {
 
 async function selectBot(botId) {
   state.currentId = botId;
+  // 切换先丢掉上一个 Bot 本轮留在前端的临时视图态：在写的回答气泡、状态条、
+  // 历史数组和运行标记。否则上一个 Bot 未完成的历史请求 / 流式回调回来时，
+  // 会写进新 Bot 的消息区（串台）。
+  liveBubble = null;
+  hideStatus();
+  state.history = [];
+  setRunning(false);
   renderBots();
   renderHead();
   $("#messages").innerHTML = "";
@@ -536,9 +543,11 @@ async function loadOptions() {
     syncChips();
     return;
   }
+  const botId = bot.id;
 
   try {
     const data = await fetchOptions(bot.cliId || "");
+    if (state.currentId !== botId) return; // 等待期间已切走，旧选项不回填
     state.options.bot = data;
     fillModelSelect(selModel, data, bot.defaultModel || "");
     fillEfforts(selEffort, effortsForModel(data, bot.defaultModel || ""));
@@ -554,6 +563,7 @@ async function loadOptions() {
     renderModelPop(data);
     syncChips();
   } catch (err) {
+    if (state.currentId !== botId) return;
     $("#hint").textContent = `选项读取失败：${err.message}`;
     syncChips();
   }
@@ -1324,9 +1334,11 @@ function addMessage(role, text, atts) {
 async function loadHistory() {
   const bot = currentBot();
   if (!bot) return;
+  const botId = bot.id;
   liveBubble = null;
   try {
-    const data = await api(`/ai/sessions?botId=${encodeURIComponent(bot.id)}`);
+    const data = await api(`/ai/sessions?botId=${encodeURIComponent(botId)}`);
+    if (state.currentId !== botId) return; // 等待期间已切走，旧历史不覆盖新视图
     const rows = data.messages || [];
     state.history = rows;
     if (!rows.length) {
@@ -1339,6 +1351,7 @@ async function loadHistory() {
     }
     scrollBottom();
   } catch (err) {
+    if (state.currentId !== botId) return;
     $("#messages").innerHTML = `<div class="err">读取会话失败：${err.message}</div>`;
   }
 }
@@ -1483,6 +1496,7 @@ async function send() {
   if (!text && !pendingAtts.length) return;
   if (state.running) return;
 
+  const botId = bot.id;
   const empty = $("#messages").querySelector(".empty");
   if (empty) empty.remove();
 
@@ -1507,7 +1521,7 @@ async function send() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        botId: bot.id,
+        botId: botId,
         message: text,
         model: pickedModel(),
         effort: $("#selEffort").value || null,
@@ -1521,41 +1535,54 @@ async function send() {
       throw new Error(data.reason || data.code || `HTTP ${res.status}`);
     }
     await readStream(res, (ev) => {
+      // 流回来时若已经切到别的 Bot，旧 Bot 的事件不再写当前视图、也不进历史。
+      if (state.currentId !== botId) return;
       if (ev.type === "delta") reply += ev.text || "";
       handleEvent(ev);
     });
-    if (reply) state.history.push({ role: "assistant", text: reply });
+    if (reply && state.currentId === botId) {
+      state.history.push({ role: "assistant", text: reply });
+    }
   } catch (err) {
-    if (err.name !== "AbortError") {
+    if (err.name !== "AbortError" && state.currentId === botId) {
       const box = document.createElement("div");
       box.className = "err";
       box.textContent = err.message;
       $("#messages").append(box);
     }
   } finally {
-    hideStatus();
-    setRunning(false);
-    state.streamAbort = null;
+    if (state.currentId === botId) {
+      hideStatus();
+      setRunning(false);
+    }
+    if (state.streamAbort === controller) state.streamAbort = null;
   }
 }
 
 async function resumeIfRunning() {
   const bot = currentBot();
   if (!bot) return;
+  const botId = bot.id;
   try {
-    const live = await api(`/ai/chat/live?botId=${encodeURIComponent(bot.id)}`);
+    const live = await api(`/ai/chat/live?botId=${encodeURIComponent(botId)}`);
+    if (state.currentId !== botId) return; // 等待期间已切走，不接回旧轮次
     if (!live.running || !live.chatId) return;
     setRunning(true);
     showStatus("这一轮还在跑，正在接回…");
     const res = await fetch(
       `/ai/chat/stream?chatId=${encodeURIComponent(live.chatId)}&after=${live.lastSeq || 0}`
     );
-    await readStream(res, handleEvent);
+    await readStream(res, (ev) => {
+      if (state.currentId !== botId) return;
+      handleEvent(ev);
+    });
   } catch {
     /* 接不回就当没在跑 */
   } finally {
-    hideStatus();
-    setRunning(false);
+    if (state.currentId === botId) {
+      hideStatus();
+      setRunning(false);
+    }
   }
 }
 
