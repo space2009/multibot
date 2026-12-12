@@ -129,7 +129,6 @@ def _claude_models(binary: str) -> list[dict[str, Any]]:
         stdin_text=request + "\n",
     )
     models: list[dict[str, Any]] = []
-    detected = ""
     for line in out.splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -145,12 +144,8 @@ def _claude_models(binary: str) -> list[dict[str, Any]]:
             if not isinstance(raw, dict):
                 continue
             model_id = str(raw.get("value") or "").strip()
-            # value=="default" 就是「跟随 CLI 默认」，界面上已经有这一项，不重复列；
-            # 但它背后的真实模型名有用（"跟随 CLI 默认（Xing4.1-Preview[1m]）"）。
-            if model_id == "default":
-                detected = str(raw.get("resolvedModel") or raw.get("displayName") or "").strip()
-                continue
-            if not model_id or raw.get("disabled") is True:
+            # value=="default" 就是「跟随 CLI 默认」，界面上已经有这一项，不重复列
+            if not model_id or model_id == "default" or raw.get("disabled") is True:
                 continue
             efforts = [str(x) for x in (raw.get("supportedEffortLevels") or []) if x]
             if raw.get("supportsEffort") is not True:
@@ -174,7 +169,7 @@ def _claude_models(binary: str) -> list[dict[str, Any]]:
             option["label"] = f"{option['label']} · {option['id']}"
         if option["note"] == option["label"]:
             option["note"] = ""
-    return {"models": models, "defaultModel": detected}
+    return models
 
 
 def _opencode_models(binary: str) -> list[dict[str, Any]]:
@@ -292,8 +287,28 @@ def _codebuddy_acp_probe(binary: str, *, timeout: float = 15.0) -> list[dict[str
             proc.stdin.write(json.dumps(payload) + "\n")  # type: ignore[union-attr]
             proc.stdin.flush()  # type: ignore[union-attr]
         _send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-               "params": {"protocolVersion": 1, "clientInfo": {"name": "multibot", "version": "1"}}})
-        time.sleep(1.5)
+               "params": {"protocolVersion": 1, "clientInfo": {"name": "paper-desk", "version": "1"}}})
+
+        def _initialized() -> bool:
+            for line in lines:
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    payload = json.loads(line)
+                except (json.JSONDecodeError, ValueError):
+                    continue
+                if payload.get("id") == 1 and isinstance(payload.get("result"), dict):
+                    return True
+            return False
+
+        # 必须等 initialize 的 result 回包后再 session/new；codebuddy 拒绝未握手就发会话请求，
+        # 拿不到 availableModels 就会退回 product.json 旧快照，带出账号已不存在的残留节点。
+        init_deadline = time.monotonic() + max(3.0, timeout - 2)
+        while time.monotonic() < init_deadline:
+            if _initialized():
+                break
+            time.sleep(0.15)
         _send({"jsonrpc": "2.0", "id": 2, "method": "session/new",
                "params": {"cwd": os.getcwd(), "mcpServers": []}})
         deadline = time.monotonic() + max(3.0, timeout - 2)
@@ -467,7 +482,7 @@ def _doubao_acp_probe(exe: str, *, timeout: float = 15.0) -> list[dict[str, Any]
             proc.stdin.write(json.dumps(payload) + "\n")  # type: ignore[union-attr]
             proc.stdin.flush()  # type: ignore[union-attr]
         _send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-               "params": {"protocolVersion": 1, "clientInfo": {"name": "multibot", "version": "1"}}})
+               "params": {"protocolVersion": 1, "clientInfo": {"name": "paper-desk", "version": "1"}}})
         time.sleep(1.5)
         _send({"jsonrpc": "2.0", "id": 2, "method": "session/new",
                "params": {"cwd": os.getcwd(), "mcpServers": []}})
@@ -503,15 +518,6 @@ def _doubao_acp_probe(exe: str, *, timeout: float = 15.0) -> list[dict[str, Any]
         choices = model_entry.get("options")
         if not isinstance(choices, list):
             continue
-        # ACP 的强度档位是会话级的第二组 configOption（id="effort"）。之前只取了
-        # model，导致 doubao 明明有 low/medium/high，界面上强度下拉却是空的。
-        effort_entry = next((o for o in options if isinstance(o, dict) and o.get("id") == "effort"), None)
-        levels: list[str] = []
-        for level in (effort_entry or {}).get("options") or []:
-            if isinstance(level, dict) and level.get("value"):
-                text = str(level["value"]).strip()
-                if text and text not in levels:
-                    levels.append(text)
         out: list[dict[str, Any]] = []
         for choice in choices:
             if not isinstance(choice, dict):
@@ -520,11 +526,9 @@ def _doubao_acp_probe(exe: str, *, timeout: float = 15.0) -> list[dict[str, Any]
             name = str(choice.get("name") or model_id).strip()
             if not model_id:
                 continue
-            out.append(
-                _with_display_fields({"id": model_id, "name": name, "efforts": list(levels)})
-            )
+            out.append(_with_display_fields({"id": model_id, "name": name, "efforts": []}))
         if out:
-            return {"models": out, "defaultModel": str(model_entry.get("currentValue") or "").strip()}
+            return out
     return []
 
 
@@ -544,16 +548,6 @@ _DISCOVERERS = {
 }
 
 
-def _normalize_discovery(found: Any) -> tuple[list[dict[str, Any]], str]:
-    """探测器统一形状：``[模型]`` 或 ``{"models": [...], "defaultModel": "..."}``。"""
-    if isinstance(found, dict):
-        models = [m for m in (found.get("models") or []) if isinstance(m, dict)]
-        return models, str(found.get("defaultModel") or "").strip()
-    if isinstance(found, list):
-        return [m for m in found if isinstance(m, dict)], ""
-    return [], ""
-
-
 def discover_models(cli_id: str, *, force: bool = False) -> dict[str, Any] | None:
     """向 CLI 问一次模型/档位；问不到返回 None（调用方退回静态声明）。"""
     spec = CLI_SPECS.get(cli_id)
@@ -569,17 +563,12 @@ def discover_models(cli_id: str, *, force: bool = False) -> dict[str, Any] | Non
     if binary is None:
         return None
     try:
-        models, detected = _normalize_discovery(_DISCOVERERS[spec["discover"]](binary))
+        models = _DISCOVERERS[spec["discover"]](binary)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
     if not models:
         return None
-    payload = {
-        "models": models,
-        "source": "cli",
-        "discoveredAt": time.time(),
-        "defaultModel": detected,
-    }
+    payload = {"models": models, "source": "cli", "discoveredAt": time.time()}
     _DISCOVER[cli_id] = (now, payload)
     return payload
 
@@ -594,13 +583,11 @@ def get_capabilities(cli_id: str, *, discover: bool = False) -> dict[str, Any]:
     fallback_efforts = list(spec.get("fallback_efforts") or [])
     model_options: list[dict[str, Any]] = []
     source = "static"
-    detected_default = ""
     if discover:
         found = discover_models(cli_id)
         if found is not None:
             model_options = list(found["models"])
             source = str(found["source"])
-            detected_default = str(found.get("defaultModel") or "")
     efforts: list[str] = []
     for option in model_options:
         for level in option.get("efforts") or []:
@@ -616,19 +603,7 @@ def get_capabilities(cli_id: str, *, discover: bool = False) -> dict[str, Any]:
         "defaultEffort": DEFAULT_EFFORT,
         "effortFlag": spec.get("effort_flag"),
         "source": source,
-        "detectedModel": detected_default,
-        "detectedLabel": _label_of(model_options, detected_default),
     }
-
-
-def _label_of(options: list[dict[str, Any]], model_id: str) -> str:
-    """探测到的默认模型 id 翻成人看的名字（"9" → "Auto"）。"""
-    if not model_id:
-        return ""
-    for option in options:
-        if str(option.get("id") or "") == model_id:
-            return str(option.get("label") or option.get("name") or model_id)
-    return model_id
 
 
 def effort_args(cli_id: str, effort: str | None, model: str | None = None) -> list[str]:
@@ -691,7 +666,7 @@ def attach_agent_options_routes(app: Any, *, bot_store: Any) -> None:
     def agent_options(botId: str = "", cliId: str = "") -> dict[str, Any]:
         bot = bot_store.get(botId) if botId else None
         cli_id = str(bot.get("cliId") or "") if isinstance(bot, dict) else ""
-        # 编辑器里 Bot 还没保存，只有 cliId：让「选哪个 CLI」就能立刻拿到它的模型清单。
+        # 编辑器里 Bot 还没保存，只有 cliId：按传入的 CLI 查清单。
         if not cli_id:
             cli_id = str(cliId or "").strip()
         caps = get_capabilities(cli_id, discover=True)
@@ -702,8 +677,6 @@ def attach_agent_options_routes(app: Any, *, bot_store: Any) -> None:
             "efforts": caps["efforts"],
             "defaultModel": caps["defaultModel"],
             "defaultEffort": caps["defaultEffort"],
-            "detectedModel": caps["detectedModel"],
-            "detectedLabel": caps["detectedLabel"],
             "source": caps["source"],
         }
 
