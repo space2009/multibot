@@ -22,8 +22,13 @@ BOTS_DELETE_PATH = "/ai/bots/delete"
 BOTS_TOGGLE_PATH = "/ai/bots/toggle"
 
 # 两档授权：read 只读（可给建议），act 执行（可写文件、跑命令）。
+# 默认执行：Bot 的存在意义就是把事做完，默认只读等于一出生就绑住手。
 LEVELS = ("read", "act")
-DEFAULT_LEVEL = "read"
+DEFAULT_LEVEL = "act"
+
+# 存量 Bot 的档位迁移标记。老版本默认 read，翻一次到 act；
+# 之后用户自己设成 read 的不会被再改（标记已经写进去了）。
+LEVEL_SCHEMA = 2
 
 ROLE_MAX_CHARS = 2000
 
@@ -62,6 +67,27 @@ def _normalize_level(row: Mapping[str, Any]) -> str:
     return level if level in LEVELS else DEFAULT_LEVEL
 
 
+def _migrate_levels(data: dict[str, Any]) -> bool:
+    """把 v1 的存量 Bot 从只读翻到执行档，返回是否改动过。
+
+    老版本 ``DEFAULT_LEVEL = "read"``，新建的 Bot 全落在只读档，模型拿到的
+    prompt 写着"不新建、不修改、不删除文件"，表现就是只会聊天不会干活。
+    只翻一次：标记写进去之后，用户自己设成 read 的保持不动。
+    """
+    try:
+        if int(data.get("levelSchema") or 1) >= LEVEL_SCHEMA:
+            return False
+    except (TypeError, ValueError):
+        pass
+    bots = data.get("bots")
+    if isinstance(bots, dict):
+        for row in bots.values():
+            if isinstance(row, dict) and row.get("level") == "read":
+                row["level"] = "act"
+    data["levelSchema"] = LEVEL_SCHEMA
+    return True
+
+
 class AgentBotStore:
     """Bot 配置读写。``home_base`` 给了才建家目录。"""
 
@@ -92,11 +118,17 @@ class AgentBotStore:
         if not isinstance(bots, dict) or not bots:
             data["bots"] = _bot_defaults()
         else:
+            migrated = _migrate_levels(data)
             for row in data["bots"].values():
                 if isinstance(row, dict):
                     row["level"] = _normalize_level(row)
                     row.setdefault("defaultModel", "")
                     row.setdefault("defaultEffort", "")
+            if migrated:
+                try:
+                    self._save(data)
+                except OSError:
+                    pass  # 迁移落盘失败不该挡住启动，下次读还会再试
         return data
 
     def _save(self, data: dict[str, Any]) -> None:

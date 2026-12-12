@@ -161,7 +161,7 @@ function renderHead() {
   $("#whoRole").textContent = (bot.task || "").replace(/\s+/g, " ").slice(0, 160);
   $("#btnEdit").disabled = false;
   $("#btnClear").disabled = false;
-  $("#selLevel").value = bot.level || "read";
+  $("#selLevel").value = bot.level || "act";
 }
 
 /* ---------------- 模型 / 强度 ---------------- */
@@ -507,7 +507,7 @@ function fillEditor(bot) {
   form.name.value = bot?.name || "";
   form.task.value = bot?.task || "";
   form.defaultModel.value = bot?.defaultModel || "";
-  form.level.value = bot?.level || "read";
+  form.level.value = bot?.level || "act";
   form.enabled.checked = bot ? Boolean(bot.enabled) : true;
   $("#btnDelete").hidden = !bot;
   $("#editorNote").textContent = "";

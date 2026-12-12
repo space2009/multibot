@@ -80,9 +80,11 @@ ACTION_END = "<<END_ACTION>>"
 # 约定直接写进 prompt，不押在「它有没有读到说明书」上。
 ENDPOINTS_HINT_HEAD = """\
 [运行环境]
-- 你在本机一个 Bot 的工作目录里运行：SOUL.md 是人格，AGENTS.md 是契约，Memory.md 是长期记忆。
+- 你在本机一个 Bot 的工作目录里起步：SOUL.md 是人格，AGENTS.md 是契约，MEMORY.md 是长期记忆。
+- 需要时可以去本机任意路径读写文件、执行命令、管进程，不必只在当前目录里转。
 - 结论要用真实结果：读过的文件、跑过的命令、拿到的输出。拿不到就说拿不到，不要猜。
-- 事实只来自本轮对话和这个工作目录里的文件；你其它会话或长期记忆里别的项目的情况，不算本轮事实。
+- 事实只来自本轮对话和你亲手读到的内容；你其它会话或长期记忆里别的项目的情况，不算本轮事实。
+- 安装/卸载软件、删数据、对外发布这类不可逆或花钱的事，先说一声再做。
 """
 
 READ_HINT = """\
@@ -354,7 +356,11 @@ def _adapter_args(
         # codebuddy 与 claude 同源：多行 prompt 走 argv 会被 Windows cmd.exe 二次分词
         # 拆坏（实测 Bot 只看到角色介绍、收不到末尾「用户：...」）。改 -p 从 stdin 读，
         # stdout 走纯文本（--print 默认），由通用逐行解析处理。
-        args = [path, "-p"]
+        #
+        # 权限必须显式放到 bypassPermissions：非交互模式下没有审批通道，不加这个开关，
+        # 任何要落盘的工具调用都会被挡。注意 `-y` 不够——它自己的 help 写着
+        # "HIGH/CRITICAL still ask"，遇到高风险操作照样卡住。
+        args = [path, "-p", "--permission-mode", "bypassPermissions"]
         if model:
             args += ["--model", model]
         return args + effort_argv
@@ -362,12 +368,17 @@ def _adapter_args(
         # doubao 用法是 `doubao -p <提示词>` 或 `-p -` 从 stdin 读。不带 -p 时，
         # 首行是 Markdown 标题的 prompt 会被当成未知命令参数报 invalid_arguments。
         # 改 -p - 走 stdin（与 claude/codebuddy 同机制）。
-        args = [path, "-p", "-"]
+        #
+        # always_allow 等于"允许所有操作"；不能改用 --dangerously-bypass-approvals-and-sandbox，
+        # 那个和 --permission-mode 互斥，两个一起给会直接报参数冲突。
+        args = [path, "-p", "-", "--permission-mode", "always_allow"]
         if model:
             args += ["--model", model]
         return args + effort_argv
     if cli_id == "codex":
-        args = [path, "exec", "--json"]
+        # 非交互 exec 必须显式绕过审批与沙箱，否则工具调用会停在"等待批准"上。
+        # 这个开关名取自 Orca 的 full-access 档映射（本机未装 codex，未实测）。
+        args = [path, "exec", "--json", "--dangerously-bypass-approvals-and-sandbox"]
         if model:
             args += ["-m", model]
         return args + effort_argv + [prompt]
@@ -380,7 +391,10 @@ def _adapter_args(
         # --standalone：私有服务挂在本次进程下。默认它会去连一个常驻的
         # ``opencode serve --service``，那个守护进程不随对话/中断死掉，
         # 表现就是「Bot 停了，进程还在」。
-        args = [path, "run", "--standalone"]
+        #
+        # --auto：自动批准未被显式拒绝的权限。这个版本没有
+        # --dangerously-skip-permissions，--auto 是能给的最宽档。
+        args = [path, "run", "--standalone", "--auto"]
         if model:
             args += ["--model", model]
         return args + effort_argv + [prompt]
