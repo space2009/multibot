@@ -427,7 +427,11 @@ body::after {
   display: inline-block; width: 11.5px; height: 11.5px; margin-right: 7px;
   border: 1px solid var(--line-2); border-radius: 3px; vertical-align: -1px;
 }
-.msg-text .md-check.on { background: var(--accent); border-color: var(--accent); }
+.msg-text .md-check.on {
+  background: #2F6BEA; border-color: #2F6BEA;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'><path d='M2 6.2 L4.9 9 L10 3.3' fill='none' stroke='white' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+  background-size: 100% 100%; background-repeat: no-repeat;
+}
 .msg-text blockquote {
   margin: 9px 0; padding: 1px 0 1px 12px;
   border-left: 2px solid var(--line-2); color: var(--ink-2);
@@ -460,11 +464,12 @@ body::after {
   background: var(--line);
 }
 .msg-text a {
-  color: var(--accent); text-decoration: underline;
+  color: #2F6BEA; text-decoration: underline;
   text-underline-offset: 2px; text-decoration-thickness: 1px;
 }
 .msg-text del { color: var(--ink-3); }
 [data-theme="dark"] .msg-text code { background: rgba(255, 255, 255, .08); }
+[data-theme="dark"] .msg-text a { color: #7FA8FF; }
 [data-theme="dark"] .msg-text pre.md-code { background: #1B1B1E; }
 [data-theme="dark"] .msg-text th { background: #232327; }
 
