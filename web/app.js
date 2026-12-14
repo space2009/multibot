@@ -2706,7 +2706,7 @@ function capParamsHtml(cap) {
           .join("");
         field = `<select data-param="${escapeHtml(key)}">${opts}</select>`;
       } else {
-        field = `<input data-param="${escapeHtml(key)}" value="${escapeHtml(val)}" />`;
+        field = `<input data-param="${escapeHtml(key)}" value="${escapeHtml(val)}" placeholder="${escapeHtml(p.placeholder || "")}" />`;
       }
       return `<div class="cap-row"><span class="cap-k">${escapeHtml(label)}</span>${field}</div>`;
     })

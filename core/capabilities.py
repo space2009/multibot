@@ -791,8 +791,15 @@ class CapabilityStore:
                         errors="replace",
                     )
                     ok = proc.returncode == 0
-                    detail = (proc.stdout or proc.stderr or "").strip().splitlines()[0:1]
-                    detail = detail[0] if detail else ""
+                    out = (proc.stdout or "").strip()
+                    err = (proc.stderr or "").strip()
+                    if ok:
+                        lines = (out or err).splitlines()
+                        detail = lines[0] if lines else ""
+                    else:
+                        # 失败时最后一行才是真正的错（"Traceback..." 那行没信息）
+                        lines = (err or out).splitlines()
+                        detail = lines[-1] if lines else ""
                 except (OSError, subprocess.SubprocessError) as exc:
                     ok = False
                     detail = str(exc)
