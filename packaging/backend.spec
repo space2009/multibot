@@ -45,6 +45,9 @@ a = Analysis(
         (str(ROOT / "web"), "web"),
         # 建表语句是 .sql 文件，不带上就是空库，启动时 recover() 直接报 no such table
         (str(ROOT / "core" / "migrations"), "core/migrations"),
+        # 宿主版本从 package.json 读（能力商店的 minHost 校验要用）。
+        # 不带上，_host_version() 永远是 0.0.0，什么能力都装不上。
+        (str(ROOT / "package.json"), "."),
     ],
     hiddenimports=HIDDEN,
     hookspath=[],
