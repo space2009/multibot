@@ -80,6 +80,48 @@ def _newer(a: str, b: str) -> bool:
     return _ver_tuple(a) > _ver_tuple(b)
 
 
+_PYTHON_CACHE: dict[str, str] = {}
+
+
+def _is_python_exe(path: str) -> bool:
+    name = Path(path).name.lower()
+    return name.startswith(("python", "pypy")) and name.endswith(".exe") or name in ("python", "python3")
+
+
+def _resolve_python() -> str:
+    """能力脚本用哪个 Python。
+
+    打包后 sys.executable 是 multibot-backend.exe，拿它当解释器只会再拉起一个后端，
+    所以这里必须找一个真的 python：先看环境变量指认的，再问 py 启动器，最后找 PATH。
+    """
+    if _PYTHON_CACHE.get("path"):
+        return _PYTHON_CACHE["path"]
+
+    picked = ""
+    forced = str(os.environ.get("MULTIBOT_PYTHON") or "").strip()
+    if forced and Path(forced).is_file():
+        picked = forced
+    if not picked and _is_python_exe(sys.executable or ""):
+        picked = sys.executable
+    if not picked:
+        probe = [["py", "-3.12", "-c"], ["py", "-3", "-c"], ["python", "-c"], ["python3", "-c"]]
+        for head in probe:
+            cmd = head + ["import sys;print(sys.executable or '')"]
+            try:
+                proc = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=30,
+                    encoding="utf-8", errors="replace",
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            found = (proc.stdout or "").strip().splitlines()
+            if proc.returncode == 0 and found and Path(found[-1]).is_file():
+                picked = found[-1]
+                break
+    _PYTHON_CACHE["path"] = picked
+    return picked
+
+
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -559,8 +601,14 @@ class CapabilityStore:
         spec = manifest.get("run")
         if not isinstance(spec, dict) or not spec.get("cmd"):
             raise ValueError("这个能力没有声明 run.cmd")
+        python_exe = _resolve_python()
+        if not python_exe:
+            raise ValueError(
+                "找不到 Python 解释器。装一个 3.10+ 并加进 PATH，"
+                "或设环境变量 MULTIBOT_PYTHON 指向 python.exe"
+            )
         table = {
-            "python": sys.executable or "python",
+            "python": python_exe,
             "dir": str(cap_path),
             "input": input_path,
             "out": str(out_dir),
@@ -726,7 +774,7 @@ class CapabilityStore:
             detail = ""
             if isinstance(cmd, list) and cmd:
                 # 依赖检查也认 {python} {dir}，否则没法在宿主自己的解释器里探包
-                table = {"python": sys.executable or "python", "dir": str(self.cap_dir(_safe_id(cap_id)))}
+                table = {"python": _resolve_python() or "python", "dir": str(self.cap_dir(_safe_id(cap_id)))}
                 argv = []
                 for piece in cmd:
                     text = str(piece)
