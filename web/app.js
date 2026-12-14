@@ -2692,6 +2692,10 @@ function capParamsHtml(cap) {
       let field;
       if (type === "number") {
         field = `<input data-param="${escapeHtml(key)}" type="number" value="${escapeHtml(val)}" />`;
+      } else if (type === "file") {
+        // 清单/切点这类"给个文件"的参数，配一个系统选文件框，省得手抄路径
+        field = `<input data-param="${escapeHtml(key)}" data-accept="${escapeHtml(p.accept || "")}" value="${escapeHtml(val)}" placeholder="留空或选一个文件" />
+          <button type="button" class="btn tiny" data-act="pick-param" data-key="${escapeHtml(key)}">选择</button>`;
       } else if (type === "select" && Array.isArray(p.options)) {
         const opts = p.options
           .map((o) => {
@@ -2918,6 +2922,20 @@ $("#capList").addEventListener("click", async (e) => {
     }
     return;
   }
+  if (act === "pick-param") {
+    const key = btn.dataset.key || "";
+    const inputEl = card.querySelector(`[data-param="${key}"]`);
+    try {
+      const picked = await post("/capabilities/pick-file", {
+        title: `选择${key}`,
+        accept: inputEl?.dataset.accept || "",
+      });
+      if (picked.path && inputEl) inputEl.value = picked.path;
+    } catch (err) {
+      toast(`选文件失败：${err.message}`);
+    }
+    return;
+  }
   if (act === "deps") {
     if (note) note.textContent = "检查中…";
     try {
@@ -2925,7 +2943,9 @@ $("#capList").addEventListener("click", async (e) => {
       const rows = data.deps || [];
       if (note) {
         note.textContent = rows.length
-          ? rows.map((d) => `${d.ok ? "✓" : "✗"} ${d.label || d.id}${d.detail ? " " + d.detail : ""}${d.hint && !d.ok ? "（" + d.hint + "）" : ""}`).join("　")
+          ? rows.map((d) => d.ok
+              ? `✓ ${d.label || d.id}`
+              : `✗ ${d.label || d.id}${d.detail ? " " + d.detail.split("\n")[0].slice(0, 80) : ""}${d.hint ? "（" + d.hint + "）" : ""}`).join("　")
           : "这个能力没声明依赖";
       }
     } catch (err) {

@@ -725,9 +725,17 @@ class CapabilityStore:
             ok = True
             detail = ""
             if isinstance(cmd, list) and cmd:
+                # 依赖检查也认 {python} {dir}，否则没法在宿主自己的解释器里探包
+                table = {"python": sys.executable or "python", "dir": str(self.cap_dir(_safe_id(cap_id)))}
+                argv = []
+                for piece in cmd:
+                    text = str(piece)
+                    for key, val in table.items():
+                        text = text.replace("{" + key + "}", val)
+                    argv.append(text)
                 try:
                     proc = subprocess.run(
-                        [str(x) for x in cmd],
+                        argv,
                         capture_output=True,
                         text=True,
                         timeout=20,
