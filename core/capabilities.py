@@ -47,6 +47,9 @@ from typing import Any, Callable, Iterable, Mapping
 
 CAPABILITY_API = 1
 
+# 官方商店源：用户什么都不用填，打开商店就该看到列表。
+DEFAULT_CATALOG = "https://raw.githubusercontent.com/space2009/multibot/main/capabilities/catalog.json"
+
 # 各家 CLI 认的 skill 目录（相对 Bot 家目录），与 bot_home.SKILL_TARGET_DIRS 一致。
 SKILL_TARGET_DIRS = (".claude/skills", ".agents/skills")
 
@@ -310,7 +313,8 @@ class CapabilityStore:
 
     def catalog(self) -> dict[str, Any]:
         data = self._state()
-        source = str(data.get("catalogUrl") or "")
+        custom = str(data.get("catalogUrl") or "").strip()
+        source = custom or DEFAULT_CATALOG
         entries, error = self._read_catalog(source)
         installed = {row["id"]: row for row in self.installed()}
         rows: list[dict[str, Any]] = []
@@ -361,6 +365,7 @@ class CapabilityStore:
             )
         return {
             "source": source,
+            "custom": bool(custom),
             "error": error,
             "hostVersion": self.host_version,
             "capabilities": rows,
@@ -377,6 +382,10 @@ class CapabilityStore:
     def _fetch_zip(self, entry: Mapping[str, Any], dest: Path) -> Path:
         url = str(entry.get("url") or "")
         local = str(entry.get("path") or "")
+        origin = str(entry.get("origin") or "")
+        # 清单里的 url 常写成同目录的相对文件名，源在 http 上时要拼成完整地址。
+        if url and not url.startswith(("http://", "https://")) and origin.startswith(("http://", "https://")):
+            url = f"{origin.rstrip('/')}/{url.lstrip('/')}"
         if url.startswith(("http://", "https://")):
             with urllib.request.urlopen(url, timeout=120) as resp, dest.open("wb") as fh:  # noqa: S310
                 shutil.copyfileobj(resp, fh)

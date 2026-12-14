@@ -1,0 +1,14 @@
+{
+  "apiVersion": 1,
+  "capabilities": [
+    {
+      "id": "live-clip",
+      "name": "直播切片",
+      "version": "0.1.6",
+      "summary": "把一场直播录像切成竖屏带货短视频：本地转写、挑片段、烧字幕出片带封面。",
+      "url": "live-clip-0.1.6.zip",
+      "sha256": "c748c818b16af55fdff516ac6eec73aa01936a9028c3cc4bbd227e20ae161d65",
+      "size": 26678
+    }
+  ]
+}

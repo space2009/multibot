@@ -1445,7 +1445,12 @@ select {
 .cap-hint { font-size: 13px; color: var(--ink-3); }
 
 /* 商店 */
-.cap-src { display: flex; gap: 8px; margin-bottom: 10px; }
+.cap-src { display: flex; gap: 8px; margin: 8px 0 10px; }
+.cap-src-adv { margin-top: 12px; }
+.cap-src-adv > summary { font-size: 12.5px; color: var(--ink-3); cursor: pointer; list-style: none; }
+.cap-src-adv > summary::-webkit-details-marker { display: none; }
+.cap-src-adv > summary::before { content: "▸ "; }
+.cap-src-adv[open] > summary::before { content: "▾ "; }
 .cap-src input { flex: 1; min-width: 0; }
 .cap-store-list {
   display: flex; flex-direction: column; gap: 8px;

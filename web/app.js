@@ -2981,12 +2981,9 @@ async function loadStore() {
     const data = await api("/capabilities/catalog");
     capState.store = data;
     capState.storeRows = data.capabilities || [];
-    $("#capSrc").value = data.source || "";
-    note.textContent = data.error
-      ? data.error
-      : capState.storeRows.length
-        ? `共 ${capState.storeRows.length} 个能力 · 宿主 v${data.hostVersion}`
-        : "清单里还没有能力";
+    $("#capSrc").value = data.custom ? data.source || "" : "";
+    const where = data.error ? data.error : `共 ${capState.storeRows.length} 个能力 · 宿主 v${data.hostVersion}`;
+    note.textContent = where;
     renderStore();
   } catch (err) {
     note.textContent = `读取失败：${err.message}`;
@@ -2996,7 +2993,7 @@ async function loadStore() {
 function renderStore() {
   const box = $("#capStoreList");
   if (!capState.storeRows.length) {
-    box.innerHTML = `<div class="empty"><span>没有可装的能力。先填商店源，再点「保存源」。</span></div>`;
+    box.innerHTML = `<div class="empty"><span>商店里暂时没有可装的能力。</span></div>`;
     return;
   }
   box.innerHTML = capState.storeRows

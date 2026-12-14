@@ -403,12 +403,15 @@
 <!-- ============ 能力商店 ============ -->
 <dialog id="capStore" class="editor cap-store">
   <h2>能力商店</h2><button type="button" class="m-x" data-close title="关闭"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M3 3l6 6M9 3L3 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>
-  <div class="cap-src">
-    <input id="capSrc" placeholder="商店源：https://…/catalog.json，或本地目录 / catalog.json 路径" />
-    <button type="button" id="capSrcSave" class="btn tiny">保存源</button>
-  </div>
   <p class="note muted" id="capStoreNote">正在读取清单…</p>
   <div class="cap-store-list" id="capStoreList"></div>
+  <details class="cap-src-adv">
+    <summary>自定义源（高级）</summary>
+    <div class="cap-src">
+      <input id="capSrc" placeholder="https://…/catalog.json，或本机目录 / catalog.json 路径；留空用官方源" />
+      <button type="button" id="capSrcSave" class="btn tiny">保存源</button>
+    </div>
+  </details>
 </dialog>
 
 <!-- ============ CLI 管理 ============ -->
