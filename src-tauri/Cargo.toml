@@ -1,6 +1,6 @@
 [package]
 name = "multibot"
-version = "0.6.0"
+version = "0.6.1"
 description = "多 Bot 协作系统"
 authors = ["you"]
 edition = "2021"
@@ -26,4 +26,5 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
+
 
