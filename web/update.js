@@ -1,4 +1,4 @@
-// 桌面版的「检查更新」入口。
+// 桌面版的「检查更新」入口：启动时静默查一次，之后定时再查；查到新版只提示，不自动下载。
 // 在普通浏览器里打开页面时 window.__TAURI__ 不存在，这个文件什么都不做。
 (function () {
   const tauri = window.__TAURI__;
@@ -6,7 +6,18 @@
   if (!tauri || !tauri.core || !btn) return;
 
   const invoke = tauri.core.invoke;
-  let busy = false;
+
+  // 定时节奏：启动后 10 秒先查一次（让首屏先起来），之后每 6 小时一次。
+  const START_DELAY_MS = 10 * 1000;
+  const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
+  // 页面刷得太勤时不重复查：距上次检查不到这个间隔就先等。
+  const MIN_GAP_MS = 30 * 60 * 1000;
+
+  const IDLE_TEXT = '检查更新';
+
+  let busy = false;      // 正在下载 / 安装：这时绝不能再查，查一次会把已下载的包清掉
+  let pending = null;    // 查到但还没处理的新版本
+  let timer = 0;
 
   btn.hidden = false;
 
@@ -14,10 +25,57 @@
     btn.textContent = s;
   }
 
+  /* 空闲态：有 pending 就一直显示新版本号，别被一次失败或收尾刷回「检查更新」 */
+  function setIdle() {
+    btn.classList.toggle('has-update', Boolean(pending));
+    setText(pending ? '新版本 ' + pending.version : IDLE_TEXT);
+  }
+
   function reset() {
     busy = false;
     btn.disabled = false;
-    setText('检查更新');
+    setIdle();
+  }
+
+  function markFound(info) {
+    pending = info;
+    btn.hidden = false;
+    setIdle();
+    // 同一个版本只提醒一次：不然每 6 小时弹一遍，成了骚扰
+    const notified = localStorage.getItem('update.notified') || '';
+    if (notified !== info.version) {
+      localStorage.setItem('update.notified', info.version);
+      if (typeof toast === 'function') {
+        toast('发现新版本 ' + info.version + '，点左下角更新');
+      }
+    }
+  }
+
+  async function check() {
+    if (busy) return null;
+    const info = await invoke('check_update');
+    localStorage.setItem('update.checkedAt', String(Date.now()));
+    if (info) markFound(info);
+    else if (!busy) {
+      pending = null;
+      setIdle();
+    }
+    return info;
+  }
+
+  /* 定时检查：没网、源挂了都静默跳过，不打扰；全部失败也不改按钮文案 */
+  async function silentCheck() {
+    if (busy) return;
+    try {
+      await check();
+    } catch {
+      /* 下次定时再试 */
+    }
+  }
+
+  function arm() {
+    if (timer) clearInterval(timer);
+    timer = setInterval(silentCheck, CHECK_EVERY_MS);
   }
 
   tauri.event
@@ -35,10 +93,12 @@
     if (busy) return;
     busy = true;
     btn.disabled = true;
-    setText('检查中…');
+    setText(pending ? '准备下载…' : '检查中…');
 
     try {
-      const info = await invoke('check_update');
+      // 定时检查已经查到了就直接进下载流程，不再白查一遍
+      let info = pending;
+      if (!info) info = await check();
 
       if (!info) {
         setText('已是最新');
@@ -75,4 +135,9 @@
       reset();
     }
   });
+
+  // 启动：距上次检查够久就排一次静默检查，然后挂上定时器。
+  const since = Date.now() - Number(localStorage.getItem('update.checkedAt') || 0);
+  setTimeout(silentCheck, since >= MIN_GAP_MS ? START_DELAY_MS : MIN_GAP_MS - since);
+  arm();
 })();

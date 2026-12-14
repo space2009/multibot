@@ -7,12 +7,19 @@ const $$ = (sel) => Array.prototype.slice.call(document.querySelectorAll(sel));
 
 const state = {
   bots: [],
+  groups: [],
   clis: [],
   missing: [],
   hasNpm: true,
   installing: null,
   currentId: null,
+  // 群聊选中时 currentId 为 null、currentGroupId 有值：两种会话互斥。
+  currentGroupId: null,
+  editingGroupId: null,
   running: false,
+  // 是否黏底跟随：用户往上翻阅读就暂停，期间新消息不抢滚动位置，
+  // 底部浮出圆形 ↓ 按钮，点回最新再恢复跟随。
+  followLatest: true,
   streamAbort: null,
   editingId: null,
   menuBotId: null,
@@ -95,9 +102,43 @@ function botAvatarClass(bot) {
   return "av-" + ((Math.max(i, 0) % AV_COLORS) + 1);
 }
 
+// 距底部不超过这个距离算贴底跟随；翻上去超过它就暂停，不把人拽回去。
+const SCROLL_FOLLOW_GAP = 48;
+
+function messageBox() {
+  return $("#messages");
+}
+
 function scrollBottom() {
-  const box = $("#messages");
+  // 翻上去阅读期间，新消息 / 流式增量都不抢滚动位置。
+  if (!state.followLatest) return;
+  const box = messageBox();
   box.scrollTop = box.scrollHeight;
+}
+
+function atBottom() {
+  const box = messageBox();
+  const gap = box.scrollHeight - box.scrollTop - box.clientHeight;
+  return gap <= SCROLL_FOLLOW_GAP;
+}
+
+function updateJumpLatest() {
+  const btn = $("#jumpLatest");
+  if (!btn) return;
+  const hasMsg = messageBox().querySelector(".msg") !== null;
+  btn.hidden = !hasMsg || state.followLatest;
+}
+
+function jumpToLatest() {
+  const box = messageBox();
+  box.scrollTop = box.scrollHeight;
+  state.followLatest = true;
+  updateJumpLatest();
+}
+
+function onMessagesScroll() {
+  state.followLatest = atBottom();
+  updateJumpLatest();
 }
 
 const EMPTY_ICON = `<svg width="26" height="26" viewBox="0 0 26 26" fill="none">
@@ -320,7 +361,8 @@ async function loadBots() {
     return;
   }
   const stillThere = state.bots.some((b) => b.id === state.currentId);
-  if (!stillThere) await selectBot(state.bots[0].id);
+  // 正在看群聊时不要被"重载 Bot 列表"踢回某个 Bot。
+  if (!stillThere && !currentGroup()) await selectBot(state.bots[0].id);
 }
 
 function renderBots() {
@@ -384,10 +426,162 @@ function renderBots() {
 
     list.append(li);
   }
+  renderGroups();
+}
+
+/* ---------------- 群聊 ---------------- */
+
+function currentGroup() {
+  return state.groups.find((g) => g.id === state.currentGroupId) || null;
+}
+
+function botByName(name) {
+  return state.bots.find((b) => b.name === name) || null;
+}
+
+function memberNames(group) {
+  const names = (group?.members || [])
+    .map((id) => (state.bots.find((b) => b.id === id) || {}).name)
+    .filter(Boolean);
+  return names.join("、");
+}
+
+function renderGroups() {
+  const list = $("#groupList");
+  if (!list) return;
+  list.innerHTML = "";
+  $("#groupCount").textContent = state.groups.length;
+
+  for (const group of state.groups) {
+    const li = document.createElement("li");
+    li.className = "bot" + (group.id === state.currentGroupId ? " active" : "");
+    li.dataset.id = group.id;
+    li.title = group.name;
+
+    const av = document.createElement("span");
+    av.className = "av grp-av";
+    av.innerHTML =
+      '<svg width="14" height="14" viewBox="0 0 14 14" fill="none">' +
+      '<circle cx="4.6" cy="5.2" r="1.9" stroke="currentColor" stroke-width="1.3"/>' +
+      '<circle cx="9.4" cy="5.2" r="1.9" stroke="currentColor" stroke-width="1.3"/>' +
+      '<path d="M2.2 11.4c.5-1.7 1.9-2.6 4-2.6M11.8 11.4c-.5-1.7-1.9-2.6-4-2.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>';
+
+    const txt = document.createElement("span");
+    txt.className = "bot-txt";
+    const name = document.createElement("span");
+    name.className = "bot-n";
+    name.textContent = group.name;
+    const meta = document.createElement("span");
+    meta.className = "bot-s";
+    const parts = [memberNames(group) || "没有成员"];
+    if (group.id === state.currentGroupId && state.running) parts.push("运行中");
+    meta.textContent = parts.join(" · ");
+    txt.append(name, meta);
+
+    const more = document.createElement("button");
+    more.className = "bot-more";
+    more.title = "群设置";
+    more.innerHTML =
+      '<svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor">' +
+      '<circle cx="2.6" cy="7" r="1.15"/><circle cx="7" cy="7" r="1.15"/><circle cx="11.4" cy="7" r="1.15"/></svg>';
+
+    li.append(av, txt, more);
+
+    li.addEventListener("click", (e) => {
+      if (e.target.closest(".bot-more")) return;
+      selectGroup(group.id);
+    });
+    li.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      state.menuBotId = null;
+      state.menuGroupId = group.id;
+      selectGroup(group.id);
+      showPop($("#groupMenu"), pointAnchor(e.clientX, e.clientY));
+    });
+    more.addEventListener("click", (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      state.menuGroupId = group.id;
+      const same = openPop === $("#groupMenu") && Date.now() - popOpenAt > 240;
+      if (same) {
+        hidePop();
+        return;
+      }
+      showPop($("#groupMenu"), more);
+    });
+
+    list.append(li);
+  }
+}
+
+async function loadGroups() {
+  try {
+    const data = await api("/ai/groups");
+    state.groups = data.groups || [];
+  } catch {
+    state.groups = [];
+  }
+  renderGroups();
+}
+
+async function selectGroup(groupId) {
+  state.currentGroupId = groupId;
+  state.currentId = null;
+  // 和切 Bot 一样：旧的流式气泡、状态条、历史、运行标记全部丢掉，避免串台。
+  liveBubble = null;
+  hideStatus();
+  state.history = [];
+  setRunning(false);
+  renderBots();
+  renderHead();
+  $("#messages").innerHTML = "";
+  state.followLatest = true;
+  updateJumpLatest();
+  await loadGroupMessages();
+  await resumeGroupIfRunning();
+}
+
+async function loadGroupMessages() {
+  const group = currentGroup();
+  if (!group) return;
+  const gid = group.id;
+  liveBubble = null;
+  try {
+    const data = await api(`/ai/groups/messages?groupId=${encodeURIComponent(gid)}`);
+    if (state.currentGroupId !== gid) return;
+    const rows = data.messages || [];
+    state.history = rows.map((row) => ({
+      role: row.role,
+      text: row.text,
+      author: row.author,
+    }));
+    if (!rows.length) {
+      $("#messages").innerHTML = emptyBlock(`「${group.name}」还没开过口，先抛个话题。`);
+      updateJumpLatest();
+      return;
+    }
+    $("#messages").innerHTML = "";
+    for (const row of rows) {
+      if (row.role === "user") {
+        addMessage("user", row.text || "");
+        continue;
+      }
+      const who =
+        botByName(row.author) ||
+        (row.author ? { id: row.botId || "", name: row.author } : null);
+      addMessage("assistant", row.text || "", null, who);
+    }
+    scrollBottom();
+    updateJumpLatest();
+  } catch (err) {
+    if (state.currentGroupId !== gid) return;
+    $("#messages").innerHTML = `<div class="err">读取群记录失败：${err.message}</div>`;
+  }
 }
 
 async function selectBot(botId) {
   state.currentId = botId;
+  state.currentGroupId = null;
   // 切换先丢掉上一个 Bot 本轮留在前端的临时视图态：在写的回答气泡、状态条、
   // 历史数组和运行标记。否则上一个 Bot 未完成的历史请求 / 流式回调回来时，
   // 会写进新 Bot 的消息区（串台）。
@@ -398,6 +592,9 @@ async function selectBot(botId) {
   renderBots();
   renderHead();
   $("#messages").innerHTML = "";
+  // 换 Bot 重新贴底跟随，先藏回最新按钮。
+  state.followLatest = true;
+  updateJumpLatest();
   await Promise.all([loadOptions(), loadHistory(), resumeIfRunning()]);
 }
 
@@ -410,8 +607,20 @@ function menuBot() {
 }
 
 function renderHead() {
+  const group = currentGroup();
   const bot = currentBot();
   const input = $("#input");
+  // 群聊里没有"某一个 Bot 的模型/档位"，这一排 chip 收起来。
+  const hideChips = Boolean(group);
+  for (const id of ["#modelBtn", "#effortBtn", "#levelBtn"]) $(id).hidden = hideChips;
+
+  if (group) {
+    $("#whoName").textContent = group.name;
+    $("#whoRole").textContent = "群聊 · " + (memberNames(group) || "没有成员");
+    input.placeholder = `给「${group.name}」说点什么，@ 指定谁来答…`;
+    syncChips();
+    return;
+  }
   if (!bot) {
     $("#whoName").textContent = "未选择 Bot";
     $("#whoRole").textContent = "";
@@ -459,6 +668,117 @@ $("#botMenu").addEventListener("click", (e) => {
         }
       }
     );
+  }
+});
+
+/* ---------------- 群聊菜单 / 新建群聊 ---------------- */
+
+$("#btnNewGroup").addEventListener("click", () => openGroupEditor(null));
+$("#btnGroupCancel").addEventListener("click", () => closeDlg($("#groupEditor")));
+
+$("#groupMenu").addEventListener("click", (e) => {
+  const item = e.target.closest(".pop-item");
+  if (!item) return;
+  hidePop();
+  const group = state.groups.find((g) => g.id === state.menuGroupId) || null;
+  if (!group) return;
+
+  if (item.dataset.act === "edit") {
+    openGroupEditor(group);
+  } else if (item.dataset.act === "del") {
+    askConfirm(
+      {
+        title: "删除群聊",
+        text: `确定删除「<b>${escapeHtml(group.name)}</b>」吗？`,
+        box: "这个群的对话记录和成员配置会一起删掉，Bot 本身不受影响。",
+        okLabel: "删除",
+      },
+      async () => {
+        try {
+          const data = await post("/ai/groups/delete", { groupId: group.id });
+          if (!data.ok) throw new Error(data.reason || "删除失败");
+          if (state.currentGroupId === group.id) state.currentGroupId = null;
+          await loadGroups();
+          if (!state.currentGroupId) {
+            if (state.bots.length) await selectBot(state.bots[0].id);
+            else {
+              renderHead();
+              $("#messages").innerHTML = emptyBlock("还没有 Bot，点左上角 + 新建一个。");
+            }
+          }
+          toast(`已删除群聊「${group.name}」`);
+        } catch (err) {
+          toast(`删除失败：${err.message}`);
+        }
+      }
+    );
+  }
+});
+
+function openGroupEditor(group) {
+  state.editingGroupId = group ? group.id : null;
+  $("#groupTitle").textContent = group ? "编辑群聊" : "新建群聊";
+  $("#groupNote").textContent = "";
+  $("#groupForm").elements.name.value = group ? group.name : "";
+
+  const box = $("#groupMembers");
+  box.innerHTML = "";
+  // 只有"能干活"的 Bot 能进群：启用 + 绑了 CLI。
+  const usable = state.bots.filter((b) => b.cliId && b.enabled !== false);
+  const chosen = new Set(group ? group.members || [] : usable.slice(0, 2).map((b) => b.id));
+  if (!usable.length) {
+    box.innerHTML = '<div class="member-s">还没有能进群的 Bot：先去建一个并绑上 CLI。</div>';
+  }
+  for (const bot of usable) {
+    const row = document.createElement("label");
+    row.className = "member";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.value = bot.id;
+    cb.checked = chosen.has(bot.id);
+    const av = document.createElement("span");
+    av.className = "av " + botAvatarClass(bot);
+    av.textContent = initial(bot.name);
+    const n = document.createElement("span");
+    n.className = "member-n";
+    n.textContent = bot.name;
+    const s = document.createElement("span");
+    s.className = "member-s";
+    s.textContent = bot.cliId;
+    row.append(cb, av, n, s);
+    box.append(row);
+  }
+  openDlg($("#groupEditor"));
+}
+
+$("#groupForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const name = ($("#groupForm").elements.name.value || "").trim();
+  const members = $$("#groupMembers input:checked").map((el) => el.value);
+  if (!name) {
+    $("#groupNote").textContent = "群名必填";
+    return;
+  }
+  if (!members.length) {
+    $("#groupNote").textContent = "至少勾一个 Bot";
+    return;
+  }
+  const editing = state.editingGroupId;
+  try {
+    const data = editing
+      ? await post("/ai/groups/update", { groupId: editing, name, members })
+      : await post("/ai/groups/create", { name, members });
+    closeDlg($("#groupEditor"));
+    await loadGroups();
+    if (editing) {
+      renderHead();
+      toast("群聊已更新");
+    } else {
+      await selectGroup(data.group.id);
+      toast(`群聊「${name}」建好了`);
+    }
+  } catch (err) {
+    $("#groupNote").textContent = err.message;
   }
 });
 
@@ -1293,7 +1613,7 @@ function streamMd(el, chunk) {
 
 /* ---------------- 会话 ---------------- */
 
-function addMessage(role, text, atts) {
+function addMessage(role, text, atts, who) {
   const wrap = document.createElement("div");
   wrap.className = role === "user" ? "msg me" : "msg ai";
   let textEl = null;
@@ -1305,7 +1625,8 @@ function addMessage(role, text, atts) {
     if (atts && atts.length) bubble.append(buildAttachmentPreview(atts));
     wrap.append(bubble);
   } else {
-    const bot = currentBot();
+    // who：接力过来发言的另一个 Bot。不给就是当前这个会话的 Bot。
+    const bot = who || currentBot();
     const av = document.createElement("span");
     av.className = "av " + botAvatarClass(bot);
     av.textContent = initial(bot?.name);
@@ -1327,6 +1648,7 @@ function addMessage(role, text, atts) {
 
   $("#messages").append(wrap);
   scrollBottom();
+  updateJumpLatest();
   return textEl;
 }
 
@@ -1342,13 +1664,19 @@ async function loadHistory() {
     state.history = rows;
     if (!rows.length) {
       $("#messages").innerHTML = emptyBlock(`和 ${bot.name} 的第一句话，从这里开始。`);
+      updateJumpLatest();
       return;
     }
     $("#messages").innerHTML = "";
     for (const row of rows) {
-      addMessage(row.role === "user" ? "user" : "assistant", row.text || "", row.attachments || []);
+      // author 是接力过来发言的另一个 Bot；按名字找回它的身份拿头像配色。
+      const who = row.author
+        ? state.bots.find((b) => b.name === row.author) || { id: "", name: row.author }
+        : null;
+      addMessage(row.role === "user" ? "user" : "assistant", row.text || "", row.attachments || [], who);
     }
     scrollBottom();
+    updateJumpLatest();
   } catch (err) {
     if (state.currentId !== botId) return;
     $("#messages").innerHTML = `<div class="err">读取会话失败：${err.message}</div>`;
@@ -1433,29 +1761,162 @@ function hideStatus() {
 
 const TOOL_ICON = `<span class="tool-ico"><svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M3 4l2 2-2 2M6.6 8h2.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`;
 
+/* ---------------- 工具条：同名连续调用聚成一条 ×N ---------------- */
+// 后端一次调用发两条事件（running → ok/error），同名连着的就地并进同一条，
+// 不再一条事件一个块；点开才看逐条明细。
+let toolGroups = [];
+
+function resetToolGroups() {
+  toolGroups = [];
+}
+
+function fmtToolMs(ms) {
+  if (typeof ms !== "number" || ms < 0) return "";
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
+}
+
+function renderToolRows(g) {
+  g.rows.innerHTML = "";
+  g.items.forEach((item, i) => {
+    const row = document.createElement("div");
+    row.className = "tool-row";
+    row.dataset.state = item.state;
+    const idx = document.createElement("span");
+    idx.className = "tool-row-i";
+    idx.textContent = `#${i + 1}`;
+    const sum = document.createElement("span");
+    sum.className = "tool-row-s";
+    sum.textContent = item.summary || g.name;
+    const ms = document.createElement("span");
+    ms.className = "tool-row-m";
+    ms.textContent = item.state === "running" ? "…" : fmtToolMs(item.ms);
+    row.append(idx, sum, ms);
+    g.rows.append(row);
+  });
+}
+
+function paintToolGroup(g) {
+  let label = `工具 · ${g.name}`;
+  if (g.items.length > 1) label += ` ×${g.items.length}`;
+  if (g.pending > 0) {
+    label += " · 运行中";
+  } else {
+    const total = g.items.reduce((sum, item) => sum + (item.ms || 0), 0);
+    if (total) label += ` · ${fmtToolMs(total)}`;
+  }
+  g.el.querySelector(".tool-n").textContent = label;
+  g.el.dataset.state = g.pending > 0 ? "running" : g.items.some((it) => it.state === "error") ? "error" : "ok";
+  g.el.dataset.multi = g.items.length > 1 ? "true" : "false";
+  if (g.open) renderToolRows(g);
+}
+
+function newToolGroup(name) {
+  const el = document.createElement("div");
+  el.className = "tool";
+  el.dataset.state = "running";
+  el.innerHTML = TOOL_ICON;
+  const n = document.createElement("span");
+  n.className = "tool-n";
+  n.textContent = `工具 · ${name}`;
+  el.append(n);
+
+  const rows = document.createElement("div");
+  rows.className = "tool-rows";
+  rows.hidden = true;
+
+  const g = { name, items: [], pending: 0, el, rows, open: false };
+  el.addEventListener("click", () => {
+    if (g.items.length < 2) return;
+    g.open = !g.open;
+    rows.hidden = !g.open;
+    el.dataset.open = g.open ? "true" : "false";
+    if (g.open) renderToolRows(g);
+    scrollBottom();
+  });
+
+  $("#messages").append(el, rows);
+  toolGroups.push(g);
+  return g;
+}
+
+/** 把收尾事件并回还在跑的那条；配不上就返回 false。 */
+function settleToolGroup(name, ev) {
+  for (let i = toolGroups.length - 1; i >= 0; i -= 1) {
+    const g = toolGroups[i];
+    if (g.name !== name || g.pending < 1) continue;
+    const item = [...g.items].reverse().find((it) => it.state === "running");
+    if (!item) continue;
+    item.state = ev.status === "error" ? "error" : "ok";
+    item.ms = typeof ev.ms === "number" ? ev.ms : null;
+    if (ev.summary) item.summary = ev.summary;
+    g.pending -= 1;
+    paintToolGroup(g);
+    return true;
+  }
+  return false;
+}
+
 function handleEvent(ev) {
   switch (ev.type) {
     case "start":
+      resetToolGroups();
       showStatus(`已启动 ${ev.cli || ""}`.trim());
       break;
     case "status":
       if (ev.text) showStatus(ev.text);
       break;
+    case "handoff": {
+      hideStatus();
+      liveBubble = null;
+      resetToolGroups();
+      const relay = document.createElement("div");
+      relay.className = "relay" + (ev.ok === false ? " relay-off" : "");
+      relay.textContent =
+        ev.ok === false
+          ? `↳ 没转给 ${ev.botName || "它"}：${ev.reason || "它正忙"}`
+          : `↳ 交给 ${ev.botName || "它"} 接着看`;
+      $("#messages").append(relay);
+      if (ev.ok !== false) showStatus(`${ev.botName || "它"} 正在看…`);
+      scrollBottom();
+      break;
+    }
     case "delta": {
       hideStatus();
-      if (!liveBubble) liveBubble = addMessage("assistant", "");
+      if (ev.botId) {
+        // 接力过来的另一个 Bot：单独一条气泡，不接在上一个 Bot 的正文后面。
+        if (!liveBubble || liveBubble.dataset.bot !== ev.botId) {
+          liveBubble = addMessage("assistant", "", null, {
+            id: ev.botId,
+            name: ev.botName || "Bot",
+          });
+          liveBubble.dataset.bot = ev.botId;
+        }
+      } else if (!liveBubble || liveBubble.dataset.bot) {
+        liveBubble = addMessage("assistant", "");
+      }
       streamMd(liveBubble, ev.text || "");
       break;
     }
     case "tool": {
-      const chip = document.createElement("div");
-      chip.className = "tool";
-      chip.innerHTML = TOOL_ICON;
-      const n = document.createElement("span");
-      n.className = "tool-n";
-      n.textContent = `工具 · ${ev.name || ev.tool || "调用"}`;
-      chip.append(n);
-      $("#messages").append(chip);
+      const name = ev.name || ev.tool || "调用";
+      const status = ev.status || "running";
+      if (status === "running") {
+        // 正文已经流出来之后又是一批调用：另起一条，不并进上一批。
+        const last = liveBubble ? null : toolGroups[toolGroups.length - 1];
+        const g = last && last.name === name ? last : newToolGroup(name);
+        g.items.push({ summary: ev.summary || "", ms: null, state: "running" });
+        g.pending += 1;
+        paintToolGroup(g);
+      } else if (!settleToolGroup(name, ev)) {
+        // 配不上的收尾事件（跨轮 / 重启续上）：单独落地，别吞掉。
+        const g = newToolGroup(name);
+        g.items.push({
+          summary: ev.summary || "",
+          ms: typeof ev.ms === "number" ? ev.ms : null,
+          state: status === "error" ? "error" : "ok",
+        });
+        paintToolGroup(g);
+      }
       scrollBottom();
       break;
     }
@@ -1478,12 +1939,48 @@ function handleEvent(ev) {
       scrollBottom();
       break;
     }
+    /* ---- 群聊：这一轮叫了谁、谁在说、谁被跳过 ---- */
+    case "group": {
+      hideStatus();
+      liveBubble = null;
+      resetToolGroups();
+      const names = (ev.queue || []).map((m) => m.name).join("、");
+      const line = document.createElement("div");
+      line.className = "relay";
+      line.textContent = names ? `↳ 这一轮由 ${names} 接` : "↳ 这一轮没人接";
+      $("#messages").append(line);
+      scrollBottom();
+      break;
+    }
+    case "member": {
+      hideStatus();
+      liveBubble = null;
+      resetToolGroups();
+      showStatus(`${ev.botName || "它"} 正在说…`);
+      break;
+    }
+    case "skip": {
+      hideStatus();
+      const line = document.createElement("div");
+      line.className = "relay relay-off";
+      line.textContent = `↳ 跳过 ${ev.botName || "它"}：${ev.reason || "它正忙"}`;
+      $("#messages").append(line);
+      scrollBottom();
+      break;
+    }
+    case "end": {
+      hideStatus();
+      liveBubble = null;
+      resetToolGroups();
+      break;
+    }
     default:
       break;
   }
 }
 
 async function send() {
+  if (state.currentGroupId) return sendGroup();
   const bot = currentBot();
   const input = $("#input");
   const text = input.value.trim();
@@ -1504,6 +2001,7 @@ async function send() {
   state.history.push({ role: "user", text, attachments: atts });
   liveBubble = null;
   input.value = "";
+  closeAt();
   autoGrow();
   pendingAtts = [];
   renderAttachments();
@@ -1514,6 +2012,8 @@ async function send() {
   const controller = new AbortController();
   state.streamAbort = controller;
   let reply = "";
+  let relayName = "";
+  let relayReply = "";
 
   try {
     const res = await fetch("/ai/chat", {
@@ -1536,11 +2036,22 @@ async function send() {
     await readStream(res, (ev) => {
       // 流回来时若已经切到别的 Bot，旧 Bot 的事件不再写当前视图、也不进历史。
       if (state.currentId !== botId) return;
-      if (ev.type === "delta") reply += ev.text || "";
+      if (ev.type === "delta") {
+        // 带 botId 的是接力过来的另一个 Bot，不能混进当前 Bot 的正文。
+        if (ev.botId) {
+          relayName = ev.botName || relayName;
+          relayReply += ev.text || "";
+        } else {
+          reply += ev.text || "";
+        }
+      }
       handleEvent(ev);
     });
     if (reply && state.currentId === botId) {
       state.history.push({ role: "assistant", text: reply });
+    }
+    if (relayReply && state.currentId === botId) {
+      state.history.push({ role: "assistant", author: relayName, text: relayReply });
     }
   } catch (err) {
     if (err.name !== "AbortError" && state.currentId === botId) {
@@ -1555,6 +2066,110 @@ async function send() {
       setRunning(false);
     }
     if (state.streamAbort === controller) state.streamAbort = null;
+  }
+}
+
+/* ---------------- 群聊：一轮 ---------------- */
+
+async function sendGroup() {
+  const group = currentGroup();
+  const input = $("#input");
+  const text = input.value.trim();
+  if (!group || !text) return;
+  if (state.running) return;
+
+  const gid = group.id;
+  const empty = $("#messages").querySelector(".empty");
+  if (empty) empty.remove();
+
+  addMessage("user", text);
+  state.history.push({ role: "user", text });
+  liveBubble = null;
+  input.value = "";
+  closeAt();
+  autoGrow();
+  setRunning(true);
+  $("#hint").textContent = "";
+  showStatus("把话带到群里");
+
+  const controller = new AbortController();
+  state.streamAbort = controller;
+  // 每个成员的回答单独攒一条历史：切换成员时把上一条落下来。
+  let speaker = "";
+  let said = "";
+  const flush = () => {
+    if (speaker && said.trim()) {
+      state.history.push({ role: "assistant", author: speaker, text: said });
+    }
+    speaker = "";
+    said = "";
+  };
+
+  try {
+    const res = await fetch("/ai/groups/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ groupId: gid, message: text }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.reason || data.code || `HTTP ${res.status}`);
+    }
+    await readStream(res, (ev) => {
+      if (state.currentGroupId !== gid) return;
+      if (ev.type === "member") {
+        flush();
+        speaker = ev.botName || "";
+      } else if (ev.type === "delta" && ev.botId) {
+        said += ev.text || "";
+      }
+      handleEvent(ev);
+    });
+    flush();
+  } catch (err) {
+    if (err.name !== "AbortError" && state.currentGroupId === gid) {
+      const box = document.createElement("div");
+      box.className = "err";
+      box.textContent = err.message;
+      $("#messages").append(box);
+    }
+  } finally {
+    if (state.currentGroupId === gid) {
+      hideStatus();
+      setRunning(false);
+    }
+    if (state.streamAbort === controller) state.streamAbort = null;
+  }
+}
+
+/* 群聊正在跑时切回来：每个成员是各自一条流，没法从中间接回，
+   所以只轮询到跑完，再把这轮完整记录拉一遍。 */
+async function resumeGroupIfRunning() {
+  const group = currentGroup();
+  if (!group) return;
+  const gid = group.id;
+  try {
+    const live = await api(`/ai/groups/live?groupId=${encodeURIComponent(gid)}`);
+    if (state.currentGroupId !== gid || !live.running) return;
+    setRunning(true);
+    showStatus("这个群还在跑，等这一轮说完…");
+    while (state.currentGroupId === gid) {
+      await new Promise((r) => setTimeout(r, 2000));
+      if (state.currentGroupId !== gid) return;
+      const now = await api(`/ai/groups/live?groupId=${encodeURIComponent(gid)}`);
+      if (!now.running) break;
+    }
+    if (state.currentGroupId !== gid) return;
+    hideStatus();
+    await loadGroupMessages();
+  } catch {
+    /* 接不上就当没在跑 */
+  } finally {
+    if (state.currentGroupId === gid) {
+      hideStatus();
+      setRunning(false);
+    }
   }
 }
 
@@ -1588,10 +2203,14 @@ async function resumeIfRunning() {
 /* ---------------- 对话右键菜单 ---------------- */
 
 function historyToMarkdown() {
+  const group = currentGroup();
   const bot = currentBot();
-  const lines = [`# 和 ${bot?.name || "Bot"} 的对话`, ""];
+  const fallback = group ? group.name : bot?.name || "Bot";
+  const lines = [group ? `# 群聊「${group.name}」的对话` : `# 和 ${fallback} 的对话`, ""];
   for (const row of state.history) {
-    lines.push(row.role === "user" ? "**我**" : `**${bot?.name || "Bot"}**`, "");
+    // 群里的每条回答标它的发言人；私聊里接力过来的也标名字。
+    const who = row.role === "user" ? "我" : row.author || fallback;
+    lines.push(`**${who}**`, "");
     lines.push(String(row.text || "").trim() || "（无正文）", "");
     for (const a of row.attachments || []) {
       lines.push(`- 附件：${a.name || a.id}`);
@@ -1600,6 +2219,10 @@ function historyToMarkdown() {
   }
   return lines.join("\n");
 }
+
+$("#messages").addEventListener("scroll", onMessagesScroll);
+
+$("#jumpLatest").addEventListener("click", jumpToLatest);
 
 $("#messages").addEventListener("contextmenu", (e) => {
   e.preventDefault();
@@ -1611,8 +2234,10 @@ $("#convMenu").addEventListener("click", async (e) => {
   if (!item) return;
   hidePop();
   const act = item.dataset.act;
+  const group = currentGroup();
   const bot = currentBot();
-  if (!bot) return;
+  if (!bot && !group) return;
+  const who = group ? group.name : bot?.name || "Bot";
 
   if (act === "copy") {
     const md = historyToMarkdown();
@@ -1637,7 +2262,7 @@ $("#convMenu").addEventListener("click", async (e) => {
     const blob = new Blob([historyToMarkdown()], { type: "text/markdown;charset=utf-8" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = `${bot.name}-对话.md`;
+    a.download = `${who}-对话.md`;
     document.body.append(a);
     a.click();
     setTimeout(() => {
@@ -1652,14 +2277,19 @@ $("#convMenu").addEventListener("click", async (e) => {
     askConfirm(
       {
         title: "清空对话",
-        text: `确定清空和「<b>${escapeHtml(bot.name)}</b>」的全部对话记录吗？`,
+        text: `确定清空和「<b>${escapeHtml(who)}</b>」的全部对话记录吗？`,
         box: "记录删掉后不能恢复。",
         okLabel: "清空",
       },
       async () => {
         try {
-          await post("/ai/sessions/clear", { botId: bot.id });
-          await selectBot(bot.id);
+          if (group) {
+            await post("/ai/groups/clear", { groupId: group.id });
+            await selectGroup(group.id);
+          } else {
+            await post("/ai/sessions/clear", { botId: bot.id });
+            await selectBot(bot.id);
+          }
           toast("对话已清空");
         } catch (err) {
           toast(`清空失败：${err.message}`);
@@ -1817,12 +2447,159 @@ function autoGrow() {
   input.style.height = Math.min(input.scrollHeight, 150) + "px";
 }
 
+/* ---------------- @ 补全：输入 @ 弹出 Bot 列表 ---------------- */
+
+const atPop = $("#atPop");
+const atState = { open: false, items: [], index: 0, start: 0, end: 0 };
+
+function atCandidates(query) {
+  const group = currentGroup();
+  const cur = currentBot();
+  const q = String(query || "").toLowerCase();
+  // 群聊里只列群成员（@ 非成员等于没 @，干脆不列）；私聊里排除自己。
+  const pool = group
+    ? state.bots.filter((b) => (group.members || []).includes(b.id))
+    : state.bots.filter((b) => b.id !== cur?.id);
+  return pool
+    .filter((b) => b.enabled !== false && b.cliId && String(b.name || "").trim())
+    .map((b) => {
+      const name = String(b.name).toLowerCase();
+      const rank = !q ? 0 : name.startsWith(q) ? 0 : name.includes(q) ? 1 : -1;
+      return { bot: b, rank };
+    })
+    .filter((x) => x.rank >= 0)
+    .sort((a, b) => a.rank - b.rank || String(a.bot.name).localeCompare(String(b.bot.name)))
+    .slice(0, 6)
+    .map((x) => x.bot);
+}
+
+function atQuery() {
+  const el = $("#input");
+  const pos = el.selectionStart ?? 0;
+  // @ 前面必须是行首/空白/标点（"a@b" 这种不发），@ 到光标之间不许有空白
+  const m = el.value.slice(0, pos).match(/(^|[\s\u00a0(（\[【,，、:：])@([^\s@]{0,20})$/);
+  if (!m) return null;
+  const query = m[2];
+  return { query, start: pos - query.length - 1, end: pos };
+}
+
+function closeAt() {
+  atState.open = false;
+  atState.items = [];
+  atState.index = 0;
+  atPop.hidden = true;
+  atPop.innerHTML = "";
+}
+
+function placeAtPop() {
+  const r = $("#input").getBoundingClientRect();
+  atPop.style.left = Math.round(r.left) + "px";
+  atPop.style.bottom = Math.round(window.innerHeight - r.top + 8) + "px";
+  atPop.style.width = Math.round(Math.max(200, Math.min(r.width, 320))) + "px";
+}
+
+function paintAt() {
+  atPop.innerHTML = "";
+  atState.items.forEach((bot, i) => {
+    const row = document.createElement("div");
+    row.className = "at-item" + (i === atState.index ? " on" : "");
+
+    const av = document.createElement("span");
+    av.className = "av " + botAvatarClass(bot);
+    av.textContent = initial(bot.name);
+
+    const name = document.createElement("span");
+    name.className = "at-name";
+    name.textContent = "@" + bot.name;
+
+    const hint = document.createElement("span");
+    hint.className = "at-hint";
+    hint.textContent = bot.cliId || "";
+
+    row.append(av, name, hint);
+    row.addEventListener("mousedown", (e) => {
+      e.preventDefault(); // 别让 textarea 失焦，否则选不中
+      insertAt(bot);
+    });
+    atPop.append(row);
+  });
+  atPop.hidden = false;
+  placeAtPop();
+}
+
+function refreshAt() {
+  const q = atQuery();
+  if (!q) return closeAt();
+  const items = atCandidates(q.query);
+  if (!items.length) return closeAt();
+  atState.open = true;
+  atState.items = items;
+  atState.start = q.start;
+  atState.end = q.end;
+  atState.index = Math.min(atState.index, items.length - 1);
+  paintAt();
+}
+
+function insertAt(bot) {
+  const el = $("#input");
+  const text = "@" + bot.name + " ";
+  el.value = el.value.slice(0, atState.start) + text + el.value.slice(atState.end);
+  const pos = atState.start + text.length;
+  el.setSelectionRange(pos, pos);
+  closeAt();
+  el.focus();
+  autoGrow();
+  syncSend();
+}
+
+$("#input").addEventListener("input", refreshAt);
+$("#input").addEventListener("compositionend", () => setTimeout(refreshAt, 0));
+$("#input").addEventListener("blur", () => setTimeout(closeAt, 120));
+window.addEventListener("resize", () => {
+  if (atState.open) placeAtPop();
+});
+window.addEventListener("scroll", closeAt, true);
+
+// 必须比下面那个「Enter 发送」的监听先跑，否则 Enter 会既选中又发送。
+$("#input").addEventListener("keydown", (e) => {
+  if (!atState.open) return;
+  if (e.isComposing || e.keyCode === 229) return; // 输入法组词中，别抢键
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const n = atState.items.length;
+    atState.index = (atState.index + (e.key === "ArrowDown" ? 1 : -1) + n) % n;
+    paintAt();
+    return;
+  }
+  if (e.key === "Enter" || e.key === "Tab") {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    insertAt(atState.items[atState.index]);
+    return;
+  }
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    closeAt();
+  }
+});
+
 $("#input").addEventListener("input", () => {
   syncSend();
   autoGrow();
 });
 
 $("#btnStop").addEventListener("click", async () => {
+  const group = currentGroup();
+  if (group) {
+    try {
+      await post("/ai/groups/abort", { groupId: group.id });
+    } catch (err) {
+      $("#hint").textContent = err.message;
+    }
+    return;
+  }
   const bot = currentBot();
   if (!bot) return;
   try {
@@ -2447,6 +3224,7 @@ window.addEventListener("hashchange", () => {
   showVersion();
   // Bot 列表不等 CLI 探测：探测本机十几个 CLI 要几秒，等它首屏就白着。
   const clis = loadClis();
+  await loadGroups();
   await loadBots();
   if (!state.bots.length) renderHead();
   await clis;

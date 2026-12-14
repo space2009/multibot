@@ -26,6 +26,17 @@
     </div>
 
     <div class="side-scroll">
+      <div class="side-label">
+        <span>群聊</span>
+        <span class="side-r">
+          <span class="cnt" id="groupCount">0</span>
+          <button id="btnNewGroup" class="side-add" title="新建群聊" aria-label="新建群聊">
+            <svg width="13" height="13" viewBox="0 0 14 14"><path d="M7 3v8M3 7h8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          </button>
+        </span>
+      </div>
+      <ul id="groupList" class="bots"></ul>
+
       <div class="side-label"><span>Bots</span><span class="cnt" id="botCount">0</span></div>
       <ul id="botList" class="bots"></ul>
     </div>
@@ -87,6 +98,12 @@
           <span>左侧选一个 Bot，右侧直接说话。</span>
         </div>
       </div>
+      <!-- 回到底部按钮挂在 chatPane 层，避免被 messages 的 innerHTML 重置清掉。 -->
+      <button id="jumpLatest" class="jump-latest" type="button" hidden title="回到最新对话" aria-label="回到最新对话">
+        <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
+          <path d="M9 3v11M4.5 9.5L9 14l4.5-4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
 
       <form id="composer" class="composer glass">
         <div id="attachments" class="attachments" hidden></div>
@@ -123,6 +140,9 @@
         </div>
         <span id="hint" class="hint"></span>
       </form>
+
+      <!-- 输入 @ 时贴着输入框上方弹出，列出能被叫醒的 Bot -->
+      <div id="atPop" class="at-pop" hidden></div>
 
       <!-- 状态源：三个原生控件只存值，外观由 composer 的 chip 承担 -->
       <div class="head-tools" hidden>
@@ -171,6 +191,40 @@
     删除 Bot
   </div>
 </div>
+
+<!-- ============ 群聊操作菜单 ============ -->
+<div class="pop" id="groupMenu">
+  <div class="pop-item" data-act="edit">
+    <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M9.2 2.6l2.2 2.2M2.6 9.2l-.4 2.6 2.6-.4 6-6a1.55 1.55 0 00-2.2-2.2z" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    编辑群聊
+  </div>
+  <div class="pop-sep"></div>
+  <div class="pop-item danger" data-act="del">
+    <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M2.8 4.2h8.4M5.6 4.2V3a.6.6 0 01.6-.6h1.6a.6.6 0 01.6.6v1.2M4.2 4.2l.4 6.6a1 1 0 001 .9h2.8a1 1 0 001-.9l.4-6.6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    删除群聊
+  </div>
+</div>
+
+<!-- ============ 新建 / 编辑群聊 ============ -->
+<dialog id="groupEditor" class="editor">
+  <form id="groupForm" method="dialog">
+    <h2 id="groupTitle">新建群聊</h2><button type="button" class="m-x" data-close title="关闭"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M3 3l6 6M9 3L3 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>
+    <label class="field">
+      <span>群名</span>
+      <input name="name" required maxlength="40" placeholder="例如：代码评审组" />
+    </label>
+    <div class="field">
+      <span>成员（至少勾一个；消息里 @ 谁就谁答，没 @ 就全体依次答）</span>
+      <div class="member-list" id="groupMembers"></div>
+    </div>
+    <p class="note" id="groupNote"></p>
+    <div class="editor-actions">
+      <span class="spacer"></span>
+      <button type="button" id="btnGroupCancel" class="btn ghost">取消</button>
+      <button type="submit" class="btn primary">保存</button>
+    </div>
+  </form>
+</dialog>
 
 <!-- ============ 对话右键菜单 ============ -->
 <div class="pop" id="convMenu">

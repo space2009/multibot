@@ -12,3 +12,8 @@ src-tauri/.keys/
 .cargo/
 .preview-data/
 .workbuddy/
+
+# 方案/说明类文档只留本地，不进仓库、不上 GitHub
+/*.md
+!/README.md
+文档归档/

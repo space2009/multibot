@@ -344,6 +344,9 @@ def _adapter_args(
             "--output-format",
             "stream-json",
             "--verbose",
+            # 没有这个开关，claude 只在收尾时吐一条完整 assistant 消息：一轮 90 秒，
+            # 用户全程盯着「正在思考」，最后整篇砸下来。加了才有逐块增量（实测首字 3 秒）。
+            "--include-partial-messages",
             "--permission-mode",
             "bypassPermissions",
             "--max-turns",
@@ -561,9 +564,13 @@ def _pump_thread(
     if reader is None:
         _push((tag, b""))
         return
+    # 必须是 read1：BufferedReader.read(64KB) 会一直等到攒满 64KB 或者 EOF 才返回，
+    # 等于把整段答案憋到进程退出才放行 —— 上面所有的逐块解析都被它废掉。
+    # read1 只要有字节就回，才是真正的流。
+    pull = getattr(reader, "read1", None) or reader.read
     try:
         while True:
-            chunk = reader.read(CHAT_READ_BLOCK)
+            chunk = pull(CHAT_READ_BLOCK)
             if not chunk:
                 break
             _push((tag, chunk))
@@ -622,6 +629,7 @@ class AgentChatService:
         home_resolver: Callable[[str], "Any"] | None = None,
         level_provider: Callable[[str], str] | None = None,
         action_sink: Any = None,
+        bot_provider: Callable[[], list[dict[str, Any]]] | None = None,
         journal: Any = None,
         idle_sec: float | None = None,
         max_run_sec: float | None = None,
@@ -642,7 +650,13 @@ class AgentChatService:
         # 取不到就默认 act —— 主人意图是 act=不限制，read 才需要自我限制。
         self.level_provider = level_provider
         self.action_sink = action_sink
+        # 能被 @ 接力的 Bot 名单（enabled + 已绑 CLI）。不给就关掉接力。
+        self.bot_provider = bot_provider
         self._running: dict[str, subprocess.Popen[bytes]] = {}
+        # 解析出来的 CLI 路径：扫描器整表探测一次要 3.5 秒（20 个候选逐个跑 --version），
+        # 而且是在事件循环里同步跑的，扫的时候别的对话全卡住。路径一旦定下来就记死，
+        # 命中只要一次 is_file（0.1ms 级）；文件没了才失效重扫。
+        self._paths: dict[str, str] = {}
         # 每一轮的后台 task：SSE 断开不影响它，abort 时按 bot 找出来取消。
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         # FastAPI 的写端点跑在线程池里，调度器又会在事件循环里 append；
@@ -812,10 +826,20 @@ class AgentChatService:
     # ---------- 运行 ----------
 
     def resolve_path(self, cli_id: str) -> str | None:
+        cached = self._paths.get(cli_id)
+        if cached:
+            # 只要文件还在就直接用；CLI 被卸载/重装了才走重扫（重扫会重新探版本）
+            if Path(cached).is_file():
+                return cached
+            self._paths.pop(cli_id, None)
         if self.scanner is None:
             return None
         info = self.scanner.find(cli_id)
-        return str(info["path"]) if info and info.get("ok") else None
+        path = str(info["path"]) if info and info.get("ok") else None
+        # 只缓存真实存在的文件：扫描器自己有 60 秒缓存，刚卸掉的 CLI 它还会再报一次旧路径
+        if path and Path(path).is_file():
+            self._paths[cli_id] = path
+        return path
 
     def _history_lines(self, turns: list[dict[str, Any]], *, budget: int) -> list[str]:
         """从最近一条往前倒着拼历史，用完预算就停。
@@ -844,6 +868,10 @@ class AgentChatService:
             if not body:
                 continue
             role = "用户" if turn.get("role") == "user" else "助手"
+            author = str(turn.get("author") or "").strip()
+            if author and turn.get("role") != "user":
+                # 接力轮：这是别的 Bot 说的，不能伪装成自己的话。
+                role = f"[{author}]"
             line = f"{role}：{body}"
             files = _attachment_summary(turn.get("attachments"))
             if files:
@@ -1237,6 +1265,32 @@ class AgentChatService:
                             "summary": tool["summary"],
                             "status": "running",
                         })
+                elif ptype == "stream_event":
+                    # 逐块增量（claude 带 --include-partial-messages 才有）。正文在这里
+                    # 就发出去，随后那条完整 assistant 快照只用来对账、不重发：last_full
+                    # 一直跟着增量累加，快照比它长多少才补多少，相等就一个字都不补。
+                    inner = payload.get("event")
+                    inner = inner if isinstance(inner, dict) else {}
+                    itype = inner.get("type")
+                    if itype == "message_start":
+                        message = inner.get("message")
+                        st.last_msg_id = message.get("id") if isinstance(message, dict) else None
+                        st.last_full = ""
+                        st.last_reasoning = ""
+                    elif itype == "content_block_delta":
+                        piece_raw = inner.get("delta")
+                        piece_raw = piece_raw if isinstance(piece_raw, dict) else {}
+                        kind = piece_raw.get("type")
+                        if kind == "text_delta":
+                            piece = str(piece_raw.get("text") or "")
+                            if piece:
+                                st.last_full += piece
+                                delta = piece
+                        elif kind == "thinking_delta":
+                            piece = str(piece_raw.get("thinking") or "")
+                            if piece:
+                                st.last_reasoning += piece
+                                reasoning_delta = piece
                 elif ptype == "user":
                     # tool_result 挂在 user 事件里，用它把 running 收尾成 ok/error。
                     for result in _tool_results(payload):
@@ -1313,7 +1367,8 @@ class AgentChatService:
         if bot_id in self._running:
             yield {"type": "error", "reason": "这个 Bot 还在跑上一条，先等它结束或点中断"}
             return
-        path = self.resolve_path(cli_id)
+        # 缓存未命中时才真的扫盘（3.5 秒），扔线程里跑，别把事件循环占死
+        path = await asyncio.to_thread(self.resolve_path, cli_id)
         if not path:
             if not cli_id:
                 yield {
@@ -1562,6 +1617,13 @@ class AgentChatService:
                 },
             )
 
+        # ---- @ 接力：这一轮的结果交给另一个 Bot 接着看 ----
+        # 只挂在对话回合上（record=True）。任务回合是后台派的活，接力会在两个
+        # 调度之间互相踢，不开这个口子；接力出去的那一轮也是 record=False，天然只有一层。
+        if record and ok and not deadline_reason and final_text.strip() and self.bot_provider is not None:
+            async for event in self._relay(bot_id, text, final_text):
+                yield event
+
         if deadline_reason:
             yield {"type": "error", "reason": deadline_reason}
         elif not ok and not answer:
@@ -1592,6 +1654,105 @@ class AgentChatService:
             "ok": ok,
             "elapsedMs": elapsed_ms,
         }
+
+    async def _relay(
+        self, bot_id: str, user_text: str, answer: str
+    ) -> AsyncIterator[dict[str, Any]]:
+        """把这一轮交给被 @ 的 Bot，边跑边把它的增量转进当前这条流。
+
+        主人消息里 @ 了谁就交给谁（"写好代码，@质检 审核"）；主人没指定，
+        才退回看这一轮的回复里 @ 了谁。只转一个，只转一层。
+        """
+        from .handoff import build_prompt, pick_target
+
+        try:
+            roster = [row for row in (self.bot_provider() or []) if isinstance(row, dict)]
+        except Exception:  # noqa: BLE001 - 名单取不到就当没 @ 人
+            logger.warning("取 Bot 列表失败，跳过接力", exc_info=True)
+            return
+
+        target = pick_target(
+            user_text=user_text, answer=answer, bots=roster, self_id=bot_id
+        )
+        if target is None:
+            return
+
+        if self.is_running(target.bot_id):
+            yield {
+                "type": "handoff",
+                "botId": target.bot_id,
+                "botName": target.name,
+                "ok": False,
+                "reason": f"{target.name} 正在跑另一轮，这次没转过去",
+            }
+            return
+
+        yield {"type": "handoff", "botId": target.bot_id, "botName": target.name, "ok": True, "reason": ""}
+
+        row = next((b for b in roster if str(b.get("id")) == target.bot_id), {})
+        me = next(
+            (str(b.get("name") or "") for b in roster if str(b.get("id")) == bot_id), ""
+        ) or bot_id
+        cwd = None
+        if self.home_resolver is not None:
+            try:
+                home = self.home_resolver(target.bot_id)
+                cwd = str(home) if home else None
+            except Exception:  # noqa: BLE001 - 家目录取不到就用进程默认
+                cwd = None
+
+        chat_id = self.start(
+            bot_id=target.bot_id,
+            cli_id=str(row.get("cliId") or ""),
+            message=build_prompt(requester=me, user_text=user_text, answer=answer),
+            # 接力轮不带你私聊的历史，也不写进它的历史：它只是被叫来看一眼。
+            with_history=False,
+            record=False,
+            cwd=cwd,
+        )
+
+        final = ""
+        try:
+            async for event in self.read(chat_id):
+                kind = str(event.get("type") or "")
+                if kind == "delta":
+                    yield {
+                        "type": "delta",
+                        "text": str(event.get("text") or ""),
+                        "botId": target.bot_id,
+                        "botName": target.name,
+                    }
+                elif kind == "tool":
+                    yield {**event, "botId": target.bot_id, "botName": target.name}
+                elif kind == "error":
+                    yield {
+                        "type": "error",
+                        "reason": f"{target.name}：{event.get('reason') or '运行失败'}",
+                    }
+                elif kind == "done":
+                    final = str(event.get("finalText") or event.get("text") or "").strip()
+        except asyncio.CancelledError:
+            # 外层（主人点了中断 / 断了）被取消，接力那一轮不能留在后台偷偷跑。
+            self.abort(target.bot_id)
+            raise
+
+        if not final:
+            yield {"type": "error", "reason": f"{target.name} 这一轮没有给出内容"}
+            return
+
+        # 落进当前对话的历史，并标明是谁说的：下次回到这个会话还看得到，
+        # 但不会冒充成当前 Bot 自己的话（_history_lines 会渲染成 [名字]：）。
+        self.append(
+            bot_id,
+            {
+                "id": f"r-{int(time.time() * 1000)}",
+                "role": "assistant",
+                "author": target.name,
+                "text": final,
+                "at": datetime.now().isoformat(timespec="seconds"),
+                "ok": True,
+            },
+        )
 
     def abort(self, bot_id: str) -> bool:
         """中断该 Bot 正在跑的一轮。

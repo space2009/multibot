@@ -29,6 +29,11 @@ WEB = ROOT / "web"
 from core.agent_bots import AgentBotStore, attach_bot_routes  # noqa: E402
 from core.agent_chat import AgentChatService, attach_agent_chat_routes  # noqa: E402
 from core.agent_cli import AgentCliScanner, attach_agent_cli_routes  # noqa: E402
+from core.agent_groups import (  # noqa: E402
+    GroupChatService,
+    GroupStore,
+    attach_group_routes,
+)
 from core.agent_options import attach_agent_options_routes  # noqa: E402
 from core.cli_install import InstallManager, attach_cli_install_routes  # noqa: E402
 from core.tasks import TaskActionSink, attach_task_routes  # noqa: E402
@@ -70,9 +75,19 @@ def build_app() -> FastAPI:
         home_resolver=bot_store.home_of,
         level_provider=bot_store.level,
         action_sink=action_sink,
+        # 对话里的 @ 接力要用到"还有哪些 Bot 能干活"（enabled + 已绑 CLI）。
+        bot_provider=bot_store.list,
     )
 
     scheduler = TaskScheduler(store=task_store, events=events, bots=bot_store, chat=chat)
+
+    # 群聊：几个 Bot + 一段共用对话。发言顺序、上下文裁剪都在 GroupChatService 里。
+    groups = GroupChatService(
+        chat=chat,
+        store=GroupStore(state / "groups.json"),
+        bots=bot_store.list,
+        home_resolver=bot_store.home_of,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -103,6 +118,7 @@ def build_app() -> FastAPI:
     attach_bot_routes(app, store=bot_store, running=_running)
     attach_agent_options_routes(app, bot_store=bot_store)
     attach_agent_chat_routes(app, service=chat, bot_store=bot_store)
+    attach_group_routes(app, service=groups, bot_store=bot_store)
     attach_task_routes(app, store=task_store, events=events, scheduler=scheduler, bots=bot_store)
 
     @app.get("/healthz", name="healthz")
