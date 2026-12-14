@@ -35,6 +35,7 @@ from core.agent_groups import (  # noqa: E402
     attach_group_routes,
 )
 from core.agent_options import attach_agent_options_routes  # noqa: E402
+from core.capabilities import CapabilityStore, attach_capability_routes  # noqa: E402
 from core.cli_install import InstallManager, attach_cli_install_routes  # noqa: E402
 from core.tasks import TaskActionSink, attach_task_routes  # noqa: E402
 from core.tasks.events import EventStore  # noqa: E402
@@ -81,6 +82,11 @@ def build_app() -> FastAPI:
 
     scheduler = TaskScheduler(store=task_store, events=events, bots=bot_store, chat=chat)
 
+    # 能力宿主：程序里不写任何具体能力，装什么全看 extras/ 与商店清单。
+    capabilities = CapabilityStore(DATA, home_of=bot_store.home_of, bot_of=bot_store.get)
+    for row in bot_store.list():
+        capabilities._sync_links(str(row.get("id") or ""))
+
     # 群聊：几个 Bot + 一段共用对话。发言顺序、上下文裁剪都在 GroupChatService 里。
     groups = GroupChatService(
         chat=chat,
@@ -120,6 +126,7 @@ def build_app() -> FastAPI:
     attach_agent_chat_routes(app, service=chat, bot_store=bot_store)
     attach_group_routes(app, service=groups, bot_store=bot_store)
     attach_task_routes(app, store=task_store, events=events, scheduler=scheduler, bots=bot_store)
+    attach_capability_routes(app, store=capabilities, bot_store=bot_store)
 
     @app.get("/healthz", name="healthz")
     def healthz() -> dict[str, object]:

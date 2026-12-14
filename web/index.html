@@ -55,6 +55,14 @@
           <path d="M4.4 6l1.4 1.3-1.4 1.3M7.4 8.6h2.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
       </button>
+      <button id="btnCaps" class="icon-btn sm" title="能力商店">
+        <svg width="13" height="13" viewBox="0 0 14 14" fill="none">
+          <rect x="2" y="2" width="4.2" height="4.2" rx="1.1" stroke="currentColor" stroke-width="1.15"/>
+          <rect x="7.8" y="2" width="4.2" height="4.2" rx="1.1" stroke="currentColor" stroke-width="1.15"/>
+          <rect x="2" y="7.8" width="4.2" height="4.2" rx="1.1" stroke="currentColor" stroke-width="1.15"/>
+          <path d="M9.9 7.9v4M7.9 9.9h4" stroke="currentColor" stroke-width="1.15" stroke-linecap="round"/>
+        </svg>
+      </button>
       <button id="btnTheme" class="icon-btn sm" title="切换深浅主题">
         <svg width="13" height="13" viewBox="0 0 14 14" fill="none">
           <circle cx="7" cy="7" r="5.2" stroke="currentColor" stroke-width="1.1"/>
@@ -75,6 +83,7 @@
         <span class="seg-thumb"></span>
         <button class="tab seg-btn active" data-tab="chat">对话</button>
         <button class="tab seg-btn" data-tab="tasks">任务<span id="taskBadge" class="tab-badge" hidden></span></button>
+        <button class="tab seg-btn" data-tab="caps" id="tabCaps" hidden>能力</button>
       </div>
       <div class="chat-title">
         <span class="ct-name" id="whoName">未选择 Bot</span>
@@ -170,6 +179,17 @@
           </svg>
           <span>还没有任务。点右上角「+ 新任务」派一件活出去。</span>
         </div>
+      </div>
+    </div>
+
+    <!-- 能力：只列这只 Bot 勾选启用的能力，配置与状态都在这 -->
+    <div id="capPane" class="pane" hidden>
+      <div class="task-bar">
+        <span class="task-counts" id="capCounts"></span>
+        <span class="hint">能力装在本机、按 Bot 开关；产物文件夹按这只 Bot 存。要加能力去左下角的能力商店。</span>
+      </div>
+      <div id="capList" class="cap-list">
+        <div class="empty"><span>这只 Bot 还没启用能力。</span></div>
       </div>
     </div>
   </main>
@@ -359,6 +379,11 @@
       </label>
     </div>
 
+    <div class="field">
+      <span>能力（勾了才链接进这只 Bot，取消就摘掉）</span>
+      <div class="cap-pick" id="edCaps"><span class="muted">读取已安装能力…</span></div>
+    </div>
+
     <label class="check">
       <input type="checkbox" name="enabled" checked />
       <span>启用</span>
@@ -373,6 +398,17 @@
       <button type="submit" id="btnSave" class="btn primary">保存</button>
     </div>
   </form>
+</dialog>
+
+<!-- ============ 能力商店 ============ -->
+<dialog id="capStore" class="editor cap-store">
+  <h2>能力商店</h2><button type="button" class="m-x" data-close title="关闭"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M3 3l6 6M9 3L3 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>
+  <div class="cap-src">
+    <input id="capSrc" placeholder="商店源：https://…/catalog.json，或本地目录 / catalog.json 路径" />
+    <button type="button" id="capSrcSave" class="btn tiny">保存源</button>
+  </div>
+  <p class="note muted" id="capStoreNote">正在读取清单…</p>
+  <div class="cap-store-list" id="capStoreList"></div>
 </dialog>
 
 <!-- ============ CLI 管理 ============ -->

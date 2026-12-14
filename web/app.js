@@ -537,6 +537,8 @@ async function selectGroup(groupId) {
   $("#messages").innerHTML = "";
   state.followLatest = true;
   updateJumpLatest();
+  capState.list = [];
+  syncCapTab();
   await loadGroupMessages();
   await resumeGroupIfRunning();
 }
@@ -595,7 +597,7 @@ async function selectBot(botId) {
   // 换 Bot 重新贴底跟随，先藏回最新按钮。
   state.followLatest = true;
   updateJumpLatest();
-  await Promise.all([loadOptions(), loadHistory(), resumeIfRunning()]);
+  await Promise.all([loadOptions(), loadHistory(), resumeIfRunning(), loadCaps()]);
 }
 
 function currentBot() {
@@ -2325,6 +2327,7 @@ function fillEditor(bot) {
   cliSelect.value = bot?.cliId || "";
 
   applyEditorOptions(bot?.cliId || "", bot?.defaultModel || "", bot?.defaultEffort || "");
+  fillEditorCaps(bot ? bot.id : "");
 }
 
 function openEditor(bot, focusName) {
@@ -2394,6 +2397,7 @@ $("#editorForm").addEventListener("submit", async (e) => {
   try {
     const data = await post("/ai/bots", payload);
     if (!data.ok) throw new Error(data.reason || "保存失败");
+    await saveEditorCaps(data.bot.id);
     closeDlg($("#editor"));
     state.currentId = data.bot.id;
     await loadBots();
@@ -2623,6 +2627,485 @@ $("#input").addEventListener("keydown", (e) => {
 
 $("#btnRescan").addEventListener("click", () => loadClis(true));
 
+/* ---------------- 能力（商店 + 按 Bot 的配置与状态） ---------------- */
+
+const capState = { list: [], runs: [], timer: null, busy: "", storeRows: [], store: null };
+
+const CAP_RUN_LABEL = { running: "运行中", done: "完成", failed: "失败", canceled: "已取消" };
+
+function tailPath(path, n = 2) {
+  const parts = String(path || "").split(/[\\/]+/).filter(Boolean);
+  return parts.length > n ? "…\\" + parts.slice(-n).join("\\") : String(path || "");
+}
+
+function fmtSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (!n) return "";
+  if (n < 1024 * 1024) return Math.round(n / 1024) + " KB";
+  return (n / 1024 / 1024).toFixed(1) + " MB";
+}
+
+function enabledCaps() {
+  return capState.list.filter((cap) => cap.enabled);
+}
+
+function syncSeg() {
+  const tabs = $$(".tab").filter((el) => !el.hidden);
+  const i = tabs.findIndex((el) => el.dataset.tab === taskState.tab);
+  $("#seg").dataset.i = String(Math.max(0, i));
+}
+
+/* 只有勾了能力的 Bot 才有第三个页签；切到没勾的 Bot / 群聊就收起来 */
+function syncCapTab() {
+  const on = Boolean(currentBot()) && enabledCaps().length > 0;
+  $("#tabCaps").hidden = !on;
+  if (!on && taskState.tab === "caps") switchTab("chat");
+  else syncSeg();
+  $("#capCounts").textContent = enabledCaps().length ? `${enabledCaps().length} 个能力已启用` : "";
+}
+
+async function loadCaps() {
+  const bot = currentBot();
+  if (!bot) {
+    capState.list = [];
+    syncCapTab();
+    return;
+  }
+  try {
+    const data = await api(`/bots/${encodeURIComponent(bot.id)}/capabilities`);
+    if (state.currentId !== bot.id) return;
+    capState.list = data.capabilities || [];
+  } catch (err) {
+    capState.list = [];
+  }
+  syncCapTab();
+  if (taskState.tab === "caps") renderCaps();
+}
+
+function capParamsHtml(cap) {
+  const rows = (cap.params || [])
+    .map((p) => {
+      const key = String(p.key || "");
+      const label = String(p.label || key);
+      const val = cap.values && cap.values[key] !== undefined ? cap.values[key] : p.default ?? "";
+      const type = String(p.type || "text");
+      let field;
+      if (type === "number") {
+        field = `<input data-param="${escapeHtml(key)}" type="number" value="${escapeHtml(val)}" />`;
+      } else if (type === "select" && Array.isArray(p.options)) {
+        const opts = p.options
+          .map((o) => {
+            const v = typeof o === "object" ? o.value : o;
+            const t = typeof o === "object" ? o.label || o.value : o;
+            return `<option value="${escapeHtml(v)}"${String(v) === String(val) ? " selected" : ""}>${escapeHtml(t)}</option>`;
+          })
+          .join("");
+        field = `<select data-param="${escapeHtml(key)}">${opts}</select>`;
+      } else {
+        field = `<input data-param="${escapeHtml(key)}" value="${escapeHtml(val)}" />`;
+      }
+      return `<div class="cap-row"><span class="cap-k">${escapeHtml(label)}</span>${field}</div>`;
+    })
+    .join("");
+  return rows;
+}
+
+function capInputHtml(cap) {
+  const first = (cap.inputs || [])[0];
+  if (!first) return "";
+  const key = String(first.key || "input");
+  const accept = String(first.accept || "");
+  return `<div class="cap-row">
+      <span class="cap-k">${escapeHtml(first.label || "输入")}</span>
+      <input data-input="${escapeHtml(key)}" data-accept="${escapeHtml(accept)}" placeholder="选一个文件，或直接填路径" />
+      <button type="button" class="btn tiny" data-act="pick-input">选择</button>
+    </div>`;
+}
+
+function capCard(cap) {
+  const outText = cap.outDir ? tailPath(cap.outDir) : "未指定（用默认目录）";
+  const ver = `v${escapeHtml(cap.version)}`;
+  const deps = (cap.deps || []).map((d) => String(d.label || d.id || "")).filter(Boolean);
+  return `<div class="cap-card" data-id="${escapeHtml(cap.id)}">
+    <div class="cap-head">
+      <span class="cap-name">${escapeHtml(cap.name)}</span>
+      <span class="cap-ver">${ver}</span>
+      <span class="cap-state" data-state>—</span>
+      <span class="spacer"></span>
+      <button type="button" class="btn tiny ghost" data-act="deps">检查依赖</button>
+      <button type="button" class="btn tiny ghost" data-act="off">取消启用</button>
+    </div>
+    ${cap.summary ? `<p class="cap-sum">${escapeHtml(cap.summary)}</p>` : ""}
+    ${capInputHtml(cap)}
+    <div class="cap-row">
+      <span class="cap-k">产物文件夹</span>
+      <span class="cap-path" data-outpath title="${escapeHtml(cap.outDir || "")}">${escapeHtml(outText)}</span>
+      <button type="button" class="btn tiny" data-act="pick-out">选择</button>
+      <button type="button" class="btn tiny ghost" data-act="open-out">打开</button>
+    </div>
+    ${capParamsHtml(cap)}
+    <div class="cap-actions">
+      <button type="button" class="btn tiny primary" data-act="run">跑一次</button>
+      <button type="button" class="btn tiny ghost" data-act="cancel" hidden>取消</button>
+      <span class="cap-note" data-note>${deps.length ? "需要：" + escapeHtml(deps.join(" / ")) : ""}</span>
+    </div>
+  </div>`;
+}
+
+function renderCaps() {
+  const box = $("#capList");
+  const caps = enabledCaps();
+  if (!caps.length) {
+    box.innerHTML = `<div class="empty"><span>这只 Bot 还没启用能力。左下角「能力商店」装一个，再在 Bot 配置里勾上。</span></div>`;
+    $("#capCounts").textContent = "";
+    return;
+  }
+  box.innerHTML = caps.map(capCard).join("");
+  $("#capCounts").textContent = `${caps.length} 个能力已启用`;
+  for (const cap of caps) {
+    const card = box.querySelector(`.cap-card[data-id="${cap.id}"]`);
+    if (card && cap.lastRun) paintCapState(card, cap.lastRun);
+  }
+  refreshCapRuns();
+}
+
+function paintCapState(card, run) {
+  const badge = card.querySelector("[data-state]");
+  const note = card.querySelector("[data-note]");
+  const cancel = card.querySelector('[data-act="cancel"]');
+  if (!badge) return;
+  if (!run) {
+    badge.textContent = "—";
+    badge.dataset.s = "";
+    if (cancel) cancel.hidden = true;
+    return;
+  }
+  const state = String(run.state || "");
+  badge.textContent = CAP_RUN_LABEL[state] || state;
+  badge.dataset.s = state;
+  if (cancel) cancel.hidden = state !== "running";
+  if (note) {
+    const when = (run.endedAt || run.startedAt || "").replace("T", " ").slice(5);
+    note.textContent =
+      state === "running"
+        ? `从 ${when} 开始跑`
+        : `${when}${run.exitCode === null || run.exitCode === undefined ? "" : " · 退出码 " + run.exitCode}`;
+  }
+}
+
+async function refreshCapRuns() {
+  const bot = currentBot();
+  if (!bot || taskState.tab !== "caps") return;
+  try {
+    const data = await api(`/capabilities/runs?botId=${encodeURIComponent(bot.id)}&limit=50`);
+    if (state.currentId !== bot.id) return;
+    capState.runs = data.runs || [];
+  } catch (err) {
+    return;
+  }
+  $$("#capList .cap-card").forEach((card) => {
+    const run = capState.runs.find((r) => r.capId === card.dataset.id);
+    if (run) paintCapState(card, run);
+  });
+}
+
+function capOf(id) {
+  return capState.list.find((c) => c.id === id) || null;
+}
+
+async function setCapEnabled(cap, enabled) {
+  const bot = currentBot();
+  if (!bot) return;
+  try {
+    await post(`/bots/${encodeURIComponent(bot.id)}/capabilities/${encodeURIComponent(cap.id)}`, { enabled });
+    await loadCaps();
+    toast(enabled ? `已给「${bot.name}」启用「${cap.name}」` : `已从「${bot.name}」摘掉「${cap.name}」`);
+  } catch (err) {
+    toast(`操作失败：${err.message}`);
+  }
+}
+
+async function pickOutDir(cap, card) {
+  const bot = currentBot();
+  if (!bot) return;
+  try {
+    const picked = await post("/capabilities/pick-folder", { title: `选择「${cap.name}」的产物文件夹` });
+    if (!picked.path) return;
+    await post(`/bots/${encodeURIComponent(bot.id)}/capabilities/${encodeURIComponent(cap.id)}`, {
+      outDir: picked.path,
+    });
+    cap.outDir = picked.path;
+    const el = card.querySelector("[data-outpath]");
+    if (el) {
+      el.textContent = tailPath(picked.path);
+      el.title = picked.path;
+    }
+    toast(`产物会落到 ${tailPath(picked.path, 3)}`);
+  } catch (err) {
+    toast(`选文件夹失败：${err.message}`);
+  }
+}
+
+async function runCap(cap, card) {
+  const bot = currentBot();
+  if (!bot) return;
+  const inputEl = card.querySelector("[data-input]");
+  const values = {};
+  for (const p of cap.params || []) {
+    const el = card.querySelector(`[data-param="${p.key}"]`);
+    if (!el) continue;
+    values[p.key] = String(p.type || "text") === "number" ? Number(el.value) : el.value;
+  }
+  const note = card.querySelector("[data-note]");
+  const btn = card.querySelector('[data-act="run"]');
+  if (btn) btn.disabled = true;
+  try {
+    const data = await post("/capabilities/run", {
+      botId: bot.id,
+      capId: cap.id,
+      input: inputEl ? inputEl.value.trim() : "",
+      values,
+    });
+    paintCapState(card, data.run);
+    if (note) note.textContent = "已启动，日志在这里看进度";
+    toast(`「${cap.name}」跑起来了`);
+  } catch (err) {
+    if (note) note.textContent = err.message;
+  } finally {
+    if (btn) btn.disabled = false;
+    refreshCapRuns();
+  }
+}
+
+$("#capList").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-act]");
+  if (!btn) return;
+  const card = btn.closest(".cap-card");
+  const cap = capOf(card.dataset.id);
+  if (!cap) return;
+  const act = btn.dataset.act;
+  const note = card.querySelector("[data-note]");
+  if (act === "off") {
+    await setCapEnabled(cap, false);
+    return;
+  }
+  if (act === "pick-out") {
+    await pickOutDir(cap, card);
+    return;
+  }
+  if (act === "open-out") {
+    if (!cap.outDir) {
+      toast("还没指定产物文件夹，先点「选择」");
+      return;
+    }
+    try {
+      await post("/capabilities/open-folder", { path: cap.outDir });
+    } catch (err) {
+      toast(`打不开：${err.message}`);
+    }
+    return;
+  }
+  if (act === "pick-input") {
+    const inputEl = card.querySelector("[data-input]");
+    try {
+      const picked = await post("/capabilities/pick-file", {
+        title: `选择${(cap.inputs || [])[0]?.label || "输入文件"}`,
+        accept: inputEl?.dataset.accept || "",
+      });
+      if (picked.path && inputEl) inputEl.value = picked.path;
+    } catch (err) {
+      toast(`选文件失败：${err.message}`);
+    }
+    return;
+  }
+  if (act === "deps") {
+    if (note) note.textContent = "检查中…";
+    try {
+      const data = await api(`/capabilities/deps?id=${encodeURIComponent(cap.id)}`);
+      const rows = data.deps || [];
+      if (note) {
+        note.textContent = rows.length
+          ? rows.map((d) => `${d.ok ? "✓" : "✗"} ${d.label || d.id}${d.detail ? " " + d.detail : ""}${d.hint && !d.ok ? "（" + d.hint + "）" : ""}`).join("　")
+          : "这个能力没声明依赖";
+      }
+    } catch (err) {
+      if (note) note.textContent = err.message;
+    }
+    return;
+  }
+  if (act === "cancel") {
+    const run = capState.runs.find((r) => r.capId === cap.id && r.state === "running");
+    if (!run) return;
+    try {
+      await post(`/capabilities/runs/${encodeURIComponent(run.runId)}/cancel`, {});
+      refreshCapRuns();
+    } catch (err) {
+      toast(`取消失败：${err.message}`);
+    }
+    return;
+  }
+  if (act === "run") await runCap(cap, card);
+});
+
+/* ---------------- 能力商店 ---------------- */
+
+async function openCapStore() {
+  openDlg($("#capStore"));
+  await loadStore();
+}
+
+async function loadStore() {
+  const note = $("#capStoreNote");
+  note.textContent = "正在读取清单…";
+  try {
+    const data = await api("/capabilities/catalog");
+    capState.store = data;
+    capState.storeRows = data.capabilities || [];
+    $("#capSrc").value = data.source || "";
+    note.textContent = data.error
+      ? data.error
+      : capState.storeRows.length
+        ? `共 ${capState.storeRows.length} 个能力 · 宿主 v${data.hostVersion}`
+        : "清单里还没有能力";
+    renderStore();
+  } catch (err) {
+    note.textContent = `读取失败：${err.message}`;
+  }
+}
+
+function renderStore() {
+  const box = $("#capStoreList");
+  if (!capState.storeRows.length) {
+    box.innerHTML = `<div class="empty"><span>没有可装的能力。先填商店源，再点「保存源」。</span></div>`;
+    return;
+  }
+  box.innerHTML = capState.storeRows
+    .map((row) => {
+      const size = fmtSize(row.size);
+      const ver = `v${escapeHtml(row.version)}`;
+      let action;
+      if (!row.installed) {
+        action = `<button type="button" class="btn tiny primary" data-act="install">安装</button>`;
+      } else if (row.update) {
+        action = `<button type="button" class="btn tiny primary" data-act="install">更新到 ${ver}</button>
+          <button type="button" class="btn tiny ghost" data-act="remove">卸载</button>`;
+      } else {
+        action = `<span class="cap-ins">已装 ${escapeHtml(row.installedVersion || row.version)}</span>
+          <button type="button" class="btn tiny ghost" data-act="remove">卸载</button>`;
+      }
+      const meta = [ver, size, row.orphan ? "清单里没有（本地侧载）" : ""].filter(Boolean).join(" · ");
+      return `<div class="cap-store-row" data-id="${escapeHtml(row.id)}">
+        <div class="cap-store-main">
+          <div class="cap-store-title">${escapeHtml(row.name)}<em>${meta}</em></div>
+          <p class="cap-store-sum">${escapeHtml(row.summary || "（没写简介）")}</p>
+        </div>
+        <div class="cap-store-actions">${action}</div>
+      </div>`;
+    })
+    .join("");
+}
+
+async function storeAction(id, act) {
+  const row = capState.storeRows.find((r) => r.id === id);
+  if (!row || capState.busy) return;
+  const note = $("#capStoreNote");
+  capState.busy = id;
+  note.textContent = act === "install" ? `正在安装「${row.name}」…` : `正在卸载「${row.name}」…`;
+  try {
+    if (act === "install") {
+      await post("/capabilities/install", { id });
+      note.textContent = `「${row.name}」已${row.installed ? "更新" : "安装"}到 v${row.version}`;
+    } else {
+      await post("/capabilities/uninstall", { id });
+      note.textContent = `「${row.name}」已卸载`;
+    }
+    await loadStore();
+    await loadCaps();
+    renderStore();
+  } catch (err) {
+    note.textContent = `${act === "install" ? "安装" : "卸载"}失败：${err.message}`;
+  } finally {
+    capState.busy = "";
+  }
+}
+
+$("#capStoreList").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-act]");
+  if (!btn) return;
+  const row = btn.closest(".cap-store-row");
+  if (!row) return;
+  const act = btn.dataset.act;
+  if (act === "remove") {
+    const item = capState.storeRows.find((r) => r.id === row.dataset.id);
+    askConfirm(
+      {
+        title: "卸载能力",
+        text: `确定卸载「<b>${escapeHtml(item?.name || row.dataset.id)}</b>」吗？`,
+        box: "装在本机的这份会被删掉，所有 Bot 的勾选同时失效。",
+        okLabel: "卸载",
+      },
+      () => storeAction(row.dataset.id, "remove"),
+    );
+    return;
+  }
+  await storeAction(row.dataset.id, act);
+});
+
+$("#capSrcSave").addEventListener("click", async () => {
+  const source = $("#capSrc").value.trim();
+  $("#capStoreNote").textContent = "正在读取清单…";
+  try {
+    await post("/capabilities/catalog", { source });
+    await loadStore();
+  } catch (err) {
+    $("#capStoreNote").textContent = `保存失败：${err.message}`;
+  }
+});
+
+$("#btnCaps").addEventListener("click", () => openCapStore());
+
+/* ---------------- Bot 编辑里的能力多选 ---------------- */
+
+async function fillEditorCaps(botId) {
+  const box = $("#edCaps");
+  box.innerHTML = `<span class="cap-hint">读取已安装能力…</span>`;
+  try {
+    const inst = (await api("/capabilities")).capabilities || [];
+    state.capInstalled = inst.map((c) => c.id);
+    const mine = botId
+      ? ((await api(`/bots/${encodeURIComponent(botId)}/capabilities`)).capabilities || [])
+      : [];
+    const on = new Set(mine.filter((c) => c.enabled).map((c) => c.id));
+    if (!inst.length) {
+      box.innerHTML = `<span class="cap-hint">还没装任何能力。保存后点左下角「能力商店」装一个，再回来勾。</span>`;
+      return;
+    }
+    box.innerHTML = inst
+      .map(
+        (c) => `<label class="cap-choice"><input type="checkbox" value="${escapeHtml(c.id)}"${on.has(c.id) ? " checked" : ""} />
+          <span>${escapeHtml(c.name)}</span><em>v${escapeHtml(c.version)}</em></label>`,
+      )
+      .join("");
+  } catch (err) {
+    box.innerHTML = `<span class="cap-hint">读不到能力列表：${escapeHtml(err.message)}</span>`;
+  }
+}
+
+async function saveEditorCaps(botId) {
+  const boxes = $$("#edCaps input[type=checkbox]");
+  if (!boxes.length) return;
+  const on = new Set(boxes.filter((b) => b.checked).map((b) => b.value));
+  for (const cid of state.capInstalled || []) {
+    try {
+      await post(`/bots/${encodeURIComponent(botId)}/capabilities/${encodeURIComponent(cid)}`, {
+        enabled: on.has(cid),
+      });
+    } catch (err) {
+      /* 单个能力失败不拦保存 */
+    }
+  }
+}
+
 /* ---------------- 页签 ---------------- */
 
 const taskState = { list: [], open: new Set(), details: {}, tab: "chat", timer: null };
@@ -2637,6 +3120,7 @@ function switchTab(name) {
   $("#seg").dataset.i = name === "tasks" ? "1" : "0";
   $("#chatPane").hidden = name !== "chat";
   $("#taskPane").hidden = name !== "tasks";
+  $("#capPane").hidden = name !== "caps";
   document.querySelector(".task-tools").hidden = name !== "tasks";
   if (name === "tasks") {
     loadTasks();
@@ -2645,6 +3129,14 @@ function switchTab(name) {
     clearInterval(taskState.timer);
     taskState.timer = null;
   }
+  if (name === "caps") {
+    renderCaps();
+    if (!capState.timer) capState.timer = setInterval(refreshCapRuns, 4000);
+  } else if (capState.timer) {
+    clearInterval(capState.timer);
+    capState.timer = null;
+  }
+  syncSeg();
 }
 
 $$(".tab").forEach((el) => {
