@@ -17,10 +17,17 @@ const state = {
   currentGroupId: null,
   editingGroupId: null,
   running: false,
+  // 当前会话的运行态只是后端 live 的镜像；真正的事实源是 /ai/chat/live + 日志。
+  // 视图（气泡、状态条、历史数组）随时可以整块拆掉重建，运行态不受影响。
+  busy: false,
+  // 全前端只有这一条流：{ key, chatId, ctrl }。切走就掉读者，不动后端那一轮。
+  live: null,
+  // key -> { chatId, running, lastSeq }：每个会话的运行态，切走也留着。
+  runs: {},
+  syncing: false,
   // 是否黏底跟随：用户往上翻阅读就暂停，期间新消息不抢滚动位置，
   // 底部浮出圆形 ↓ 按钮，点回最新再恢复跟随。
   followLatest: true,
-  streamAbort: null,
   editingId: null,
   menuBotId: null,
   history: [],
@@ -362,7 +369,11 @@ async function loadBots() {
   }
   const stillThere = state.bots.some((b) => b.id === state.currentId);
   // 正在看群聊时不要被"重载 Bot 列表"踢回某个 Bot。
-  if (!stillThere && !currentGroup()) await selectBot(state.bots[0].id);
+  if (stillThere || currentGroup()) return;
+  // 重开窗口/刷新回来，先回到上次那个会话，别把人扔到列表第一个。
+  const last = preferredKey();
+  const wanted = last.startsWith("bot:") ? state.bots.find((b) => `bot:${b.id}` === last) : null;
+  await selectBot((wanted || state.bots[0]).id);
 }
 
 function renderBots() {
@@ -389,7 +400,7 @@ function renderBots() {
     meta.className = "bot-s";
     const parts = [bot.cliId || "未绑 CLI", bot.level === "act" ? "执行" : "只读"];
     if (!bot.enabled) parts.push("停用");
-    if (bot.id === state.currentId && state.running) parts.push("运行中");
+    if (botRunning(bot.id)) parts.push("运行中");
     meta.textContent = parts.join(" · ");
     txt.append(name, meta);
 
@@ -527,18 +538,36 @@ async function loadGroups() {
 async function selectGroup(groupId) {
   state.currentGroupId = groupId;
   state.currentId = null;
-  // 和切 Bot 一样：旧的流式气泡、状态条、历史、运行标记全部丢掉，避免串台。
-  liveBubble = null;
+  await enterConversation();
+}
+
+/* 进一个会话：先把视图整块拆掉重建，再问后端这一轮还在不在跑。
+   顺序是死的 —— 历史先落地（它独占消息区），确认还在跑才接流。 */
+async function enterConversation() {
+  const key = convKey();
+  rememberLast(key);
+  closeLive(); // 只掉读者；后端那一轮照跑，回来接着接
   hideStatus();
+  liveBubble = null;
+  resetToolGroups();
   state.history = [];
   setRunning(false);
   renderBots();
   renderHead();
   $("#messages").innerHTML = "";
+  // 换会话重新贴底跟随，先藏回最新按钮。
   state.followLatest = true;
   updateJumpLatest();
-  await loadGroupMessages();
-  await resumeGroupIfRunning();
+  restoreDraft(key);
+  if (state.currentGroupId) {
+    await loadGroupMessages();
+    await resumeGroupIfRunning();
+    return;
+  }
+  // 模型/档位探测要 spawn 一次 CLI，和对话状态无关：并行去跑，不挡历史。
+  loadOptions();
+  await loadHistory();
+  await syncRunning();
 }
 
 async function loadGroupMessages() {
@@ -582,20 +611,7 @@ async function loadGroupMessages() {
 async function selectBot(botId) {
   state.currentId = botId;
   state.currentGroupId = null;
-  // 切换先丢掉上一个 Bot 本轮留在前端的临时视图态：在写的回答气泡、状态条、
-  // 历史数组和运行标记。否则上一个 Bot 未完成的历史请求 / 流式回调回来时，
-  // 会写进新 Bot 的消息区（串台）。
-  liveBubble = null;
-  hideStatus();
-  state.history = [];
-  setRunning(false);
-  renderBots();
-  renderHead();
-  $("#messages").innerHTML = "";
-  // 换 Bot 重新贴底跟随，先藏回最新按钮。
-  state.followLatest = true;
-  updateJumpLatest();
-  await Promise.all([loadOptions(), loadHistory(), resumeIfRunning()]);
+  await enterConversation();
 }
 
 function currentBot() {
@@ -662,7 +678,8 @@ $("#botMenu").addEventListener("click", (e) => {
           if (!data.ok) throw new Error(data.reason || "删除失败");
           if (state.currentId === bot.id) state.currentId = null;
           await loadBots();
-          toast(`已删除「${bot.name}」`);
+          // 配置删了但家目录被占用删不掉：如实说一声，别让人以为清干净了。
+          toast(data.homeError ? `「${bot.name}」已删，家目录没删掉：${data.homeError}` : `已删除「${bot.name}」`);
         } catch (err) {
           toast(`删除失败：${err.message}`);
         }
@@ -1613,14 +1630,15 @@ function streamMd(el, chunk) {
 
 /* ---------------- 会话 ---------------- */
 
-function addMessage(role, text, atts, who) {
+function addMessage(role, text, atts, who, synthetic) {
   const wrap = document.createElement("div");
   wrap.className = role === "user" ? "msg me" : "msg ai";
   let textEl = null;
 
   if (role === "user") {
     const bubble = document.createElement("div");
-    bubble.className = "bubble";
+    // synthetic：系统代发的那句（新建 Bot 的首轮开场），画灰，不能看着像主人说的。
+    bubble.className = synthetic ? "bubble sys" : "bubble";
     bubble.textContent = text || "";
     if (atts && atts.length) bubble.append(buildAttachmentPreview(atts));
     wrap.append(bubble);
@@ -1663,7 +1681,10 @@ async function loadHistory() {
     const rows = data.messages || [];
     state.history = rows;
     if (!rows.length) {
-      $("#messages").innerHTML = emptyBlock(`和 ${bot.name} 的第一句话，从这里开始。`);
+      // 首轮还在跑（新建 Bot 系统刚代发了开场）：别说「从这里开始」，它马上自己开口。
+      $("#messages").innerHTML = emptyBlock(
+        bot.firstRun ? `正在初始化 ${bot.name}，它先开口。` : `和 ${bot.name} 的第一句话，从这里开始。`
+      );
       updateJumpLatest();
       return;
     }
@@ -1673,7 +1694,7 @@ async function loadHistory() {
       const who = row.author
         ? state.bots.find((b) => b.name === row.author) || { id: "", name: row.author }
         : null;
-      const el = addMessage(row.role === "user" ? "user" : "assistant", row.text || "", row.attachments || [], who);
+      const el = addMessage(row.role === "user" ? "user" : "assistant", row.text || "", row.attachments || [], who, row.synthetic);
       // 这一轮的过程：默认收起，点开才去拉工具调用和思考。
       if (row.role !== "user" && row.chatId) addProcessBlock(row.chatId, row.toolCount || 0);
     }
@@ -1711,6 +1732,196 @@ async function readStream(response, onEvent) {
   }
 }
 
+/* ---------------- 运行态：一条流、后端为准 ---------------- */
+
+/* 这一层是「切页面/最小化回来」的根：运行态不放在视图里。
+   规则只有三条：
+   1. 全前端同一时刻最多一条对话流（state.live），切走就掉读者，不碰后端那一轮；
+   2. 每一轮的真相在后端（live + 日志），回来时先问 live，再按 after=seq 接；
+   3. 视图随时可以整块拆掉重建，重建的顺序固定：历史 → 接流。 */
+
+function convKey() {
+  if (state.currentGroupId) return `group:${state.currentGroupId}`;
+  if (state.currentId) return `bot:${state.currentId}`;
+  return "";
+}
+
+function runOf(key) {
+  if (!key) return { chatId: null, running: false, lastSeq: 0 };
+  if (!state.runs[key]) state.runs[key] = { chatId: null, running: false, lastSeq: 0 };
+  return state.runs[key];
+}
+
+function botRunning(botId) {
+  if (botId === state.currentId && state.running) return true;
+  const run = state.runs[`bot:${botId}`];
+  return Boolean(run && run.running);
+}
+
+function botById(id) {
+  return state.bots.find((b) => b.id === id) || null;
+}
+
+/* 掉读者。后端那一轮是独立 task，少了读者只是少了个看客。 */
+function closeLive() {
+  const live = state.live;
+  state.live = null;
+  if (!live) return;
+  live.ctrl.abortedBySwitch = true;
+  try {
+    live.ctrl.abort();
+  } catch {
+    /* 已经断了 */
+  }
+}
+
+/* 把某一轮接回当前视图。after=0 时后端先给 snapshot（整段正文），再收增量。 */
+async function openLive(key, chatId, after = 0) {
+  if (!key || !chatId) return;
+  const cur = state.live;
+  if (cur && cur.key === key && cur.chatId === chatId) return;
+  closeLive();
+  hideStatus();
+  liveBubble = null;
+  resetToolGroups();
+  const ctrl = new AbortController();
+  state.live = { key, chatId, ctrl };
+  const run = runOf(key);
+  run.running = true;
+  run.chatId = chatId;
+  setRunning(true);
+  let dropped = false;
+  try {
+    const res = await fetch(
+      `/ai/chat/stream?chatId=${encodeURIComponent(chatId)}&after=${after}`,
+      { signal: ctrl.signal }
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    await readStream(res, (ev) => {
+      if (!state.live || state.live.ctrl !== ctrl) return; // 已经切走：一律丢弃
+      if (ev.seq) run.lastSeq = Math.max(run.lastSeq || 0, Number(ev.seq) || 0);
+      // 接回时看到收尾：把这一轮的正文补进本地历史（复制/导出要用），不动已画好的气泡。
+      if (ev.type === "done" && ev.text && (!state.history.length || state.history[state.history.length - 1].role !== "assistant")) {
+        state.history.push({ role: "assistant", text: ev.text });
+      }
+      handleEvent(ev);
+    });
+  } catch (err) {
+    dropped = err.name !== "AbortError";
+    if (dropped) $("#hint").textContent = `接回失败：${err.message}`;
+  } finally {
+    if (state.live && state.live.ctrl === ctrl) {
+      state.live = null;
+      if (convKey() === key) {
+        hideStatus();
+        liveBubble = null;
+        resetToolGroups();
+      }
+    }
+    // 流正常读完 = 这一轮确实收尾了（日志到头了）：把运行态收回空闲。
+    // 网络断掉则保持 running，交给下面的对账把它接回来。
+    if (!ctrl.abortedBySwitch && !dropped) {
+      run.running = false;
+      run.chatId = null;
+      if (convKey() === key) setRunning(false);
+      renderBots();
+    }
+    // 此刻还在 syncRunning 里面（syncing 标记未清），隔一拍再对账。
+    setTimeout(() => syncRunning({ quiet: true }), 300);
+  }
+}
+
+/* 问后端：这一轮还在不在跑。这条函数是所有「回来」的唯一入口。 */
+async function syncRunning({ quiet = false } = {}) {
+  const key = convKey();
+  if (!key || state.currentGroupId) return; // 群聊另一条路（准备移除）
+  if (state.busy) return; // 本地刚提交，等它自己落
+  if (state.syncing) return;
+  state.syncing = true;
+  const botId = state.currentId;
+  try {
+    const live = await api(`/ai/chat/live?botId=${encodeURIComponent(botId)}`);
+    if (convKey() !== key) return; // 等待期间切走了
+    const run = runOf(key);
+    const cur = state.live;
+    if (cur && cur.key === key && (!cur.chatId || cur.chatId === live.chatId)) {
+      // 这一轮本来就是我们在看：别自己把自己的流掐了再重连一遍。
+      if (live.running) run.running = true;
+      return;
+    }
+    if (live.running && live.chatId) {
+      run.running = true;
+      // 后端说还在跑：接回到「已经说出来的那一截」后面（after=0 由后端补快照）。
+      await openLive(key, live.chatId, 0);
+      return;
+    }
+    const wasRunning = run.running || Boolean(state.live) || state.running;
+    run.running = false;
+    run.chatId = null;
+    if (wasRunning) {
+      // 这一轮确实收尾了（或后端重启把它清了）：收尾，把最终正文从历史里补回来。
+      closeLive();
+      hideStatus();
+      liveBubble = null;
+      resetToolGroups();
+      setRunning(false);
+      await loadHistory();
+    }
+  } catch {
+    /* 后端刚起 / 网络抖：下次 sync 再说，不把界面搞成错误页 */
+  } finally {
+    state.syncing = false;
+  }
+}
+
+/* 会话与草稿：换机器/关窗口都还在，回来接着打。 */
+const DRAFT_KEY = "multibot.drafts";
+const LAST_KEY = "multibot.last";
+const drafts = (() => {
+  try {
+    return JSON.parse(localStorage.getItem(DRAFT_KEY) || "{}") || {};
+  } catch {
+    return {};
+  }
+})();
+
+function rememberDraft() {
+  const key = convKey();
+  if (!key) return;
+  const value = $("#input").value;
+  if (value && value.trim()) drafts[key] = value;
+  else delete drafts[key];
+  try {
+    localStorage.setItem(DRAFT_KEY, JSON.stringify(drafts));
+  } catch {
+    /* 存不下就算了，不影响对话 */
+  }
+}
+
+function restoreDraft(key) {
+  const input = $("#input");
+  input.value = (key && drafts[key]) || "";
+  autoGrow();
+  syncSend();
+}
+
+function rememberLast(key) {
+  try {
+    localStorage.setItem(LAST_KEY, key || "");
+  } catch {
+    /* 同上 */
+  }
+}
+
+function preferredKey() {
+  try {
+    return localStorage.getItem(LAST_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+
 /* ---------------- 一轮对话 ---------------- */
 
 function setRunning(on) {
@@ -1736,7 +1947,9 @@ function paintStatus() {
   statusEl.textContent = sec >= 2 ? `${statusBase} · ${sec}s` : statusBase;
 }
 
-function showStatus(text) {
+/* 状态条上的秒数只用来「显示已经等了多久」。切回来时以服务端给的静默秒数为基线，
+   不然每次重连都从 0 数起，看起来像倒退了（其实那一轮一直没停）。 */
+function showStatus(text, sinceSec) {
   if (!statusEl) {
     statusEl = document.createElement("div");
     statusEl.className = "status";
@@ -1744,7 +1957,7 @@ function showStatus(text) {
   }
   if (statusBase !== text) {
     statusBase = text;
-    statusAt = Date.now();
+    statusAt = Date.now() - Math.max(0, Number(sinceSec) || 0) * 1000;
   }
   paintStatus();
   if (!statusTimer) statusTimer = setInterval(paintStatus, 1000);
@@ -1953,7 +2166,7 @@ function handleEvent(ev) {
       showStatus(`已启动 ${ev.cli || ""}`.trim());
       break;
     case "status":
-      if (ev.text) showStatus(ev.text);
+      if (ev.text) showStatus(ev.text, ev.silentSec);
       break;
     case "handoff": {
       hideStatus();
@@ -1971,10 +2184,32 @@ function handleEvent(ev) {
       break;
     }
     case "snapshot": {
-      // 刷新/切回来时后端一次补上的已生成正文：直接盖上去，后面再接着收增量。
+      // 刷新/切回来：后端一次补上已生成的全部正文，按「谁说」还原成几条气泡，
+      // 后面继续收增量，接在最后一段后面。这一步只负责画，不负责决定在不在跑。
       hideStatus();
-      if (!liveBubble || liveBubble.dataset.bot) liveBubble = addMessage("assistant", "");
-      if (ev.text) setMd(liveBubble, ev.text);
+      liveBubble = null;
+      const segs = Array.isArray(ev.segments) && ev.segments.length
+        ? ev.segments
+        : ev.text
+          ? [{ botId: "", text: ev.text }]
+          : [];
+      const groups = [];
+      for (const seg of segs) {
+        const bid = seg.botId || "";
+        const last = groups[groups.length - 1];
+        if (last && last.botId === bid) last.text += seg.text || "";
+        else groups.push({ botId: bid, name: seg.botName || "", text: seg.text || "" });
+      }
+      for (const g of groups) {
+        liveBubble = addMessage(
+          "assistant",
+          "",
+          null,
+          g.botId ? { id: g.botId, name: g.name || "Bot" } : null
+        );
+        if (g.botId) liveBubble.dataset.bot = g.botId;
+        setMd(liveBubble, g.text);
+      }
       scrollBottom();
       break;
     }
@@ -2025,6 +2260,7 @@ function handleEvent(ev) {
       box.textContent = ev.reason || "运行失败";
       $("#messages").append(box);
       scrollBottom();
+      runOf(convKey()).running = false;
       break;
     }
     case "done": {
@@ -2034,6 +2270,7 @@ function handleEvent(ev) {
         scrollBottom();
       }
       liveBubble = null;
+      runOf(convKey()).running = false;
       scrollBottom();
       break;
     }
@@ -2070,6 +2307,7 @@ function handleEvent(ev) {
       hideStatus();
       liveBubble = null;
       resetToolGroups();
+      runOf(convKey()).running = false;
       break;
     }
     default:
@@ -2088,7 +2326,15 @@ async function send() {
     return;
   }
   if (!text && !pendingAtts.length) return;
-  if (state.running) return;
+
+  const key = `bot:${bot.id}`;
+  const run = runOf(key);
+  // 它还在回上一条：不顶掉它，把那一轮接回来看清再说。要发新话得先点中断。
+  if (run.running || (state.live && state.live.key === key)) {
+    $("#hint").textContent = "它还在回上一条，等它说完或点中断再发。";
+    await syncRunning({ quiet: true });
+    return;
+  }
 
   const botId = bot.id;
   const empty = $("#messages").querySelector(".empty");
@@ -2103,12 +2349,20 @@ async function send() {
   autoGrow();
   pendingAtts = [];
   renderAttachments();
+  delete drafts[key];
+  rememberDraft();
+  state.busy = true;
+  run.running = true;
+  run.chatId = null;
+  run.lastSeq = 0;
+  run.reconnect = 0;
   setRunning(true);
   $("#hint").textContent = "";
   showStatus(`正在启动 ${bot.cliId}`);
 
-  const controller = new AbortController();
-  state.streamAbort = controller;
+  const ctrl = new AbortController();
+  closeLive();
+  state.live = { key, chatId: null, ctrl };
   let reply = "";
   let relayName = "";
   let relayReply = "";
@@ -2124,16 +2378,29 @@ async function send() {
         effort: $("#selEffort").value || null,
         attachments: atts.map((a) => a.id),
       }),
-      signal: controller.signal,
+      signal: ctrl.signal,
     });
 
+    if (res.status === 409) {
+      // 后端说它还开着一条：不是失败，是「先别顶掉它」。接回那一轮即可。
+      const data = await res.json().catch(() => ({}));
+      $("#hint").textContent = data.reason || "这个 Bot 还在跑上一条。";
+      throw new Error(""); // 已给过提示，不再叠一条错误框
+    }
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       throw new Error(data.reason || data.code || `HTTP ${res.status}`);
     }
+    state.busy = false; // 这一轮已经在后端立住了，后面的看护交给 syncRunning
+
     await readStream(res, (ev) => {
-      // 流回来时若已经切到别的 Bot，旧 Bot 的事件不再写当前视图、也不进历史。
-      if (state.currentId !== botId) return;
+      // 切走了 / 换了一轮：旧流一律丢弃，一个字都不写进现在的视图。
+      if (!state.live || state.live.ctrl !== ctrl) return;
+      if (ev.seq) run.lastSeq = Math.max(run.lastSeq || 0, Number(ev.seq) || 0);
+      if (ev.type === "start" && ev.chatId) {
+        state.live.chatId = ev.chatId;
+        run.chatId = ev.chatId;
+      }
       if (ev.type === "delta") {
         // 带 botId 的是接力过来的另一个 Bot，不能混进当前 Bot 的正文。
         if (ev.botId) {
@@ -2145,29 +2412,40 @@ async function send() {
       }
       handleEvent(ev);
     });
-    if (reply && state.currentId === botId) {
-      state.history.push({ role: "assistant", text: reply });
-    }
-    if (relayReply && state.currentId === botId) {
-      state.history.push({ role: "assistant", author: relayName, text: relayReply });
-    }
+    if (reply) state.history.push({ role: "assistant", text: reply });
+    if (relayReply) state.history.push({ role: "assistant", author: relayName, text: relayReply });
+    run.running = false;
+    run.chatId = null;
   } catch (err) {
-    if (err.name !== "AbortError" && state.currentId === botId) {
+    const mine = state.live && state.live.ctrl === ctrl;
+    if (err.message && mine) {
       const box = document.createElement("div");
       box.className = "err";
       box.textContent = err.message;
       $("#messages").append(box);
     }
-  } finally {
-    if (state.currentId === botId) {
-      hideStatus();
-      setRunning(false);
+    if (ctrl.abortedBySwitch) {
+      // 只是切走了，不算结束：后端还在跑，回来再接。
+    } else {
+      run.running = false;
     }
-    if (state.streamAbort === controller) state.streamAbort = null;
+  } finally {
+    if (state.live && state.live.ctrl === ctrl) {
+      state.live = null;
+      hideStatus();
+      liveBubble = null;
+      resetToolGroups();
+    }
+    state.busy = false;
+    if (!run.running) setRunning(false);
+    renderBots();
+    // 收尾后再问一次后端：连接断了但那一轮还活着的话，这里会把它接回来。
+    if (!ctrl.abortedBySwitch) setTimeout(() => syncRunning({ quiet: true }), 400);
   }
 }
 
-/* ---------------- 群聊：一轮 ---------------- */
+/* 群聊：一轮 */
+let groupAbort = null;
 
 async function sendGroup() {
   const group = currentGroup();
@@ -2191,7 +2469,7 @@ async function sendGroup() {
   showStatus("把话带到群里");
 
   const controller = new AbortController();
-  state.streamAbort = controller;
+  groupAbort = controller;
   // 每个成员的回答单独攒一条历史：切换成员时把上一条落下来。
   let speaker = "";
   let said = "";
@@ -2237,7 +2515,7 @@ async function sendGroup() {
       hideStatus();
       setRunning(false);
     }
-    if (state.streamAbort === controller) state.streamAbort = null;
+    if (groupAbort === controller) groupAbort = null;
   }
 }
 
@@ -2271,33 +2549,6 @@ async function resumeGroupIfRunning() {
   }
 }
 
-async function resumeIfRunning() {
-  const bot = currentBot();
-  if (!bot) return;
-  const botId = bot.id;
-  try {
-    const live = await api(`/ai/chat/live?botId=${encodeURIComponent(botId)}`);
-    if (state.currentId !== botId) return; // 等待期间已切走，不接回旧轮次
-    if (!live.running || !live.chatId) return;
-    setRunning(true);
-    showStatus("这一轮还在跑，正在接回…");
-    const res = await fetch(
-      `/ai/chat/stream?chatId=${encodeURIComponent(live.chatId)}&after=0`
-    );
-    await readStream(res, (ev) => {
-      if (state.currentId !== botId) return;
-      handleEvent(ev);
-    });
-  } catch {
-    /* 接不回就当没在跑 */
-  } finally {
-    if (state.currentId === botId) {
-      hideStatus();
-      setRunning(false);
-    }
-  }
-}
-
 /* ---------------- 对话右键菜单 ---------------- */
 
 function historyToMarkdown() {
@@ -2306,6 +2557,8 @@ function historyToMarkdown() {
   const fallback = group ? group.name : bot?.name || "Bot";
   const lines = [group ? `# 群聊「${group.name}」的对话` : `# 和 ${fallback} 的对话`, ""];
   for (const row of state.history) {
+    // 系统代发的开场不是对话内容，导出时跳过，别让「我」多出一句没说过的话。
+    if (row.synthetic) continue;
     // 群里的每条回答标它的发言人；私聊里接力过来的也标名字。
     const who = row.role === "user" ? "我" : row.author || fallback;
     lines.push(`**${who}**`, "");
@@ -2525,7 +2778,8 @@ $("#btnDelete").addEventListener("click", () => {
           if (!data.ok) throw new Error(data.reason || "删除失败");
           state.currentId = null;
           await loadBots();
-          toast(`已删除「${name}」`);
+          // 配置删了但家目录被占用删不掉：如实说一声，别让人以为清干净了。
+          toast(data.homeError ? `「${name}」已删，家目录没删掉：${data.homeError}` : `已删除「${name}」`);
         } catch (err) {
           toast(`删除失败：${err.message}`);
         }
@@ -2688,6 +2942,7 @@ $("#input").addEventListener("keydown", (e) => {
 $("#input").addEventListener("input", () => {
   syncSend();
   autoGrow();
+  rememberDraft();
 });
 
 $("#btnStop").addEventListener("click", async () => {
@@ -2702,8 +2957,19 @@ $("#btnStop").addEventListener("click", async () => {
   }
   const bot = currentBot();
   if (!bot) return;
+  const key = `bot:${bot.id}`;
   try {
+    // 先掉读者再喊停：这样停下来的那一刻不会还挂着一条半死的流。
+    closeLive();
     await post("/ai/chat/abort", { botId: bot.id });
+    runOf(key).running = false;
+    runOf(key).chatId = null;
+    setRunning(false);
+    renderBots();
+    hideStatus();
+    liveBubble = null;
+    resetToolGroups();
+    await loadHistory();
   } catch (err) {
     $("#hint").textContent = err.message;
   }
@@ -2871,439 +3137,6 @@ async function saveEditorCaps(botId) {
   }
 }
 
-/* ---------------- 页签 ---------------- */
-
-const taskState = { list: [], open: new Set(), details: {}, tab: "chat", timer: null };
-
-function switchTab(name) {
-  taskState.tab = name;
-  if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
-  $$(".tab").forEach((el) => {
-    const on = el.dataset.tab === name;
-    el.classList.toggle("active", on);
-  });
-  $("#seg").dataset.i = name === "tasks" ? "1" : "0";
-  $("#chatPane").hidden = name !== "chat";
-  $("#taskPane").hidden = name !== "tasks";
-  document.querySelector(".task-tools").hidden = name !== "tasks";
-  if (name === "tasks") {
-    loadTasks();
-    if (!taskState.timer) taskState.timer = setInterval(loadTasks, 4000);
-  } else if (taskState.timer) {
-    clearInterval(taskState.timer);
-    taskState.timer = null;
-  }
-  syncSeg();
-}
-
-$$(".tab").forEach((el) => {
-  el.addEventListener("click", () => switchTab(el.dataset.tab));
-});
-
-/* ---------------- 任务板 ---------------- */
-
-const STAGE_TEXT = {
-  queued: "排队",
-  running: "执行中",
-  waiting: "等子任务",
-  aggregating: "待汇总",
-  review: "待复核",
-  done: "完成",
-};
-const STATUS_TEXT = { active: "", blocked: "卡住", done: "", canceled: "已取消" };
-const MSG_TEXT = {
-  worker_done: "汇报",
-  escalation: "上报",
-  question: "提问",
-  answer: "回答",
-  status: "状态",
-};
-
-function ago(iso) {
-  if (!iso) return "";
-  const t = Date.parse(iso);
-  if (Number.isNaN(t)) return "";
-  const sec = Math.max(0, Math.round((Date.now() - t) / 1000));
-  if (sec < 60) return `${sec} 秒前`;
-  if (sec < 3600) return `${Math.round(sec / 60)} 分钟前`;
-  if (sec < 86400) return `${Math.round(sec / 3600)} 小时前`;
-  return `${Math.round(sec / 86400)} 天前`;
-}
-
-async function loadTasks() {
-  try {
-    const data = await api("/ai/tasks");
-    taskState.list = data.tasks || [];
-    renderTasks(data.counts || {});
-  } catch (err) {
-    $("#taskList").innerHTML = `<div class="err">读取任务失败：${err.message}</div>`;
-  }
-}
-
-function countAll(nodes, pred) {
-  let n = 0;
-  for (const node of nodes) {
-    if (pred(node)) n += 1;
-    n += countAll(node.children || [], pred);
-  }
-  return n;
-}
-
-function renderTasks(counts) {
-  const list = $("#taskList");
-  const nodes = taskState.list;
-  if (!nodes.length) {
-    list.innerHTML = `<div class="empty">${EMPTY_ICON}<span>还没有任务。点右上角「+ 新任务」派一件活出去。</span></div>`;
-    $("#taskCounts").textContent = "";
-    $("#taskBadge").hidden = true;
-    return;
-  }
-  list.innerHTML = "";
-  const flat = [];
-  for (const node of nodes) walk(node, 0);
-  function walk(node, depth) {
-    flat.push([node, depth]);
-    for (const kid of node.children || []) walk(kid, depth + 1);
-  }
-  for (const [node, depth] of flat) list.append(taskCard(node, depth));
-
-  const review = countAll(nodes, (n) => n.stage === "review");
-  $("#taskCounts").innerHTML =
-    `共 <b>${counts.active ?? 0}</b> 进行 · 待复核 <b>${review}</b> · 完成 <b>${counts.done ?? 0}</b> · ` +
-    `卡住 <b>${counts.blocked ?? 0}</b>`;
-  const badge = $("#taskBadge");
-  badge.hidden = review === 0;
-  badge.textContent = review;
-}
-
-function taskCard(node, depth) {
-  const card = document.createElement("div");
-  card.className = `task-card depth-${Math.min(depth, 2)}`;
-
-  const head = document.createElement("div");
-  head.className = "task-head";
-
-  const stage = document.createElement("span");
-  stage.className = `chip-tag ${node.stage}`;
-  stage.textContent = STAGE_TEXT[node.stage] || node.stage;
-  head.append(stage);
-
-  // 执行状态：谁在跑、跑第几次、心跳多久前。这一格就是"全程跟踪"的眼睛。
-  if (node.dispatch) {
-    const d = node.dispatch;
-    const info = document.createElement("span");
-    info.className = "chip-tag";
-    const live = d.status === "working";
-    const beat = live ? ago(d.heartbeat_at) : "";
-    info.innerHTML =
-      `<span class="dot ${d.status}"></span>` +
-      `${live ? "在跑" : d.status === "succeeded" ? "已收尾" : d.status === "failed" ? "失败" : "已停"}` +
-      ` · 第 ${node.attempts || 1} 次` +
-      (beat ? ` · 心跳 ${escapeHtml(beat)}` : "");
-    info.title = d.worktree ? `工作区：${d.worktree}` : "";
-    head.append(info);
-  }
-
-  // 有等人拍板的问题：必须一眼看到，否则任务就静静停在 waiting。
-  if ((node.pendingQuestions || []).length) {
-    const q = document.createElement("span");
-    q.className = "chip-tag ask";
-    q.textContent = `待回答 ${node.pendingQuestions.length}`;
-    head.append(q);
-  }
-
-  // 只在「卡住 / 已取消」时贴状态，其它情况 stage 已经说清了
-  if (node.status === "blocked" || node.status === "canceled") {
-    const st = document.createElement("span");
-    st.className = `chip-tag ${node.status}`;
-    st.textContent = STATUS_TEXT[node.status];
-    st.title = node.blocked_note || "";
-    head.append(st);
-  }
-
-  const title = document.createElement("div");
-  title.className = "task-title";
-  title.textContent = `${node.id} ${node.title}`;
-  head.append(title);
-
-  const goal = document.createElement("div");
-  goal.className = "task-goal";
-  goal.textContent = node.goal;
-  head.append(goal);
-
-  const who = document.createElement("span");
-  who.className = "chip-tag";
-  who.textContent = node.bot_name || node.bot_id;
-  head.append(who);
-
-  card.append(head);
-
-  const body = document.createElement("div");
-  body.className = "task-body";
-  body.hidden = !taskState.open.has(node.id);
-  card.append(body);
-  if (taskState.open.has(node.id)) fillBody(body, node);
-
-  head.addEventListener("click", async () => {
-    if (taskState.open.has(node.id)) {
-      taskState.open.delete(node.id);
-      body.hidden = true;
-      return;
-    }
-    taskState.open.add(node.id);
-    body.hidden = false;
-    await fillBody(body, node);
-  });
-
-  return card;
-}
-
-async function fillBody(body, node) {
-  body.innerHTML = `<h4>目标</h4><pre>${escapeHtml(node.goal)}</pre>`;
-
-  if (node.workspace) {
-    body.insertAdjacentHTML(
-      "beforeend",
-      `<h4>工作区</h4><pre>${escapeHtml(node.workspace)}</pre>`
-    );
-  }
-  if ((node.deps || []).length) {
-    body.insertAdjacentHTML(
-      "beforeend",
-      `<h4>依赖</h4><pre>${escapeHtml(node.deps.join("、"))}</pre>`
-    );
-  }
-  if (node.blocked_note) {
-    body.insertAdjacentHTML(
-      "beforeend",
-      `<h4>卡住原因（${escapeHtml(node.blocked_code || "")}）</h4><pre>${escapeHtml(node.blocked_note)}</pre>`
-    );
-  }
-
-  // 结构化汇报：父任务 prompt 里拿到的就是这段摘要，人也看到同一份。
-  if (node.result && node.result.summary) {
-    const r = node.result;
-    const meta = [r.outcome, r.provenance, r.branch ? `分支 ${r.branch}` : ""]
-      .filter(Boolean)
-      .join(" · ");
-    body.insertAdjacentHTML(
-      "beforeend",
-      `<h4>这一轮的结论${meta ? "（" + escapeHtml(meta) + "）" : ""}</h4>` +
-        `<pre>${escapeHtml(r.summary)}</pre>`
-    );
-  }
-
-  // 提问：等人拍板。答了会自动接着跑，不需要重新派活。
-  for (const q of node.pendingQuestions || []) {
-    const box = document.createElement("div");
-    box.className = "task-question";
-    box.innerHTML =
-      `<h4>需要你拍板</h4>` +
-      `<div class="body">${escapeHtml(q.question)}</div>` +
-      ((q.options || []).length
-        ? `<div class="body" style="color:var(--ink-3)">选项：${escapeHtml(q.options.join(" / "))}</div>`
-        : "");
-    const row = document.createElement("div");
-    row.className = "row";
-    const input = document.createElement("input");
-    input.placeholder = "写下你的决定，回车提交";
-    const btn = document.createElement("button");
-    btn.className = "btn primary";
-    btn.textContent = "回答";
-    const submit = () => {
-      const text = input.value.trim();
-      if (!text) return;
-      taskAction("/ai/tasks/answer", { questionId: q.id, answer: text });
-    };
-    btn.addEventListener("click", submit);
-    input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        submit();
-      }
-    });
-    row.append(input, btn);
-    box.append(row);
-    body.append(box);
-  }
-
-  // 消息流水：worker 的汇报、上报、提问都在这里，协调者看的就是这些。
-  try {
-    const data = await api(`/ai/tasks/messages?taskId=${encodeURIComponent(node.id)}&limit=20`);
-    const msgs = data.messages || [];
-    if (msgs.length) {
-      const wrap = document.createElement("div");
-      wrap.innerHTML = "<h4>消息</h4>";
-      for (const m of msgs.slice(-10)) {
-        const item = document.createElement("div");
-        item.className = "task-msg";
-        item.innerHTML =
-          `<div class="meta">${escapeHtml(MSG_TEXT[m.type] || m.type)} · ` +
-          `${escapeHtml(m.from_ref)} → ${escapeHtml(m.to_ref || "-")} · ` +
-          `${escapeHtml(ago(m.created_at))}</div>` +
-          (m.subject ? `<div><b>${escapeHtml(m.subject)}</b></div>` : "") +
-          (m.body ? `<div class="body">${escapeHtml(m.body)}</div>` : "");
-        wrap.append(item);
-      }
-      body.append(wrap);
-    }
-  } catch (err) {
-    body.insertAdjacentHTML(
-      "beforeend",
-      `<div class="err">读消息失败：${escapeHtml(err.message)}</div>`
-    );
-  }
-
-  // 子任务：各自的结论在父任务这一屏就能看完，不用一个个点进去。
-  const kids = node.children || [];
-  if (kids.length) {
-    const wrap = document.createElement("div");
-    wrap.innerHTML = `<h4>子任务（${kids.length}）</h4>`;
-    for (const kid of kids) {
-      const item = document.createElement("div");
-      item.className = "task-msg";
-      const summary = (kid.result && kid.result.summary) || "（还没有结果）";
-      item.innerHTML =
-        `<div class="meta">${escapeHtml(kid.id)} · ${escapeHtml(STAGE_TEXT[kid.stage] || kid.stage)}` +
-        `${kid.bot_name ? " · " + escapeHtml(kid.bot_name) : ""}</div>` +
-        `<div><b>${escapeHtml(kid.title)}</b></div>` +
-        `<div class="body">${escapeHtml(summary)}</div>`;
-      wrap.append(item);
-    }
-    body.append(wrap);
-  }
-
-  const actions = document.createElement("div");
-  actions.className = "task-actions";
-
-  const add = (label, cls, handler) => {
-    const btn = document.createElement("button");
-    btn.className = `btn ${cls}`;
-    btn.textContent = label;
-    btn.addEventListener("click", handler);
-    actions.append(btn);
-  };
-
-  if (node.stage === "queued" || node.stage === "aggregating" || node.status === "blocked") {
-    add("开跑", "primary", () => taskAction("/ai/tasks/run", { taskId: node.id }));
-  }
-  if (node.stage === "review") {
-    add("完成", "primary", () => taskAction("/ai/tasks/finish", { taskId: node.id }));
-    add("打回重做", "ghost", () => {
-      const note = prompt("打回的意见（会进下一轮 prompt）：", "");
-      if (note === null) return;
-      taskAction("/ai/tasks/send-back", { taskId: node.id, note });
-    });
-  }
-  if (node.stage !== "done" && node.status !== "canceled") {
-    add("取消", "danger ghost", () => taskAction("/ai/tasks/cancel", { taskId: node.id }));
-  }
-  if (node.workspace) {
-    add("清理隔离目录", "ghost", () => {
-      askConfirm(
-        {
-          title: "清理隔离目录",
-          text: "删掉这个任务的隔离目录？",
-          box: "分支会保留，里面是这次执行的提交。",
-          okLabel: "清理",
-        },
-        () => taskAction("/ai/tasks/worktree", { taskId: node.id })
-      );
-    });
-  }
-  body.append(actions);
-
-  try {
-    const detail = await api(`/ai/tasks/detail?taskId=${encodeURIComponent(node.id)}`);
-    if (detail.steps?.length) {
-      const box = document.createElement("div");
-      box.className = "task-steps";
-      box.innerHTML =
-        "<h4>步骤</h4>" +
-        detail.steps
-          .map((s) => `#${s.seq} ${s.name || "turn"} · ${s.status} · ${s.bot_id || "-"}`)
-          .join("<br>");
-      body.insertBefore(box, actions);
-    }
-    const latest = (detail.artifacts || []).slice(-1)[0];
-    if (latest) {
-      const art = await api(`/ai/tasks/artifact?sha=${encodeURIComponent(latest.sha256)}`);
-      const text = (art.data && art.data.text) || "";
-      const box = document.createElement("div");
-      box.innerHTML = `<h4>本轮终稿</h4><pre>${escapeHtml(text)}</pre>`;
-      body.insertBefore(box, actions);
-    }
-  } catch (err) {
-    body.insertAdjacentHTML(
-      "beforeend",
-      `<div class="err">读结果失败：${escapeHtml(err.message)}</div>`
-    );
-  }
-}
-
-async function taskAction(path, payload) {
-  try {
-    const data = await post(path, payload);
-    if (!data.ok) throw new Error(data.reason || "操作失败");
-    await loadTasks();
-  } catch (err) {
-    toast(err.message);
-  }
-}
-
-/* ---------------- 新任务弹窗 ---------------- */
-
-$("#btnNewTask").addEventListener("click", () => {
-  const select = $("#taskBot");
-  select.innerHTML = "";
-  const usable = state.bots.filter((b) => b.cliId);
-  for (const bot of usable) {
-    const opt = document.createElement("option");
-    opt.value = bot.id;
-    opt.textContent = `${bot.name}（${bot.cliId}）`;
-    select.append(opt);
-  }
-  if (state.currentId && usable.some((b) => b.id === state.currentId)) {
-    select.value = state.currentId;
-  }
-  if (!usable.length) {
-    const opt = document.createElement("option");
-    opt.value = "";
-    opt.textContent = "（还没有可用的 Bot）";
-    opt.disabled = true;
-    opt.selected = true;
-    select.append(opt);
-  }
-  $("#taskNote").textContent = usable.length ? "" : "还没有绑了 CLI 的 Bot，先去建一个。";
-  openDlg($("#taskEditor"));
-});
-
-$("#btnTaskCancel").addEventListener("click", () => closeDlg($("#taskEditor")));
-
-$("#taskForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const f = $("#taskForm").elements;
-  try {
-    const data = await post("/ai/tasks", {
-      botId: f.namedItem("botId").value,
-      title: f.namedItem("title").value.trim(),
-      goal: f.namedItem("goal").value.trim(),
-      workspace: (f.namedItem("workspace").value || "").trim(),
-      autoRun: f.namedItem("autoRun").checked,
-    });
-    if (!data.ok) throw new Error(data.reason || "派活失败");
-    closeDlg($("#taskEditor"));
-    f.namedItem("title").value = "";
-    f.namedItem("goal").value = "";
-    f.namedItem("workspace").value = "";
-    await loadTasks();
-  } catch (err) {
-    $("#taskNote").textContent = err.message;
-  }
-});
-
-$("#btnTaskRefresh").addEventListener("click", () => loadTasks());
-
 /* ---------------- CLI 管理 ---------------- */
 
 function renderCliPanel() {
@@ -3460,17 +3293,12 @@ $("#btnInstallHide").addEventListener("click", () => {
 
 /* ---------------- 启动 ---------------- */
 
-if (location.hash === "#tasks") switchTab("tasks");
-window.addEventListener("hashchange", () => {
-  const name = location.hash === "#tasks" ? "tasks" : "chat";
-  if (name !== taskState.tab) switchTab(name);
-});
-
 (async function boot() {
   syncChips();
   syncSend();
   autoGrow();
   showVersion();
+  watchWake();
   // Bot 列表不等 CLI 探测：探测本机十几个 CLI 要几秒，等它首屏就白着。
   const clis = loadClis();
   await loadGroups();
@@ -3480,6 +3308,22 @@ window.addEventListener("hashchange", () => {
   renderBots();
   renderHead();
 })();
+
+/* 回到前台就问一次后端：这几件事都会被它接住 ——
+   Alt-Tab 回来、最小化还原、任务栏点回来、切标签页、切窗口、锁屏解锁。 */
+function watchWake() {
+  const poke = () => {
+    if (document.hidden) return;
+    syncRunning({ quiet: true });
+  };
+  document.addEventListener("visibilitychange", poke);
+  window.addEventListener("focus", poke);
+  window.addEventListener("pageshow", poke);
+  // 桌面壳里最小化再还原不一定给 focus，兜一层定时对账（很轻：一个 GET）。
+  setInterval(() => {
+    if (!document.hidden) syncRunning({ quiet: true });
+  }, 15000);
+}
 
 /* 版本号 + 更新按钮都由桌面壳提供；浏览器里打开时整行收起来，不留空白条 */
 async function showVersion() {

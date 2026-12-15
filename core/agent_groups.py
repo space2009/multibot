@@ -25,6 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Iterable, Mapping
 
+from .agent_chat import BotBusy
 from .handoff import find_targets
 
 logger = logging.getLogger(__name__)
@@ -372,16 +373,28 @@ class GroupChatService:
                 except Exception:  # noqa: BLE001 - 家取不到就用进程默认目录
                     cwd = None
 
-            chat_id = self.chat.start(
-                bot_id=bot_id,
-                cli_id=str(row.get("cliId") or ""),
-                message=prompt,
-                # 群里的上下文由 prompt 自带，不吃私聊历史，也不写进私聊历史。
-                with_history=False,
-                record=False,
-                cwd=cwd,
-                level=str(row.get("level") or "") or None,
-            )
+            try:
+                chat_id = self.chat.start(
+                    bot_id=bot_id,
+                    cli_id=str(row.get("cliId") or ""),
+                    message=prompt,
+                    # 群里的上下文由 prompt 自带，不吃私聊历史，也不写进私聊历史。
+                    with_history=False,
+                    record=False,
+                    cwd=cwd,
+                    level=str(row.get("level") or "") or None,
+                )
+            except BotBusy:
+                # 上面 is_running 到 start 之间被另一条私聊/另一个群抢走了：
+                # 当普通的忙跳过，别让异常从这里把整条群聊流打断。
+                self._running.get(gid, set()).discard(bot_id)
+                yield {
+                    "type": "skip",
+                    "botId": bot_id,
+                    "botName": name,
+                    "reason": "它刚好被另一条对话抢先了，这轮跳过",
+                }
+                continue
 
             final = ""
             try:

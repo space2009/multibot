@@ -17,6 +17,7 @@
 
   let busy = false;      // 正在下载 / 安装：这时绝不能再查，查一次会把已下载的包清掉
   let pending = null;    // 查到但还没处理的新版本
+  let inFlight = null;   // 正在跑的那一次检查（并发查重）
   let timer = 0;
 
   btn.hidden = false;
@@ -52,15 +53,25 @@
   }
 
   async function check() {
-    if (busy) return null;
-    const info = await invoke('check_update');
-    localStorage.setItem('update.checkedAt', String(Date.now()));
-    if (info) markFound(info);
-    else if (!busy) {
-      pending = null;
-      setIdle();
-    }
-    return info;
+    // 并发查重：静默查和手动查撞在一起时共用同一次 invoke，别发两份请求。
+    if (inFlight) return inFlight;
+    inFlight = (async () => {
+      try {
+        // 这里以前是一句 `if (busy) return null`。按钮自己先把 busy 置真再调 check()，
+        // 于是每次手动点都直接返回「没有更新」——一次 check_update 都没真发出去。
+        const info = await invoke('check_update');
+        localStorage.setItem('update.checkedAt', String(Date.now()));
+        if (info) markFound(info);
+        else if (!busy) {
+          pending = null;
+          setIdle();
+        }
+        return info;
+      } finally {
+        inFlight = null;
+      }
+    })();
+    return inFlight;
   }
 
   /* 定时检查：没网、源挂了都静默跳过，不打扰；全部失败也不改按钮文案 */

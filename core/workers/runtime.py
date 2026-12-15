@@ -1,0 +1,730 @@
+# -*- coding: utf-8 -*-
+"""Worker 运行时：把「一个临时会话干一件事，干完就收」做成 bot 能调用的东西。
+
+一条 worker 的一生：
+    spawn   → 建隔离工作区（可选 worktree）+ 借父 bot 的 CLI 模型起一轮（不落历史）
+    running → 有租约：chat_id 写进台账，pid 从日志里取，收工时由 sweep 判定
+    done    → 结论进台账，并给父 bot 留一条回报（下一个回合边界注入）
+    终态     → 只能被 stop / prune 收掉，不会再自己动
+
+三条硬边界（对齐 Orca 的 subagent 语义）：
+1. **深度闸**：``depth >= max_depth`` 直接拒。广度靠这个而不是靠模型自觉——
+   worker 那边连工具都拿不到（MCP 配置根本不给它），后端再拦一层。
+2. **租约**：一个 worker 同时只有一个 chat_id + 一个进程树。后端重启过就按孤儿
+   收割，绝不出现「界面说在跑、实际没人跑」。
+3. **不打断父会话**：worker 用合成 bot id 跑（``<父id>~<workerId>``），
+   不占父 bot 的「正在跑」槽，也不会把父会话从日志里顶掉。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import secrets
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Iterable
+
+from . import worktree
+from .store import RUNNING_STATES, TERMINAL_STATES, WorkerStore
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["WorkerError", "WorkerRuntime", "WORKER_PERSONA"]
+
+_RESULT_CHARS = 20_000
+_NOTICE_CHARS = 600
+_MAX_WAIT_SEC = 900
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+
+WORKER_PERSONA = """\
+你是 worker：一个临时会话，只做下面这一件事，做完就结束。
+
+- 没有人盯着你，**不要提问、不要等确认**，能自己查就自己查、能自己跑就自己跑。
+- 结论要落得住：改了什么文件、跑了什么命令、结果是什么。拿不到就说拿不到，不要编。
+- 你不能再派 worker（没有这个能力）；需要拆活儿就直接说清怎么拆。
+- 这一轮结束即终止，不保留记忆，所以结论必须写在回答里，别指望"下次再说"。
+"""
+
+
+class WorkerError(RuntimeError):
+    """派活被拒（深度/容量/参数）。``code`` 给调用方做分支用。"""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        if sys.platform == "win32":  # pragma: no cover - 平台相关
+            done = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {int(pid)}", "/NH"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                creationflags=_NO_WINDOW,
+            )
+            return str(pid) in (done.stdout or "")
+        os.kill(int(pid), 0)
+        return True
+    except Exception:  # noqa: BLE001 - 查不到就当死了，宁可早收也不留幽灵
+        return False
+
+
+class WorkerRuntime:
+    def __init__(
+        self,
+        *,
+        chat: Any,
+        bot_store: Any,
+        project_root: Path,
+        state_dir: Path,
+        max_running: int = 4,
+        max_depth: int = 1,
+        default_verify: str = "",
+    ) -> None:
+        self.chat = chat
+        self.bot_store = bot_store
+        self.project_root = Path(project_root).resolve()
+        self.state_dir = Path(state_dir)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.store = WorkerStore(self.state_dir / "workers.json")
+        self.max_running = max(1, int(max_running or 1))
+        self.max_depth = max(1, int(max_depth or 1))
+        self.default_verify = str(default_verify or "")
+        self.token = self._load_token()
+        self.mcp_config_path = self.state_dir / "workers-mcp.json"
+        # 收尾互斥：sweep 同时被 3 秒轮询线程和同步路由的工作线程调。
+        # 必须是线程锁 —— asyncio.Lock 在 to_thread / 线程池里用不了，也不该跨线程持有。
+        self._sweep_mutex = threading.Lock()
+
+    # ---------- 启动期装配 ----------
+
+    def _load_token(self) -> str:
+        path = self.state_dir / "workers.token"
+        try:
+            text = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            text = ""
+        if not text:
+            text = secrets.token_hex(16)
+            try:
+                path.write_text(text, encoding="utf-8")
+            except OSError:
+                pass
+        return text
+
+    def bind_port(self, port: int) -> None:
+        """后端实际端口：MCP 子进程靠它回连（源码直跑、换端口都按这个走）。"""
+        try:
+            (self.state_dir / "backend.json").write_text(
+                json.dumps({"port": int(port), "pid": os.getpid()}), encoding="utf-8"
+            )
+        except OSError:
+            logger.warning("写 backend.json 失败", exc_info=True)
+
+    def api_base(self) -> str:
+        port = 0
+        try:
+            payload = json.loads((self.state_dir / "backend.json").read_text(encoding="utf-8"))
+            port = int(payload.get("port") or 0)
+        except (OSError, ValueError):
+            port = 0
+        port = port or int(os.environ.get("MULTIBOT_BACKEND_PORT") or 0) or 8790
+        return f"http://127.0.0.1:{port}"
+
+    def write_mcp_config(self) -> str:
+        """写给 CLI 的 MCP 配置：一个 stdio server，命令就是本程序自己。
+
+        打包成 exe 后没有 python 解释器可用，所以走 ``<exe> --worker-mcp``；
+        源码直跑走 ``python -m core.workers.mcp_server`` 并把项目根塞进 PYTHONPATH。
+        """
+        frozen = bool(getattr(sys, "frozen", False))
+        if frozen:
+            command, args = sys.executable, ["--worker-mcp"]
+        else:
+            command = sys.executable
+            args = ["-m", "core.workers.mcp_server"]
+        payload = {
+            "mcpServers": {
+                "multibot-workers": {
+                    "type": "stdio",
+                    "command": command,
+                    "args": args,
+                    "env": {"PYTHONPATH": str(self.project_root)},
+                }
+            }
+        }
+        self.mcp_config_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return str(self.mcp_config_path)
+
+    def startup_reconcile(self) -> int:
+        """后端刚起来：台账里还 running 的 worker 一律是孤儿。
+
+        父后端已经不在了，它们的进程树没人管 —— 先杀，再按 orphaned 收尾，
+        否则界面会一直显示在跑，还会挡住新的派活名额。
+        """
+        killed = 0
+        for row in self.store.running():
+            wid = str(row.get("id") or "")
+            chat_id = str(row.get("chat_id") or "")
+            pid = None
+            if chat_id:
+                try:
+                    pid = self.chat.journal.pid_of(chat_id)
+                except Exception:  # noqa: BLE001 - 日志读不到不影响收割
+                    pid = None
+            if pid and _pid_alive(pid):
+                try:
+                    subprocess.run(
+                        ["taskkill", "/pid", str(pid), "/T", "/F"],
+                        capture_output=True,
+                        timeout=8,
+                        creationflags=_NO_WINDOW,
+                    )
+                    killed += 1
+                except Exception:  # noqa: BLE001
+                    logger.warning("收孤儿 worker 进程失败 %s", pid, exc_info=True)
+            self.store.update(
+                wid,
+                state="orphaned",
+                reason="后端重启，这一轮已无执行者",
+                ended_at=time.time(),
+            )
+        if killed:
+            logger.info("重启收割：杀掉 %s 个孤儿 worker 进程", killed)
+        return killed
+
+    # ---------- 派活 ----------
+
+    async def spawn(
+        self,
+        *,
+        parent_bot_id: str,
+        prompt: str,
+        depth: int = 0,
+        label: str = "",
+        cli_id: str | None = None,
+        model: str | None = None,
+        isolation: str = "worktree",
+        repo: str | None = None,
+        replaces: str = "",
+    ) -> dict[str, Any]:
+        """起一个 worker，立刻返回台账行（含 id，不含结论）。
+
+        **必须在这个进程的事件循环里调**：``chat.start`` 要 ``ensure_future`` 一个
+        后台 task，从线程池（同步路由）里调会报 "There is no current event loop"。
+        建工作树是子进程，扔 to_thread 去等，别把事件循环占住。
+        """
+        text = str(prompt or "").strip()
+        if not text:
+            raise WorkerError("empty", "prompt 是空的：worker 得知道要干什么")
+        if int(depth or 0) >= self.max_depth:
+            raise WorkerError(
+                "depth",
+                f"深度到顶了（max_depth={self.max_depth}）：worker 不能再派 worker。"
+                "要拆活儿就把它写成一个 worker 的任务，别在 worker 里继续分。",
+            )
+        parent = self.bot_store.get(parent_bot_id) if self.bot_store is not None else None
+        if self.bot_store is not None and parent is None:
+            raise WorkerError("unknown_bot", f"没有这个 bot：{parent_bot_id}")
+
+        row_cli = str(cli_id or (parent or {}).get("cliId") or "").strip()
+        if not row_cli:
+            raise WorkerError("no_cli", "父 bot 没绑 CLI，worker 不知道用谁跑")
+        try:
+            resolved = self.chat.resolve_path(row_cli)
+        except Exception:  # noqa: BLE001
+            resolved = None
+        if not resolved:
+            raise WorkerError("no_cli", f"CLI「{row_cli}」没探测到，worker 起不来")
+
+        # 容量：按「还没收工」的算。满了直接把在跑的清单一并回给调用方，
+        # 让它自己决定是等还是停一个 —— 排队是额外的状态机，这版不做。
+        running = self.store.list(states=RUNNING_STATES, limit=10_000)
+        if len(running) >= self.max_running:
+            brief = "、".join(f"{r['id']}({r.get('label') or ''})" for r in running[:6])
+            raise WorkerError(
+                "busy",
+                f"同时在跑的 worker 已经到上限 {self.max_running} 个：{brief}。"
+                "先用 worker_stop 停掉不要的，或等它干完。",
+            )
+
+        wid = self.store.new_id()
+        mode = "worktree" if str(isolation or "").strip() in ("worktree", "wt", "") else "none"
+        repo_path = str(Path(str(repo or self.project_root)).resolve())
+        cwd = ""
+        branch = ""
+        if mode == "worktree":
+            try:
+                wt_path, branch = await asyncio.to_thread(worktree.ensure, repo_path, wid)
+            except worktree.WorktreeError as exc:
+                raise WorkerError("worktree", f"建隔离工作区失败：{exc}") from exc
+            cwd = str(wt_path)
+        else:
+            # 不隔离时落在父 bot 自己的家里：共用目录，改动互相可见。
+            home = None
+            if self.bot_store is not None:
+                try:
+                    home = self.bot_store.home_of(parent_bot_id)
+                except Exception:  # noqa: BLE001
+                    home = None
+            cwd = str(home or self.project_root)
+
+        now = time.time()
+        # 子进程的层数 = 调用方层数 + 1。少传这一步，worker 会以 depth=0 起：
+        # 拿得到 spawn/respawn 工具，深度闸整条失效（env 也按这个值写给 MCP）。
+        child_depth = int(depth or 0) + 1
+        row: dict[str, Any] = {
+            "id": wid,
+            "label": str(label or "").strip()[:40] or text.splitlines()[0][:24],
+            "parent_bot_id": parent_bot_id,
+            "parent_name": str((parent or {}).get("name") or ""),
+            "depth": child_depth,
+            "cli_id": row_cli,
+            "model": str(model or ""),
+            "level": "act",
+            "prompt": text,
+            "repo": repo_path if mode == "worktree" else "",
+            "cwd": cwd,
+            "branch": branch,
+            "isolation": mode,
+            "state": "starting",
+            "reason": "",
+            "result": "",
+            "chat_id": "",
+            "replaces": str(replaces or ""),
+            "replaced_by": "",
+            "created_at": now,
+            "started_at": 0.0,
+            "ended_at": 0.0,
+            "merged": None,
+        }
+        self.store.add(row)
+
+        synthetic = self._synthetic_bot(wid, parent_bot_id)
+        try:
+            chat_id = self.chat.start(
+                bot_id=synthetic,
+                cli_id=row_cli,
+                message=text,
+                with_history=False,
+                model=str(model or "") or None,
+                record=False,
+                cwd=cwd,
+                level="act",
+                persona=WORKER_PERSONA,
+                turn_key=synthetic,
+                depth=child_depth,
+            )
+        except Exception as exc:  # noqa: BLE001 - 起不来就把登记撤了，别留半条命
+            self.store.update(wid, state="failed", reason=f"起不来：{exc}", ended_at=time.time())
+            raise WorkerError("spawn", f"worker 起不来：{exc}") from exc
+
+        row = self.store.update(wid, state="running", chat_id=chat_id, started_at=time.time()) or row
+        if replaces:
+            self.store.update(replaces, replaced_by=wid)
+        return {**row, "synthetic_bot_id": synthetic}
+
+    async def respawn(self, worker_id: str) -> dict[str, Any]:
+        """拿同一个任务重派一个新的：旧 worker 先停，任务原文照搬。
+
+        重派不复用旧工作区（``wt-<旧id>`` 可能被改动弄得半死不活），新 worker 拿
+        一个新的 worktree；旧分支留着，要不要合由 bot 定。
+        """
+        old = self.store.get(worker_id)
+        if old is None:
+            raise WorkerError("not_found", f"没有这个 worker：{worker_id}")
+        if str(old.get("state") or "") in RUNNING_STATES:
+            await self.stop(worker_id, reason="被新 worker 顶替")
+        # 重派是「同一个任务换个人」，不是往深一层派。旧 worker 自己就是 depth 1，
+        # 它顶替出来的新 worker 也必须停在 depth 1 —— 按旧的层数减一当调用方层数传，
+        # 少了这一句，每次重派都把层数抹回 0，深度闸就成了摆设。
+        caller_depth = max(0, int(old.get("depth") or 1) - 1)
+        return await self.spawn(
+            parent_bot_id=str(old.get("parent_bot_id") or ""),
+            prompt=str(old.get("prompt") or ""),
+            depth=caller_depth,
+            label=str(old.get("label") or ""),
+            cli_id=str(old.get("cli_id") or "") or None,
+            model=str(old.get("model") or "") or None,
+            isolation=str(old.get("isolation") or "worktree"),
+            repo=str(old.get("repo") or "") or None,
+            replaces=worker_id,
+        )
+
+    @staticmethod
+    def _synthetic_bot(worker_id: str, parent_bot_id: str) -> str:
+        # 合成 id：不占父 bot 的「正在跑」槽，也不会把父会话从日志里顶掉。
+        return f"{parent_bot_id}~{worker_id}"
+
+    # ---------- 状态与结论 ----------
+
+    def sweep_once(self) -> int:
+        """把「日志里已经收尾」的 worker 落成终态，并给父 bot 留回报。
+
+        这条会被两个地方同时调（3 秒轮询线程 + 同步路由的工作线程）：抢不到锁就
+        直接返回 0，下一拍再来 —— 让人等着抢锁没意义，后台本来就在循环。
+        """
+        if not self._sweep_mutex.acquire(blocking=False):
+            return 0
+        try:
+            return self._sweep_locked()
+        finally:
+            self._sweep_mutex.release()
+
+    def _sweep_locked(self) -> int:
+        changed = 0
+        for row in self.store.running():
+            wid = str(row.get("id") or "")
+            chat_id = str(row.get("chat_id") or "")
+            if not chat_id:
+                if time.time() - float(row.get("created_at") or 0) > 60:
+                    self.store.update(
+                        wid, state="failed", reason="没起来（没有 chat 记录）", ended_at=time.time()
+                    )
+                    self._notify(wid)
+                    changed += 1
+                continue
+            try:
+                state = self.chat.journal.state(chat_id)
+            except Exception:  # noqa: BLE001
+                continue
+            if state is None:
+                self.store.update(
+                    wid, state="failed", reason="日志里没有这一轮", ended_at=time.time()
+                )
+                self._notify(wid)
+                changed += 1
+                continue
+            status = str(state.get("status") or "")
+            if status in RUNNING_STATES:
+                # 状态还 running，但进程没了：孤儿。晚 3 秒再判，避免刚起来那一下误杀。
+                pid = None
+                try:
+                    pid = self.chat.journal.pid_of(chat_id)
+                except Exception:  # noqa: BLE001
+                    pid = None
+                alive = _pid_alive(pid) if pid else True
+                idle = time.time() - float(state.get("last_activity_at") or time.time())
+                if not alive and idle > 3:
+                    try:
+                        self.chat.journal.finish_if_running(
+                            chat_id, status="error", reason="进程已退出，没有人收尾"
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._finalize(row, "orphaned", "进程已退出，没有人收尾")
+                    changed += 1
+                continue
+            final = self._result_text(chat_id)
+            if status == "done":
+                self._finalize(row, "done" if final else "failed", "" if final else "这一轮没有产出正文")
+            elif status == "aborted":
+                self._finalize(row, "stopped", str(state.get("reason") or "被中止"))
+            else:
+                self._finalize(
+                    row, "failed", str(state.get("reason") or f"这一轮以 {status} 结束")
+                )
+            changed += 1
+        return changed
+
+    def _result_text(self, chat_id: str) -> str:
+        try:
+            tail = self.chat.journal.text_tail(chat_id)
+        except Exception:  # noqa: BLE001
+            return ""
+        text = str(tail.get("assistant") or "").strip()
+        return text[:_RESULT_CHARS]
+
+    def _snapshot(self, row: dict[str, Any]) -> None:
+        """把 worker 工作树里的改动落成提交。
+
+        worker 只会"写文件"，不会自己 commit；不落提交，``base...branch`` 就看不见
+        它的改动（diff 空、merge 说没东西可合）。所以收工和合并前各落一次，幂等。
+        """
+        wid = str(row.get("id") or "")
+        repo = str(row.get("repo") or "")
+        if not repo or str(row.get("isolation") or "") != "worktree":
+            return
+        try:
+            snap = worktree.commit_all(
+                repo, wid, message=f"worker {wid}: {row.get('label') or ''}".strip()
+            )
+        except worktree.WorktreeError as exc:
+            self.store.update(wid, snapshot={"committed": False, "reason": str(exc)})
+            return
+        self.store.update(wid, snapshot=snap)
+
+    def _finalize(self, row: dict[str, Any], state: str, reason: str) -> None:
+        wid = str(row.get("id") or "")
+        # 手上的 row 可能是几秒前的快照：这期间 stop() 或另一拍 sweep 已经收过尾了。
+        # 已经不是 running 就别再落一次终态、也别再发一条回报。
+        fresh = self.store.get(wid)
+        if fresh is None or str(fresh.get("state") or "") not in RUNNING_STATES:
+            return
+        self._snapshot(row)
+        if state == "done":
+            result = self._result_text(str(row.get("chat_id") or ""))
+        else:
+            result = self._result_text(str(row.get("chat_id") or "")) or str(row.get("result") or "")
+        self.store.update(
+            wid,
+            state=state,
+            reason=str(reason or ""),
+            result=result[:_RESULT_CHARS],
+            ended_at=time.time(),
+        )
+        self._notify(wid)
+
+    def _notify(self, worker_id: str) -> None:
+        row = self.store.get(worker_id)
+        if not row:
+            return
+        excerpt = str(row.get("result") or "").strip() or str(row.get("reason") or "").strip()
+        self.store.add_notice(
+            worker_id=worker_id,
+            parent_bot_id=str(row.get("parent_bot_id") or ""),
+            state=str(row.get("state") or ""),
+            excerpt=excerpt[:_NOTICE_CHARS],
+        )
+
+    def get(self, worker_id: str) -> dict[str, Any]:
+        self.sweep_once()
+        row = self.store.get(worker_id)
+        if row is None:
+            raise WorkerError("not_found", f"没有这个 worker：{worker_id}")
+        return self._public(row)
+
+    def list(self, *, parent_bot_id: str = "", states: Iterable[str] | None = None) -> list[dict[str, Any]]:
+        self.sweep_once()
+        picked = tuple(states) if states else None
+        return [
+            self._public(row)
+            for row in self.store.list(parent_bot_id=parent_bot_id, states=picked)
+        ]
+
+    @staticmethod
+    def _public(row: dict[str, Any]) -> dict[str, Any]:
+        """对外一行：去掉内部字段，结论只给头尾，全文走 output。"""
+        keep = (
+            "id", "label", "state", "reason", "cli_id", "model", "isolation", "branch",
+            "depth", "cwd", "repo", "parent_bot_id", "parent_name", "chat_id", "created_at",
+            "started_at", "ended_at", "merged", "replaces", "replaced_by",
+        )
+        out = {key: row.get(key) for key in keep}
+        out["result"] = str(row.get("result") or "")
+        out["resultHead"] = str(row.get("result") or "")[:800]
+        return out
+
+    def output(self, worker_id: str, *, tail: int = 6000) -> dict[str, Any]:
+        row = self.store.get(worker_id)
+        if row is None:
+            raise WorkerError("not_found", f"没有这个 worker：{worker_id}")
+        self.sweep_once()
+        row = self.store.get(worker_id) or row
+        chat_id = str(row.get("chat_id") or "")
+        text = ""
+        tools: list[dict[str, Any]] = []
+        if chat_id:
+            try:
+                text = str(self.chat.journal.text_tail(chat_id).get("assistant") or "")
+            except Exception:  # noqa: BLE001
+                text = ""
+            try:
+                for event in self.chat.journal.events(chat_id, after=0, limit=400):
+                    # events() 已经把 payload 解包成顶层字段，类型在 type 上；
+                    # 以前读 payload/kind，永远取不到东西，tools 恒为空。
+                    if event.get("type") != "tool":
+                        continue
+                    tools.append(
+                        {
+                            "name": event.get("name"),
+                            "summary": event.get("summary"),
+                            "status": event.get("status"),
+                        }
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+        return {
+            "id": worker_id,
+            "state": row.get("state"),
+            "reason": row.get("reason"),
+            "text": text[-max(200, int(tail)):],
+            "tools": tools[-30:],
+        }
+
+    def wait(self, worker_ids: list[str], *, timeout: float = 120.0) -> dict[str, Any]:
+        """等到这些 worker 全部收工，或超时。返回各自状态，不抛错。"""
+        wanted = [str(w) for w in worker_ids if str(w).strip()]
+        if not wanted:
+            raise WorkerError("empty", "要等哪些 worker？给 ids")
+        deadline = time.monotonic() + max(1.0, min(float(timeout or 120), _MAX_WAIT_SEC))
+        while True:
+            self.sweep_once()
+            rows = [self.store.get(w) for w in wanted]
+            missing = [w for w, row in zip(wanted, rows) if row is None]
+            if missing:
+                raise WorkerError("not_found", "没有这些 worker：" + "、".join(missing))
+            pending = [r for r in rows if str((r or {}).get("state")) in RUNNING_STATES]
+            if not pending or time.monotonic() >= deadline:
+                return {
+                    "timedOut": bool(pending),
+                    "workers": [
+                        {
+                            "id": (r or {}).get("id"),
+                            "state": (r or {}).get("state"),
+                            "reason": (r or {}).get("reason"),
+                            "result": str((r or {}).get("result") or "")[:2000],
+                        }
+                        for r in rows
+                    ],
+                }
+            time.sleep(1.0)
+
+    async def stop(self, worker_id: str, *, reason: str = "被 bot 停掉") -> dict[str, Any]:
+        row = self.store.get(worker_id)
+        if row is None:
+            raise WorkerError("not_found", f"没有这个 worker：{worker_id}")
+        if str(row.get("state") or "") in TERMINAL_STATES:
+            return self._public(row)
+        synthetic = self._synthetic_bot(worker_id, str(row.get("parent_bot_id") or ""))
+        try:
+            self.chat.abort(synthetic)
+        except Exception:  # noqa: BLE001 - 杀不到也要把台账落定
+            logger.warning("停 worker 失败 %s", worker_id, exc_info=True)
+        # 停之前它可能已经改了一半：先落成提交，不然这些改动合不上也看不全。
+        self._snapshot(row)
+        self.store.update(worker_id, state="stopped", reason=reason, ended_at=time.time())
+        return self._public(self.store.get(worker_id) or row)
+
+    # ---------- 工作树 ----------
+
+    def diff(self, worker_id: str, *, limit: int = 40_000) -> dict[str, Any]:
+        row = self.store.get(worker_id)
+        if row is None:
+            raise WorkerError("not_found", f"没有这个 worker：{worker_id}")
+        repo = str(row.get("repo") or "")
+        if not repo:
+            raise WorkerError("no_worktree", "这个 worker 没有隔离工作区（isolation=none），改动就在它自己的工作目录里")
+        self._snapshot(row)
+        try:
+            files = worktree.changed_files(repo, worker_id)
+            patch = worktree.diff_text(repo, worker_id, limit=limit)
+            pending = worktree.pending_files(repo, worker_id)
+        except worktree.WorktreeError as exc:
+            raise WorkerError("git", str(exc)) from exc
+        return {
+            "id": worker_id,
+            "branch": row.get("branch"),
+            "files": files,
+            "pending": pending,
+            "patch": patch,
+        }
+
+    def merge(
+        self, worker_id: str, *, verify: str = "", commit: bool = True
+    ) -> dict[str, Any]:
+        row = self.store.get(worker_id)
+        if row is None:
+            raise WorkerError("not_found", f"没有这个 worker：{worker_id}")
+        repo = str(row.get("repo") or "")
+        if not repo:
+            raise WorkerError("no_worktree", "这个 worker 没有隔离工作区，没有东西可合")
+        self._snapshot(row)
+        try:
+            result = worktree.merge(
+                repo,
+                worker_id,
+                verify=str(verify or self.default_verify),
+                commit=bool(commit),
+            )
+        except worktree.WorktreeError as exc:
+            raise WorkerError("git", str(exc)) from exc
+        if result.get("state") in ("merged", "merged_uncommitted"):
+            self.store.update(worker_id, merged={**result, "at": time.time()})
+        return result
+
+    def merge_abort(self, worker_id: str) -> dict[str, Any]:
+        row = self.store.get(worker_id)
+        if row is None:
+            raise WorkerError("not_found", f"没有这个 worker：{worker_id}")
+        repo = str(row.get("repo") or "")
+        if not repo:
+            raise WorkerError("no_worktree", "这个 worker 没有隔离工作区")
+        try:
+            return worktree.merge_abort(repo)
+        except worktree.WorktreeError as exc:
+            raise WorkerError("git", str(exc)) from exc
+
+    def prune(self, *, hours: float = 24.0) -> dict[str, Any]:
+        """清掉过期工作区与已经不需要的终态登记。
+
+        - 目录删掉，分支**保留**：分支里是 worker 的提交，删了就真没了；
+        - 只动终态（done/failed/stopped/orphaned），在跑的绝不清。
+        """
+        cutoff = time.time() - max(0.0, float(hours)) * 3600
+        removed: list[str] = []
+        kept: list[str] = []
+        for row in self.store.terminal(cutoff):
+            wid = str(row.get("id") or "")
+            repo = str(row.get("repo") or "")
+            if repo and str(row.get("isolation") or "") == "worktree":
+                try:
+                    done = worktree.remove(repo, wid)
+                    if done.get("removed"):
+                        removed.append(wid)
+                except worktree.WorktreeError as exc:
+                    kept.append(f"{wid}：{exc}")
+                    continue
+            self.store.update(wid, state="pruned", pruned_at=time.time())
+        if removed:
+            for repo in {str(r.get("repo") or "") for r in self.store.list(limit=2000)} - {""}:
+                try:
+                    worktree.prune(repo)
+                except worktree.WorktreeError:
+                    pass
+        orphans = [
+            row["id"]
+            for row in self.store.list(states=("orphaned",), limit=10_000)
+            if float(row.get("ended_at") or 0) <= cutoff
+        ]
+        for wid in orphans:
+            self.store.update(wid, state="pruned", pruned_at=time.time())
+        return {"removed": removed, "kept": kept, "orphans": orphans}
+
+    # ---------- 回合边界回报 ----------
+
+    def notice_text(self, bot_id: str) -> str:
+        """父 bot 下一个回合开始时调用：把没收到的回报拼成一段，并清账。"""
+        rows = self.store.take_notices(bot_id)
+        if not rows:
+            return ""
+        lines = ["[后台 worker 回报 · 你派出去的活儿，已收工]"]
+        for row in rows:
+            wid = row.get("worker_id")
+            meta = self.store.get(str(wid)) or {}
+            label = str(meta.get("label") or "")
+            state = str(row.get("state") or "")
+            mark = {"done": "完成", "failed": "失败", "stopped": "被停", "orphaned": "失去执行者"}.get(
+                state, state
+            )
+            head = f"- {wid}" + (f"（{label}）" if label else "") + f"：{mark}"
+            body = " ".join(str(row.get("excerpt") or "").split())
+            lines.append(head + (f" —— {body}" if body else ""))
+        lines.append(
+            "看全文用 worker_output；要合并工作树用 worker_diff 看改了什么，再 worker_merge 合。"
+        )
+        return "\n".join(lines)

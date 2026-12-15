@@ -1,6 +1,6 @@
-"""多 Bot 协作系统 · 最小可用版 + 任务层。
+"""多 Bot 协作系统 · 最小可用版。
 
-一个进程做完四件事：托管前端、管 Bot、跑对话、跑任务（含 Bot 之间的派活）。
+一个进程做完三件事：托管前端、管 Bot、跑对话（含 Bot 之间的 @ 接力）。
 
 启动：
     py -3.12 app.py            # 默认 http://127.0.0.1:8790
@@ -10,10 +10,13 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import logging
 import os
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, HTMLResponse
@@ -27,7 +30,11 @@ DATA = Path(os.environ.get("MULTIBOT_DATA") or (ROOT / "data"))
 WEB = ROOT / "web"
 
 from core.agent_bots import AgentBotStore, attach_bot_routes  # noqa: E402
-from core.agent_chat import AgentChatService, attach_agent_chat_routes  # noqa: E402
+from core.agent_chat import (  # noqa: E402
+    FIRST_RUN_KICKOFF,
+    AgentChatService,
+    attach_agent_chat_routes,
+)
 from core.agent_cli import AgentCliScanner, attach_agent_cli_routes  # noqa: E402
 from core.agent_groups import (  # noqa: E402
     GroupChatService,
@@ -37,11 +44,10 @@ from core.agent_groups import (  # noqa: E402
 from core.agent_options import attach_agent_options_routes  # noqa: E402
 from core.capabilities import CapabilityStore, attach_capability_routes  # noqa: E402
 from core.cli_install import InstallManager, attach_cli_install_routes  # noqa: E402
-from core.tasks import TaskActionSink, attach_task_routes  # noqa: E402
-from core.cap_actions import CapActionSink, CombinedActionSink  # noqa: E402
-from core.tasks.events import EventStore  # noqa: E402
-from core.tasks.scheduler import TaskScheduler  # noqa: E402
-from core.tasks.store import TaskStore  # noqa: E402
+from core.workers import WorkerRuntime  # noqa: E402
+from core.workers.routes import attach_worker_routes  # noqa: E402
+
+logger = logging.getLogger(__name__)
 
 
 def build_app() -> FastAPI:
@@ -55,22 +61,10 @@ def build_app() -> FastAPI:
     bot_store = AgentBotStore(state / "bots.json", home_base=home_base)
     bot_store.ensure_all_homes()
 
-    task_store = TaskStore(DATA / "tasks.db", artifact_root=DATA / "artifacts")
-    events = EventStore(task_store)
-    task_sink = TaskActionSink(store=task_store, events=events, bots=bot_store)
-
     # 能力宿主：程序里不写任何具体能力，装什么全看 extras/ 与商店清单。
     capabilities = CapabilityStore(DATA, home_of=bot_store.home_of, bot_of=bot_store.get)
     for row in bot_store.list():
         capabilities._sync_links(str(row.get("id") or ""))
-
-    cap_sink = CapActionSink(
-        store=capabilities,
-        task_store=task_store,
-        events=events,
-        bots=bot_store,
-    )
-    action_sink = CombinedActionSink(cap_sink, task_sink)
 
     def _role_of(bot_id: str) -> str:
         """角色只有一份真相：家目录里的 SOUL.md；家还没建时退回配置里的 task。"""
@@ -82,17 +76,17 @@ def build_app() -> FastAPI:
         return str((bot_store.get(bot_id) or {}).get("task") or "")
 
     def _cap_context(bot_id: str) -> str:
-        """只给本 bot 已启用能力的 id / 用途，供动作块带上正确 capId。"""
+        """只给本 bot 已启用能力的 id / 用途。"""
         try:
             enabled = [r for r in capabilities.bot_caps(bot_id) if r.get("enabled")]
         except Exception:  # noqa: BLE001 - 采不到就不带这段
             return ""
         if not enabled:
             return ""
-        lines = ["已启用能力："]
+        lines = ["已启用能力（就是你自家 skills/ 下的 skill）："]
         for row in enabled:
             lines.append(f"- {row['id']}：{row.get('summary') or row.get('name')}")
-        lines.append("需要时直接发 cap.run 派活；缺依赖或缺模型就直接回话引导去装。")
+        lines.append("用的时候按自家 skills/<id>/SKILL.md 自己跑；缺依赖或缺模型就直接回话引导去装。")
         return "\n".join(lines)
 
     chat = AgentChatService(
@@ -103,13 +97,37 @@ def build_app() -> FastAPI:
         role_provider=_role_of,
         home_resolver=bot_store.home_of,
         level_provider=bot_store.level,
-        action_sink=action_sink,
         # 对话里的 @ 接力要用到"还有哪些 Bot 能干活"（enabled + 已绑 CLI）。
         bot_provider=bot_store.list,
+        # 后台 worker 收工后的回报：在下一轮对话开头注入一次（见 WorkerRuntime.notice_text）。
+        notice_provider=lambda bid: holder["workers"].notice_text(bid),
+        # 首轮：新建 Bot 的开场与引导，主人第一条真消息答完就收。
+        first_run_provider=lambda bid: bool((bot_store.get(bid) or {}).get("firstRun")),
+        first_run_done=bot_store.end_first_run,
     )
+    # chat 先建、runtime 后建（runtime 要 chat 才能起子进程），回报钩子用个壳转一手。
+    holder: dict[str, Any] = {}
 
-    scheduler = TaskScheduler(store=task_store, events=events, bots=bot_store, chat=chat)
-    cap_sink.scheduler = scheduler
+    workers = WorkerRuntime(
+        chat=chat,
+        bot_store=bot_store,
+        project_root=ROOT,
+        state_dir=state,
+        max_running=int(os.environ.get("MULTIBOT_WORKERS_MAX") or 4),
+        max_depth=1,
+        default_verify=os.environ.get("MULTIBOT_WORKER_VERIFY") or "",
+    )
+    holder["workers"] = workers
+    # 上一个后端留下的 worker 都是孤儿：先杀进程树再收账，别让它们继续改文件。
+    workers.startup_reconcile()
+    # 把 MCP 配置写到状态目录，对话回合的 CLI 就靠它拿到 spawn_worker 这批工具。
+    try:
+        chat.mcp_config_path = workers.write_mcp_config()
+        chat.worker_api = workers.api_base()
+        chat.worker_api_provider = workers.api_base
+        chat.worker_token = workers.token
+    except OSError:
+        logger.warning("写 worker 的 MCP 配置失败，本版没有派活工具", exc_info=True)
 
     # 群聊：几个 Bot + 一段共用对话。发言顺序、上下文裁剪都在 GroupChatService 里。
     groups = GroupChatService(
@@ -121,16 +139,20 @@ def build_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        # 启动自愈：上次进程留下的 running 步回 pending、残留 lease 清掉。
-        recovered = scheduler.recover()
-        if any(recovered.values()):
-            print(f"任务恢复：{recovered}")
-        scheduler.start()
+        async def _sweep_loop() -> None:
+            """worker 收工靠这里落账：不轮询就没人知道它已经干完了。"""
+            while True:
+                try:
+                    await asyncio.to_thread(workers.sweep_once)
+                except Exception:  # noqa: BLE001 - 一轮失败不能让循环停掉
+                    logger.warning("worker 收尾轮询失败", exc_info=True)
+                await asyncio.sleep(3)
+
+        sweeper = asyncio.ensure_future(_sweep_loop())
         try:
             yield
         finally:
-            await scheduler.stop()
-            task_store.close()
+            sweeper.cancel()
 
     app = FastAPI(
         title="多 Bot 协作系统",
@@ -143,21 +165,41 @@ def build_app() -> FastAPI:
     def _running() -> list[str]:
         return [str(b["id"]) for b in bot_store.list() if chat.is_running(str(b["id"]))]
 
+    async def _kickoff_first_run(bot: dict[str, Any]) -> None:
+        """新建 Bot 的首轮开场：系统代发一句，跑在后台 task 里，不挡建 Bot 的响应。
+
+        这一轮照常落库（前端刷新/切回来能接上），但用户轮带 ``synthetic``，
+        前端画成系统话，不冒充主人说的话。
+        """
+        chat.start(
+            bot_id=str(bot["id"]),
+            cli_id=str(bot.get("cliId") or ""),
+            message=FIRST_RUN_KICKOFF,
+            record=True,
+            origin="kickoff",
+        )
+
     attach_agent_cli_routes(app, scanner=scanner, manager=installs)
     attach_cli_install_routes(app, manager=installs, found_ids=lambda: set(scanner.known_ids()))
-    attach_bot_routes(app, store=bot_store, running=_running)
+    attach_bot_routes(
+        app,
+        store=bot_store,
+        running=_running,
+        on_created=_kickoff_first_run,
+        on_removed=chat.clear,
+    )
     attach_agent_options_routes(app, bot_store=bot_store)
     attach_agent_chat_routes(app, service=chat, bot_store=bot_store)
     attach_group_routes(app, service=groups, bot_store=bot_store)
-    attach_task_routes(app, store=task_store, events=events, scheduler=scheduler, bots=bot_store)
     attach_capability_routes(app, store=capabilities, bot_store=bot_store)
+    attach_worker_routes(app, runtime=workers)
+    app.state.workers = workers
 
     @app.get("/healthz", name="healthz")
     def healthz() -> dict[str, object]:
         return {
             "ok": True,
             "bots": len(bot_store.list()),
-            "tasks": task_store.counts(),
         }
 
     app.mount("/web", StaticFiles(directory=str(WEB)), name="web")
@@ -193,10 +235,23 @@ def build_app() -> FastAPI:
     return app
 
 
-app = build_app()
+app: FastAPI | None = None
+# MCP 子进程形态：同一个 exe / 同一份代码，换入口。绝不能在这里 build_app ——
+# 那会跑启动自愈，把正在跑的 worker 当孤儿全杀了。
+if "--worker-mcp" not in sys.argv:
+    app = build_app()
 
 
 def main() -> None:
+    if "--worker-mcp" in sys.argv:
+        from core.workers.mcp_server import main as serve_worker_mcp
+
+        serve_worker_mcp()
+        return
+
+    global app
+    if app is None:  # pragma: no cover - 只有异常路径会走到
+        app = build_app()
     # 以 windowed 方式打包（console=False）时没有 stdout/stderr，
     # 任何 print / uvicorn 日志都会直接抛异常。兜到数据目录下的日志文件：
     # 既不会崩，出问题时也有地方查。
@@ -214,6 +269,11 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8790)
     args = parser.parse_args()
+    # MCP 子进程靠这个端口回连；换端口调试时不能还写死 8790。
+    try:
+        app.state.workers.bind_port(args.port)
+    except Exception:  # noqa: BLE001 - 写不了就退回默认端口
+        logger.warning("写 worker 回连端口失败", exc_info=True)
 
     import uvicorn
 

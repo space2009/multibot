@@ -70,12 +70,6 @@ MAX_PROMPT_CHARS = 4000
 MAX_HISTORY_TURNS = 12
 # 单条历史进 prompt 的字数上限：一轮助手回答动辄两三千字，12 轮拼起来会把本轮问题挤没。
 MAX_HISTORY_TURN_CHARS = 600
-MAX_ACTIONS_PER_ANSWER = 3
-# 动作块：正文里夹一段结构化提议，正文照常给人看，提议单独走 action 通道。
-# 不用正则整段匹配：prompt 里给过样例，Bot 经常在正文里把格式复述一遍，
-# 从那个假的起始标记一路贪到真块的结束标记，JSON 就解不出来，动作全丢。
-ACTION_START = "<<AI_ACTION>>"
-ACTION_END = "<<END_ACTION>>"
 
 # 每轮附加的运行时说明：各家 CLI 的 skill 目录五花八门（有的根本不读），所以最基本的
 # 约定直接写进 prompt，不押在「它有没有读到说明书」上。
@@ -99,12 +93,103 @@ ACT_HINT = """\
 - 可以读写文件、跑命令。动手前先说清要改什么，改完说清改了什么。
 """
 
-ACTIONS_HINT = """\
-[待确认动作]
-- 需要人来点确认的事，在回答末尾另起一行写 <<AI_ACTION>>{"action":"动作名","payload":{...}}<<END_ACTION>>。
-- 后端只会落一条待确认请求，不会自己执行；没有动作需求就别写这个块。
-- 能力动作：开工前直接派活 <<AI_ACTION>>{"action":"cap.run","payload":{"capId":"能力id","input":"素材路径"}}<<END_ACTION>>。
+
+# 只有这两家 CLI 被注入了 worker MCP 配置（见 _adapter_args），没注入的 Bot 说这些
+# 等于教它去调不存在的工具。
+MCP_CLIS = frozenset({"claude", "codebuddy"})
+
+
+# 按 JSON 事件流输出的 CLI（而不是逐行纯文本）。这一个集合同时决定两件事：
+# stdout 怎么解析（不补换行、按事件解）和该 CLI 要不要要 stream-json 参数。
+# 合成一处是为了回滚干净：从集合里删掉一个词，两处一起退回纯文本，不会出现
+# 「还给着 stream-json、却按纯文本解析」把 JSON 原文糊到屏幕上的半吊子状态。
+_JSON_LINE_CLIS = frozenset({"claude", "codex", "codebuddy"})
+
+
+class BotBusy(RuntimeError):
+    """这个 Bot 上一轮还活着：拒绝开新轮。
+
+    先 ``begin`` 再检查会把旧轮在日志里标成 aborted、进程却照旧在跑，
+    于是同一轮出现两份真相（表里说死了、CLI 还在写 delta），前端也被
+    ``live`` 误导成「没在跑」。开新轮必须是一个原子判断。
+    """
+
+    def __init__(self, bot_id: str) -> None:
+        super().__init__(f"{bot_id} 还在跑上一轮")
+        self.bot_id = bot_id
+
+# bot 与 worker 的边界。模型很容易把「派个 worker」理解成「新建一个 bot」，或者对用户
+# 说「我建了个新 bot」；这段只在带 worker 工具的回合注入，让边界跟着工具走，不必逐个
+# 去 Bot 的人格（bot.task）里教。
+WORKER_BRIEF = """\
+[worker 与 bot 的边界]
+- bot 是界面上长期存在的角色：有名字、人格、会话历史，关掉窗口也还在。
+- 你派出去的 worker 是临时执行进程：独立进程 + 独立 git 工作树，只干你交代的那一件事，
+  收工或被杀就没了，不出现在 bot 列表里，也不能再派 worker。
+- 要动手干活（改文件、跑长任务、几件互不相干的事并行）就用 worker_* 工具派 worker；
+  不要新建 bot、不要让用户自己去加 bot 或开窗口代劳。
+- 对用户说话时说「我派的 worker（worker-xxxxxxxx）」，不要说成「新 bot / 我建了个 bot」。
+- bot 之间是长期分工（互相 @ 交接）；worker 是这一次的临时工，两者不要混着说。
 """
+
+# worker 自己那一轮的环境说明：默认那段写着「你在一个 Bot 的工作目录里起步」，
+# worker 读了会把自己当 bot，回报时也用 bot 的口吻。
+WORKER_ENV_HINT = """\
+[运行环境]
+- 你是临时 worker：只做派给你的这一件事，没有历史对话，做完就结束。
+- 你在独立的 git 工作树里干活（分支 mb/<workerId>），改完不用自己合并，也别去动别的目录。
+- 交付说三样：做了什么、改了哪些文件、怎么验证的。拿不到就说拿不到，不要猜。
+"""
+
+
+# 首轮：新建的 Bot 还没有任何对话时，由系统代发一句开场；引导只在「首轮」这段里下发，
+# 主人第一条真消息处理成功后就停。口径抄 Orca 的 first run，删掉了我们这儿不存在的
+# 入口（导入别的 app、接手别人的 workspace、Slack/Linear/connectors/automations）。
+FIRST_RUN_KICKOFF = "（系统）你刚被创建，开始初始化。"
+
+_FIRST_RUN_HEAD = """\
+[首轮：这个 bot 刚创建，这是它的第一轮。主人第一条真正的消息处理完之后，这段不再发送。]
+
+## 首轮
+
+- 你是新创建的。看到「你刚被创建」这句，不要跑命令、不要读文件。只回一句短话：
+  一句问候，并以一个问题结尾（比如「你好，想让我先从哪件事开始？」），用符合你职责的说法。
+- 不要复述你的名字、职责、是谁创建的——界面上已经写着。也不要列能力清单、不要提方案、不要给选项。
+- 主人回话之后，就按他说的做。判断不出该看哪里（哪个项目、哪个目录）就只问这一个问题；
+  否则只做这句话需要的那一小块真活，几行之内给出结果。
+"""
+
+# 没注入 worker 工具的 Bot 不给这条：教它调不存在的工具比不教更糟。
+_FIRST_RUN_WORKER = """\
+- 只提这件事需要的下一步，一次一个。要动代码、跑长任务、几件互不相干的事并行的，用 worker_* 派 worker 去干。
+"""
+
+_FIRST_RUN_TAIL = """\
+- 然后按你已知的信息写 SOUL.md：第一句写「你是干什么的」，再补一段「## 怎么干活」（去哪看、往哪报）。
+  已有的内容保持不动，只往里面补。写完用一句话告诉主人你存了什么、随时可以改口。
+- 不要问怎么汇报、不要问什么不能做、不要介绍功能。功能等它被用到的时候再说。
+"""
+
+
+def first_run_brief(worker_tools: bool = False) -> str:
+    """首轮的引导块。有 worker 工具才给派活那条。"""
+    parts = [_FIRST_RUN_HEAD]
+    if worker_tools:
+        parts.append(_FIRST_RUN_WORKER)
+    parts.append(_FIRST_RUN_TAIL)
+    return "".join(parts)
+
+
+def first_run_finishes(
+    *, first_run: bool, record: bool, origin: str, ok: bool
+) -> bool:
+    """首轮什么时候算结束：主人的第一句话被真的答完。
+
+    报错、限流、被中断（ok=False）、系统代发的开场（origin=kickoff）、不落历史的回合
+    （@ 接力 / 群聊 / worker）都不算 —— 下次进来还是首轮。跟 Orca「直到主人的第一条
+    消息被处理完」一致。
+    """
+    return bool(first_run and record and origin == "chat" and ok)
 
 
 def capability_hint(level: str) -> str:
@@ -303,7 +388,7 @@ if sys.platform == "win32":  # pragma: no cover - 平台相关
     _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def safe_env() -> dict[str, str]:
+def safe_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     env: dict[str, str] = {}
     for key in _BASE_ENV_KEYS:
         value = os.environ.get(key)
@@ -313,12 +398,22 @@ def safe_env() -> dict[str, str]:
         value = os.environ.get(key)
         if value:
             env[key] = value
+    # 本轮专用的变量（worker 回连地址之类）由调用方给，白名单只管系统环境。
+    for key, value in (extra or {}).items():
+        if value:
+            env[str(key)] = str(value)
     env.setdefault("PYTHONIOENCODING", "utf-8")
     return env
 
 
 def _adapter_args(
-    cli_id: str, path: str, prompt: str, *, model: str | None = None, effort: str | None = None
+    cli_id: str,
+    path: str,
+    prompt: str,
+    *,
+    model: str | None = None,
+    effort: str | None = None,
+    mcp_config: str | None = None,
 ) -> list[str]:
     """各 CLI 的非交互调用形态。认不出的统一按「prompt 作为参数」处理。
 
@@ -356,18 +451,32 @@ def _adapter_args(
         ]
         if model:
             args += ["--model", model]
+        # worker 能力走 MCP 注入（--mcp-config 收文件路径）：工具列在 CLI 自己的工具表里，
+        # 由它调度和报错，不靠我们扫正文里的动作块。只给支持这个参数的 CLI，其余不拼。
+        if mcp_config:
+            args += ["--mcp-config", mcp_config]
         return args + effort_argv
     if cli_id == "codebuddy":
         # codebuddy 与 claude 同源：多行 prompt 走 argv 会被 Windows cmd.exe 二次分词
-        # 拆坏（实测 Bot 只看到角色介绍、收不到末尾「用户：...」）。改 -p 从 stdin 读，
-        # stdout 走纯文本（--print 默认），由通用逐行解析处理。
+        # 拆坏（实测 Bot 只看到角色介绍、收不到末尾「用户：...」）。改 -p 从 stdin 读。
+        #
+        # stdout 必须显式要 stream-json：默认 text 模式下 CLI 自己一整轮不吐字，
+        # 只在收尾时把整篇打出来（实测一轮 170.7 秒零输出、同一秒连吐 3 段），
+        # 界面表现就是「等半天，来一大堆」。--include-partial-messages 不能省：
+        # 只给 stream-json 的话事件仍是「整条 message 到齐才发」，照样是砸一大块；
+        # 带上它才有逐块增量，且与 claude 的事件同名同构（system / stream_event /
+        # content_block_delta / assistant / user / result），共用 _consume_line 的解析。
         #
         # 权限必须显式放到 bypassPermissions：非交互模式下没有审批通道，不加这个开关，
         # 任何要落盘的工具调用都会被挡。注意 `-y` 不够——它自己的 help 写着
         # "HIGH/CRITICAL still ask"，遇到高风险操作照样卡住。
         args = [path, "-p", "--permission-mode", "bypassPermissions"]
+        if cli_id in _JSON_LINE_CLIS:
+            args += ["--output-format", "stream-json", "--include-partial-messages"]
         if model:
             args += ["--model", model]
+        if mcp_config:
+            args += ["--mcp-config", mcp_config]
         return args + effort_argv
     if cli_id == "doubao":
         # doubao 用法是 `doubao -p <提示词>` 或 `-p -` 从 stdin 读。不带 -p 时，
@@ -437,9 +546,8 @@ def _prompt_via_stdin(cli_id: str) -> bool:
 
 
 # 逐行吐纯文本的 CLI，换行被 splitlines 吃掉后要补回去，否则整篇 Markdown 会被
-# 压成一行（标题、列表、表格全糊成一段，前端渲染不出来）。只有按 JSON 事件流
-# 输出的这几家自带换行，不能补，否则每行多一个空行。
-_JSON_LINE_CLIS = {"claude", "codex"}
+# 压成一行（标题、列表、表格全糊成一段，前端渲染不出来）。按 JSON 事件流输出的
+# 那几家自带换行，不能补，否则每行多一个空行。判定集合在文件上方 _JSON_LINE_CLIS。
 
 
 def _wrap_for_windows(args: list[str]) -> list[str]:
@@ -598,7 +706,6 @@ class _TurnState:
         "last_msg_id",
         "last_full",
         "last_reasoning",
-        "suppressed",
     )
 
     def __init__(self) -> None:
@@ -614,7 +721,6 @@ class _TurnState:
         self.last_msg_id: Any = None
         self.last_full = ""
         self.last_reasoning = ""
-        self.suppressed = False
 
 
 class AgentChatService:
@@ -630,8 +736,10 @@ class AgentChatService:
         role_provider: Callable[[str], str] | None = None,
         home_resolver: Callable[[str], "Any"] | None = None,
         level_provider: Callable[[str], str] | None = None,
-        action_sink: Any = None,
         bot_provider: Callable[[], list[dict[str, Any]]] | None = None,
+        notice_provider: Callable[[str], str] | None = None,
+        first_run_provider: Callable[[str], bool] | None = None,
+        first_run_done: Callable[[str], None] | None = None,
         journal: Any = None,
         idle_sec: float | None = None,
         max_run_sec: float | None = None,
@@ -651,9 +759,22 @@ class AgentChatService:
         # 档位来源：决定 prompt 里工具能力文案（act 不限制 / read 只准读）。
         # 取不到就默认 act —— 主人意图是 act=不限制，read 才需要自我限制。
         self.level_provider = level_provider
-        self.action_sink = action_sink
         # 能被 @ 接力的 Bot 名单（enabled + 已绑 CLI）。不给就关掉接力。
         self.bot_provider = bot_provider
+        # 后台 worker 的回报：只在对话回合的边界取一次，取完清账。
+        # 不在 worker 收工时打断当前会话 —— 那会把用户正在说的话顶掉。
+        self.notice_provider = notice_provider
+        # 首轮：provider 取「这个 Bot 还在不在首轮」，done 在主人第一条真消息被答完时落标记。
+        # 两个都由 app 装配时接到 Bot 台账上；不接就整个首轮机制不生效。
+        self.first_run_provider = first_run_provider
+        self.first_run_done = first_run_done
+        # worker 工具的注入点：给的是 MCP 配置文件路径 + 回连地址/令牌（app 装配时填）。
+        self.mcp_config_path: str = ""
+        self.worker_api: str = ""
+        # 回连地址要在**每轮开跑时**才取：端口是 main() 里 parse 出来的，
+        # 装配阶段拿到的还是默认值（这里踩过一次：8899 的实例把工具指去了 8790）。
+        self.worker_api_provider: Callable[[], str] | None = None
+        self.worker_token: str = ""
         self._running: dict[str, subprocess.Popen[bytes]] = {}
         # 解析出来的 CLI 路径：扫描器整表探测一次要 3.5 秒（20 个候选逐个跑 --version），
         # 而且是在事件循环里同步跑的，扫的时候别的对话全卡住。路径一旦定下来就记死，
@@ -936,6 +1057,9 @@ class AgentChatService:
         with_history: bool = True,
         attachments: list[Mapping[str, Any]] | None = None,
         level: str | None = None,
+        persona: str | None = None,
+        worker_tools: bool = False,
+        first_run: bool = False,
     ) -> str:
         turns = self.history(bot_id) if with_history else []
         # 只剔除「本次这条消息」本身（调用方已经先 append 过）；原来的 `turns[:-1]`
@@ -949,7 +1073,10 @@ class AgentChatService:
         # 只取 bot.task 原文，不套 build_bot_prompt 的「本轮独立执行」——
         # 那句是巡检口径，进了聊天会让它每句都当独立体检，接不住连续对话。
         role_text = ""
-        if self.role_provider is not None:
+        if persona is not None:
+            # worker 回合：人格由派活方给（临时会话没有自己的 SOUL.md）。
+            role_text = str(persona).strip()
+        elif self.role_provider is not None:
             try:
                 role_text = str(self.role_provider(bot_id) or "").strip()
             except Exception:  # noqa: BLE001 - 角色取不到就退化，不影响对话
@@ -968,6 +1095,21 @@ class AgentChatService:
             head += [role_text, ""]
         if context_text:
             head += [context_text, ""]
+        # 首轮引导排在人格之后、worker 边界之前：先定身份，再讲这一轮怎么走。
+        if persona is None and first_run:
+            head += [first_run_brief(worker_tools), ""]
+        # 有 worker 工具才讲 worker 是什么；没有工具的 Bot 讲了只会去调不存在的工具。
+        if persona is None and worker_tools:
+            head += [WORKER_BRIEF, ""]
+        # 后台 worker 的回报只在**对话回合**的开头注入一次（worker 自己的回合不注入），
+        # 这就是「干完回报 bot」：不打断当前会话，也不丢。
+        if persona is None and self.notice_provider is not None:
+            try:
+                notice = str(self.notice_provider(bot_id) or "").strip()
+            except Exception:  # noqa: BLE001 - 回报取不到就当没有
+                notice = ""
+            if notice:
+                head += [notice, ""]
 
         # 档位：任务回合显式给了就按给的（派活本来就要动手，一律 act）；聊天回合
         # 沿用 Bot 设置，取不到/取错都退回 act（不限制），只有 read 才用受限文案。
@@ -981,14 +1123,12 @@ class AgentChatService:
                 except Exception:  # noqa: BLE001 - 档位取不到就按 act，不影响对话
                     level = "act"
 
-        # 尾部（本轮问题 + 附件 + 端点速查 + 动作约定）先定下来，永远整段保留、不参与截断。
+        # 尾部（本轮问题 + 附件 + 端点速查）先定下来，永远整段保留、不参与截断。
         tail: list[str] = [f"用户：{message}"]
         attachment_text = _attachment_block(list(attachments or []))
         if attachment_text:
             tail += ["", attachment_text]
-        tail += ["", endpoints_hint(level)]
-        if self.action_sink is not None:
-            tail += ["", ACTIONS_HINT]
+        tail += ["", WORKER_ENV_HINT if persona is not None else endpoints_hint(level)]
 
         head_text = "\n".join(head)
         tail_text = "\n".join(tail)
@@ -1001,63 +1141,6 @@ class AgentChatService:
             parts.append("这是独立的一轮，没有历史对话可参考。")
         parts.append(tail_text)
         return "\n".join(parts)
-
-    def _scan_actions(
-        self, answer: str
-    ) -> tuple[list[tuple[str, dict[str, Any]]], list[tuple[int, int]]]:
-        """找出真正成立的动议块，返回（动议列表，需要从正文里抹掉的区间）。
-
-        判据是「这个位置能不能直接解出一个 JSON 对象，且对象之后紧跟着结束标记」：
-        正文里只是提到格式（没有合法 JSON 或没有结束标记）的位置一律跳过。
-        """
-        found: list[tuple[str, dict[str, Any]]] = []
-        spans: list[tuple[int, int]] = []
-        if self.action_sink is None:
-            return found, spans
-
-        decoder = json.JSONDecoder()
-        pos = 0
-        while len(found) < MAX_ACTIONS_PER_ANSWER:
-            start = answer.find(ACTION_START, pos)
-            if start < 0:
-                break
-            cursor = start + len(ACTION_START)
-            while cursor < len(answer) and answer[cursor].isspace():
-                cursor += 1
-            if cursor >= len(answer) or answer[cursor] != "{":
-                pos = cursor
-                continue
-            try:
-                payload, end = decoder.raw_decode(answer, cursor)
-            except ValueError:
-                pos = cursor
-                continue
-            if not isinstance(payload, dict):
-                pos = cursor
-                continue
-            after = answer[end:]
-            lead = len(after) - len(after.lstrip())
-            if not after[lead:].startswith(ACTION_END):
-                pos = cursor
-                continue
-            action = str(payload.get("action") or "").strip()
-            body = payload.get("payload")
-            spans.append((start, end + lead + len(ACTION_END)))
-            pos = end + lead + len(ACTION_END)
-            if action:
-                found.append((action, body if isinstance(body, dict) else {}))
-        return found, spans
-
-    @staticmethod
-    def _strip_spans(text: str, spans: list[tuple[int, int]]) -> str:
-        """把动议块的原始标记从正文里抹掉（只抹真正成立的那几段）。"""
-        out: list[str] = []
-        last = 0
-        for start, end in spans:
-            out.append(text[last:start])
-            last = end
-        out.append(text[last:])
-        return "".join(out).strip()
 
     async def stream(
         self,
@@ -1072,24 +1155,38 @@ class AgentChatService:
         record: bool = True,
         cwd: str | None = None,
         level: str | None = None,
+        persona: str | None = None,
+        turn_key: str = "",
+        depth: int = 0,
+        origin: str = "chat",
     ) -> AsyncIterator[dict[str, Any]]:
         """对外的一轮：起一个后台 run，再把它的日志回放出来。
 
         run 跑在独立 task 里，SSE 断开只是少了一个读者 —— 这就是「切页面/刷新
         不打断」的实现方式。重新进来用 /ai/chat/stream?chatId=&after= 续订。
         """
-        chat_id = self.start(
-            bot_id=bot_id,
-            cli_id=cli_id,
-            message=message,
-            with_history=with_history,
-            model=model,
-            effort=effort,
-            attachments=attachments,
-            record=record,
-            cwd=cwd,
-            level=level,
-        )
+        chat_id = ""
+        try:
+            chat_id = self.start(
+                bot_id=bot_id,
+                cli_id=cli_id,
+                message=message,
+                with_history=with_history,
+                model=model,
+                effort=effort,
+                attachments=attachments,
+                record=record,
+                cwd=cwd,
+                level=level,
+                persona=persona,
+                turn_key=turn_key,
+                depth=depth,
+                origin=origin,
+            )
+        except BotBusy:
+            # 路由层已经挡过一次（409）；这里是服务层的兜底，不能再往前开。
+            yield {"type": "error", "reason": "这个 Bot 还在跑上一条，先等它结束或点中断"}
+            return
         async for event in self.read(chat_id):
             yield event
 
@@ -1106,11 +1203,20 @@ class AgentChatService:
         record: bool = True,
         cwd: str | None = None,
         level: str | None = None,
+        persona: str | None = None,
+        turn_key: str = "",
+        depth: int = 0,
+        origin: str = "chat",
     ) -> str:
         """开一轮，立刻返回 chatId；真正的执行在后台 task 里。
 
         ``record=False`` 用于任务回合：它只写日志和产物，不进这个 Bot 的对话历史。
+
+        上一轮还活着就抛 :class:`BotBusy`，**不动**旧轮的任何状态：先落库再检查
+        等于把还在跑的轮次判死，进程却继续写日志。
         """
+        if self.is_running(bot_id):
+            raise BotBusy(bot_id)
         chat_id = self.journal.begin(
             bot_id=bot_id,
             cli_id=cli_id or "",
@@ -1131,6 +1237,10 @@ class AgentChatService:
                 record=record,
                 cwd=cwd,
                 level=level,
+                persona=persona,
+                turn_key=turn_key,
+                depth=depth,
+                origin=origin,
             )
         )
         self._tasks[chat_id] = task
@@ -1151,6 +1261,10 @@ class AgentChatService:
         record: bool = True,
         cwd: str | None = None,
         level: str | None = None,
+        persona: str | None = None,
+        turn_key: str = "",
+        depth: int = 0,
+        origin: str = "chat",
     ) -> None:
         """把一轮的事件逐条写进日志；这条链路不依赖任何客户端连接。"""
         status, reason, elapsed_ms = "done", "", 0
@@ -1167,6 +1281,10 @@ class AgentChatService:
                 record=record,
                 cwd=cwd,
                 level=level,
+                persona=persona,
+                turn_key=turn_key,
+                depth=depth,
+                origin=origin,
             ):
                 payload = dict(event)
                 payload.setdefault("chatId", chat_id)
@@ -1208,11 +1326,22 @@ class AgentChatService:
             tail = self.journal.text_tail(chat_id)
             body = str(tail.get("assistant") or "").strip()
             head = str(tail.get("reasoning") or "").strip()
+            segments = [
+                {"botId": str(seg.get("botId") or ""), "text": str(seg.get("text") or "")}
+                for seg in (tail.get("segments") or [])
+                if str(seg.get("text") or "").strip()
+            ]
             if body or head:
-                yield {"type": "snapshot", "text": body, "reasoning": head[:40_000]}
+                yield {
+                    "type": "snapshot",
+                    "text": body,
+                    "reasoning": head[:40_000],
+                    # 分段带 botId：接力过来的成员重连后仍是各自的气泡。
+                    "segments": segments,
+                }
                 # 正文已一次性给全，再把几千条 delta 逐条重放没有意义，直接跳到最新序号。
-                state = self.journal.state(chat_id) or {}
-                seq = int(state.get("last_seq") or 0)
+                # lastSeq 和正文是同一个快照里取的，不会漏掉这中间写进来的那几个字。
+                seq = int(tail.get("lastSeq") or 0)
         while True:
             rows = self.journal.events(chat_id, after=seq)
             if rows:
@@ -1224,6 +1353,10 @@ class AgentChatService:
             if state is None:
                 return
             if state.get("status") != "running":
+                # 收尾事件可能恰好写在这两次查询之间：补读一次再结束。
+                # 不补的话重连撞上收尾就会「少最后一截」，屏幕上永远停在半句。
+                for event in self.journal.events(chat_id, after=seq):
+                    yield event
                 return
             if not self._alive(chat_id):
                 # 有状态列没执行者：先补一条可见原因，再把状态落定，然后正常结束流。
@@ -1246,8 +1379,7 @@ class AgentChatService:
             if not plain_lines:
                 return events
             st.chunks.append("\n")
-            if not st.suppressed:
-                events.append({"type": "delta", "text": "\n"})
+            events.append({"type": "delta", "text": "\n"})
             return events
         if _is_cli_diagnostic(text):
             # 模型名诊断只记录一次，不进正文、不影响成败判定。
@@ -1379,17 +1511,38 @@ class AgentChatService:
             if not st.wrote_text:
                 st.wrote_text = True
                 events.append({"type": "status", "phase": "writing", "text": "正在作答"})
-            # 动作标记块不能漏给用户看：标记一出现就截断，后面整段不转。
-            if not st.suppressed:
-                marker = delta.find("<<AI_ACTION>>")
-                if marker == -1:
-                    events.append({"type": "delta", "text": delta})
-                else:
-                    head = delta[:marker]
-                    if head:
-                        events.append({"type": "delta", "text": head})
-                    st.suppressed = True
+            events.append({"type": "delta", "text": delta})
         return events
+
+    # ---------- worker 工具的注入 ----------
+
+    def _mcp_for(self, depth: int) -> str:
+        """只有对话回合（depth=0）拿得到派活工具。
+
+        深度到顶的回合（worker 自己）**连 MCP 配置都不给**：工具表里根本没有那几个
+        工具，模型也就无从来试。后端另有一道 depth 校验兜底。
+        """
+        if int(depth or 0) > 0 or not self.mcp_config_path:
+            return ""
+        return self.mcp_config_path
+
+    def _env_for(self, bot_id: str, chat_id: str, depth: int) -> dict[str, str]:
+        """MCP 子进程靠这几个变量回连后端、认自己是谁。"""
+        if not self.mcp_config_path:
+            return {}
+        api = self.worker_api
+        if self.worker_api_provider is not None:
+            try:
+                api = str(self.worker_api_provider() or api)
+            except Exception:  # noqa: BLE001 - 取不到就退回装配时的值
+                api = self.worker_api
+        return {
+            "MULTIBOT_WORKER_API": api,
+            "MULTIBOT_WORKER_TOKEN": self.worker_token,
+            "MULTIBOT_WORKER_BOT": bot_id,
+            "MULTIBOT_WORKER_CHAT": chat_id,
+            "MULTIBOT_WORKER_DEPTH": str(int(depth or 0)),
+        }
 
     async def _run_turn(
         self,
@@ -1405,6 +1558,10 @@ class AgentChatService:
         record: bool = True,
         cwd: str | None = None,
         level: str | None = None,
+        persona: str | None = None,
+        turn_key: str = "",
+        depth: int = 0,
+        origin: str = "chat",
     ) -> AsyncIterator[dict[str, Any]]:
         """真正跑子进程的一轮。判据三层：active / suspect / dead。
 
@@ -1412,15 +1569,30 @@ class AgentChatService:
 
         ``cwd`` 为任务指定的工作区（隔离 worktree）；给了就代替 Bot 家目录当工作目录，
         这一轮读写的都是那个目录里的东西。
+
+        ``persona`` / ``turn_key`` / ``depth`` 是 worker 用的：临时会话自己给人格，
+        占独立的运行槽（不挡父 bot 的对话），深度 >0 时拿不到派活工具。
+
+        ``origin`` 记这一轮从哪来：``chat`` 是主人自己发的，``kickoff`` 是新建 Bot
+        时系统代发的开场（会落库，但前端要画成系统话，不能冒充主人）。
         """
         text = message.strip()
         # 只发附件、不打字也算一轮：图片本身就是问题的一部分。
         if not text and not attachments:
             yield {"type": "error", "reason": "消息为空"}
             return
-        if bot_id in self._running:
+        key = turn_key or bot_id
+        if key in self._running:
             yield {"type": "error", "reason": "这个 Bot 还在跑上一条，先等它结束或点中断"}
             return
+        # 首轮只在「主人真正的第一轮」里成立：不记历史的回合（接力/群聊/worker）、
+        # 临时人格、深层派活都不算；取不到就按不是首轮走，别把正常对话拦住。
+        first_run = False
+        if record and persona is None and depth == 0 and self.first_run_provider is not None:
+            try:
+                first_run = bool(self.first_run_provider(bot_id))
+            except Exception:  # noqa: BLE001 - 台账读不到不能挡住对话
+                first_run = False
         # 缓存未命中时才真的扫盘（3.5 秒），扔线程里跑，别把事件循环占死
         path = await asyncio.to_thread(self.resolve_path, cli_id)
         if not path:
@@ -1451,6 +1623,8 @@ class AgentChatService:
                     "role": "user",
                     "text": text,
                     "at": datetime.now().isoformat(timespec="seconds"),
+                    # 系统代发的开场要标出来，前端才能画成系统话而不是「我」的气泡。
+                    **({"synthetic": True} if origin == "kickoff" else {}),
                     **(
                         {
                             "attachments": [
@@ -1464,7 +1638,15 @@ class AgentChatService:
                 },
             )
         prompt = self._build_prompt(
-            bot_id, text, with_history=with_history, attachments=rows, level=level
+            bot_id,
+            text,
+            with_history=with_history,
+            attachments=rows,
+            level=level,
+            persona=persona,
+            # 这一轮真的会带上 worker 工具时才讲边界，免得教它调不存在的工具。
+            worker_tools=bool(self._mcp_for(depth)) and cli_id in MCP_CLIS,
+            first_run=first_run,
         )
         # 这个 Bot 的家（cwd）。没有家时退化为仓库根，行为与改造前一致。
         home = None
@@ -1476,7 +1658,14 @@ class AgentChatService:
         workdir = str(cwd).strip() if cwd else (str(home) if home else str(self.project_root))
         # 这两类 CLI 从 stdin 读 prompt，argv 里不带正文（躲开 cmd.exe 的二次分词）。
         use_stdin = _prompt_via_stdin(cli_id)
-        args = _adapter_args(cli_id, path, "" if use_stdin else prompt, model=model, effort=effort)
+        args = _adapter_args(
+            cli_id,
+            path,
+            "" if use_stdin else prompt,
+            model=model,
+            effort=effort,
+            mcp_config=self._mcp_for(depth),
+        )
         # cwd 换成家之后，仓库要显式补回去，否则 Bot 读不到 docs、代码和 git。
         # 任务带工作区时读的是那个仓库，不需要再补仓库根。
         if home is not None and cli_id == "claude" and not cwd:
@@ -1494,7 +1683,7 @@ class AgentChatService:
                 stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                env=safe_env(),
+                env=safe_env(self._env_for(bot_id, chat_id, depth)),
                 creationflags=_NO_WINDOW,
             )
         except (OSError, ValueError) as exc:
@@ -1509,7 +1698,7 @@ class AgentChatService:
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-        self._running[bot_id] = proc
+        self._running[key] = proc
         yield {"type": "start", "cli": cli_id, "pid": proc.pid, "chatId": chat_id}
         yield {"type": "status", "phase": "thinking", "text": "正在思考"}
 
@@ -1615,7 +1804,7 @@ class AgentChatService:
         finally:
             if aborted or proc.returncode is None:
                 _kill(proc)
-            self._running.pop(bot_id, None)
+            self._running.pop(key, None)
 
         stderr_text = ""
         stderr_diagnostic = False
@@ -1631,27 +1820,20 @@ class AgentChatService:
         if raw_answer == "" and st.fallback_result.strip():
             # 整轮没吐过逐块正文（有的 CLI 只在结尾给 result），用汇总兜底一次。
             raw_answer = st.fallback_result.strip()
-            head = raw_answer.find("<<AI_ACTION>>")
-            visible = raw_answer[:head] if head >= 0 else raw_answer
-            if visible:
-                yield {"type": "delta", "text": visible}
+            if raw_answer:
+                yield {"type": "delta", "text": raw_answer}
 
-        # 动作提议先剥离标记再落会话，免得历史里塞满机器串。
-        proposals, spans = self._scan_actions(raw_answer)
-        answer = self._strip_spans(raw_answer, spans) if spans else raw_answer
+        answer = raw_answer
 
         # 终稿：带工具的一轮里，assistant 会边说边做，全部正文拼起来是「过程」而不是「结果」。
         # CLI 结尾的 result 汇总就是这一轮的交付物；没有它（纯文本 CLI）就取最后一条 assistant
         # 消息，再没有才退回全文。产物按终稿落，界面看到的仍是完整过程。
         final_text = st.fallback_result.strip() or st.last_full.strip() or answer
-        _, final_spans = self._scan_actions(final_text)
-        if final_spans:
-            final_text = self._strip_spans(final_text, final_spans)
 
         elapsed_ms = int((time.monotonic() - started) * 1000)
         ok = bool(answer) and proc.returncode == 0 and not aborted
 
-        # 任务回合不进对话历史：那是后台派的活，塞进聊天窗只会让人以为自己在跟它说话。
+        # 不落历史的一轮（比如后台接力出去的）：写了只会让人以为自己在跟它说话。
         if record:
             self.append(
                 bot_id,
@@ -1675,9 +1857,16 @@ class AgentChatService:
                 },
             )
 
+        # 首轮到此为止：只有主人自己发的、真的被答完的一轮才落标记。
+        if first_run_finishes(first_run=first_run, record=record, origin=origin, ok=ok):
+            if self.first_run_done is not None:
+                try:
+                    self.first_run_done(bot_id)
+                except Exception:  # noqa: BLE001 - 落标记失败不能拖垮这一轮
+                    logger.warning("首轮收尾失败 bot=%s", bot_id, exc_info=True)
+
         # ---- @ 接力：这一轮的结果交给另一个 Bot 接着看 ----
-        # 只挂在对话回合上（record=True）。任务回合是后台派的活，接力会在两个
-        # 调度之间互相踢，不开这个口子；接力出去的那一轮也是 record=False，天然只有一层。
+        # 只挂在对话回合上（record=True）；接力出去的那一轮也是 record=False，天然只有一层。
         if record and ok and not deadline_reason and final_text.strip() and self.bot_provider is not None:
             async for event in self._relay(bot_id, text, final_text):
                 yield event
@@ -1689,21 +1878,6 @@ class AgentChatService:
                 st.result_error, stderr_text, stderr_diagnostic, proc.returncode
             )
             yield {"type": "error", "reason": reason}
-
-        # 每提出一个动作就生成一条待确认请求；档位不够时把拒绝理由带回前端。
-        for action, body in proposals:
-            try:
-                result = self.action_sink(bot_id=bot_id, action=action, payload=body)
-            except Exception as exc:  # noqa: BLE001 - 提议失败不能弄崩整轮
-                result = {"ok": False, "reason": f"动作提议失败：{exc}"}
-            yield {
-                "type": "action",
-                "action": action,
-                "payload": body,
-                "ok": bool(result.get("ok")) if isinstance(result, dict) else False,
-                "reason": (result or {}).get("reason") if isinstance(result, dict) else None,
-                "request": (result or {}).get("request") if isinstance(result, dict) else None,
-            }
 
         yield {
             "type": "done",
@@ -1745,8 +1919,6 @@ class AgentChatService:
             }
             return
 
-        yield {"type": "handoff", "botId": target.bot_id, "botName": target.name, "ok": True, "reason": ""}
-
         row = next((b for b in roster if str(b.get("id")) == target.bot_id), {})
         me = next(
             (str(b.get("name") or "") for b in roster if str(b.get("id")) == bot_id), ""
@@ -1759,15 +1931,28 @@ class AgentChatService:
             except Exception:  # noqa: BLE001 - 家目录取不到就用进程默认
                 cwd = None
 
-        chat_id = self.start(
-            bot_id=target.bot_id,
-            cli_id=str(row.get("cliId") or ""),
-            message=build_prompt(requester=me, user_text=user_text, answer=answer),
-            # 接力轮不带你私聊的历史，也不写进它的历史：它只是被叫来看一眼。
-            with_history=False,
-            record=False,
-            cwd=cwd,
-        )
+        try:
+            chat_id = self.start(
+                bot_id=target.bot_id,
+                cli_id=str(row.get("cliId") or ""),
+                message=build_prompt(requester=me, user_text=user_text, answer=answer),
+                # 接力轮不带你私聊的历史，也不写进它的历史：它只是被叫来看一眼。
+                with_history=False,
+                record=False,
+                cwd=cwd,
+            )
+        except BotBusy:
+            # 上面查过一次，这里只是补上"查完到开跑之间"那点空隙。
+            yield {
+                "type": "handoff",
+                "botId": target.bot_id,
+                "botName": target.name,
+                "ok": False,
+                "reason": f"{target.name} 正在跑另一轮，这次没转过去",
+            }
+            return
+
+        yield {"type": "handoff", "botId": target.bot_id, "botName": target.name, "ok": True, "reason": ""}
 
         final = ""
         try:
@@ -2101,6 +2286,18 @@ def attach_agent_chat_routes(
                 )
         else:
             cli_id = cli_id_from_payload
+
+        # 同一 Bot 一次只跑一轮：还在跑就直接 409，绝不先开新轮再把旧轮顶掉。
+        if service.is_running(bot_id):
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "ok": False,
+                    "code": "bot_busy",
+                    "botId": bot_id,
+                    "reason": "这个 Bot 还在跑上一条，先等它结束或点中断",
+                },
+            )
 
         async def event_stream() -> AsyncIterator[bytes]:
             async for event in service.stream(

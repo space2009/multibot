@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -89,12 +90,53 @@ def folder_name(name: str, bot_id: str) -> str:
     """
     text = re.sub(r'[\\/:*?"<>|\s]+', "-", str(name or "").strip()).strip("-")
     text = text or "bot"
-    tail = str(bot_id or "").replace("bot-", "")[-6:]
+    tail = _id_tail(bot_id)
     return f"{text}-{tail}" if tail else text
+
+
+def _id_tail(bot_id: str) -> str:
+    """id 尾段进目录名：只留字母数字。
+
+    外部传进来的 id 若是 ``x/../..`` 这种，尾段的 ``/`` 和 ``..`` 会把家目录指到
+    家根之外（甚至指向家根本身），所以在拼路径这一步就掐掉。
+    """
+    text = re.sub(r"[^A-Za-z0-9]", "", str(bot_id or ""))
+    if text.startswith("bot"):
+        text = text[3:]
+    return text[-6:]
 
 
 def home_path(base: str | Path | None, name: str, bot_id: str) -> Path:
     return home_root(base) / folder_name(name, bot_id)
+
+
+def find_home(base: str | Path | None, bot_id: str) -> Path | None:
+    """按 id 找回已有的家：目录名里的名字可以变，id 尾段不变。
+
+    改名不该换家 —— 换了就等于把 SOUL.md / MEMORY.md / skills 全丢在旧目录里，
+    新目录再给一份模板人格。这里以 ``bot.json`` 里的 id 为准，宁可目录名旧一点。
+    """
+    tail = _id_tail(bot_id)
+    if not tail:
+        return None
+    root = home_root(base)
+    if not root.is_dir():
+        return None
+    for item in root.iterdir():
+        if not item.is_dir() or not item.name.endswith(f"-{tail}"):
+            continue
+        try:
+            row = json.loads((item / "bot.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if str(row.get("id") or "") == str(bot_id):
+            return item
+    return None
+
+
+def resolve_home(base: str | Path | None, name: str, bot_id: str) -> Path:
+    """这个 Bot 的家：有旧的就用旧的，没有才按名字新建。"""
+    return find_home(base, bot_id) or home_path(base, name, bot_id)
 
 
 def _lexists(path: Path) -> bool:
@@ -166,7 +208,7 @@ def ensure_home(
     ``SOUL.md`` 与 ``MEMORY.md`` 只在缺失时写：它们是 Bot 自己的东西，
     重建不该覆盖已经改过的内容。契约类文件（AGENTS/CLAUDE/bot.json）每次重写。
     """
-    home = home_path(base, name, bot_id)
+    home = resolve_home(base, name, bot_id)
     home.mkdir(parents=True, exist_ok=True)
     (home / "skills").mkdir(exist_ok=True)
     (home / "memory").mkdir(exist_ok=True)
@@ -213,15 +255,59 @@ def read_memory(home: str | Path, *, limit: int = 1500) -> str:
     return text if len(text) <= limit else "…" + text[-limit:]
 
 
+def _is_dir_link(path: Path) -> bool:
+    """目录联接/符号链接：Windows 的 junction 在 ``is_symlink()`` 上是 False。"""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction()) if callable(is_junction) else False
+
+
+def _drop_links(path: Path) -> None:
+    """先自上而下把链接拆掉，只拆链接本身，不跟进去删目标。"""
+    for entry in list(os.scandir(path)):
+        item = Path(entry.path)
+        try:
+            if _is_dir_link(item):
+                if entry.is_dir(follow_symlinks=False):
+                    os.rmdir(entry.path)  # 删目录链接本身，目标不动
+                else:
+                    os.unlink(entry.path)
+            elif entry.is_dir(follow_symlinks=False):
+                _drop_links(item)
+        except FileNotFoundError:  # pragma: no cover - 并发删掉了就算了
+            continue
+
+
+def remove_home(home: str | Path) -> bool:
+    """删掉整个家（SOUL / MEMORY / skills 一起），返回是否删到了东西。
+
+    必须先把链接拆掉再 rmtree：``skills/`` 里的目录联接指向仓库的公共 skill
+    （家外），直接删目录会顺着联接把仓库里的 skill 一起清掉。
+    删不掉（文件被占用等）就把异常往上抛，由调用方如实回报，别假装删了。
+    """
+    root = Path(home)
+    if not _lexists(root):
+        return False
+    if not root.is_dir():
+        raise OSError(f"不是目录：{root}")
+    _drop_links(root)
+    shutil.rmtree(root)
+    return True
+
+
 __all__ = [
     "DEFAULT_HOME_ROOT",
     "HOME_ROOT_ENV",
     "SKILL_TARGET_DIRS",
     "ensure_home",
+    "find_home",
     "folder_name",
     "home_path",
     "home_root",
     "link_skills",
     "read_memory",
     "read_soul",
+    "remove_home",
+    "resolve_home",
 ]

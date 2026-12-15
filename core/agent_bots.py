@@ -9,17 +9,26 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 import secrets
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Awaitable, Callable, Mapping
 
 from .bot_home import ensure_home as _ensure_home
-from .bot_home import home_path
+from .bot_home import remove_home as _remove_home
+from .bot_home import resolve_home
+
+logger = logging.getLogger(__name__)
 
 BOTS_PATH = "/ai/bots"
 BOTS_DELETE_PATH = "/ai/bots/delete"
 BOTS_TOGGLE_PATH = "/ai/bots/toggle"
+
+# Bot id 会拼进家目录的目录名，只认这套：bot- + 3~16 位字母数字。
+# 老数据里也有 bot-0001 这种四位尾号的，别把门槛收得比存量还窄。
+BOT_ID_RE = r"^bot-[A-Za-z0-9]{3,16}$"
 
 # 两档授权：read 只读（可给建议），act 执行（可写文件、跑命令）。
 # 默认执行：Bot 的存在意义就是把事做完，默认只读等于一出生就绑住手。
@@ -171,6 +180,9 @@ class AgentBotStore:
         if name == "":
             raise ValueError("Bot 名称必填")
         bot_id = str(payload.get("id") or "").strip()
+        if bot_id and not re.fullmatch(BOT_ID_RE, bot_id):
+            # id 会拼进家目录路径：只认 bot + 字母数字，别让 .. / 反斜杠进路径。
+            raise ValueError(f"Bot id 不合法：{bot_id}")
 
         data = self._load()
         if bot_id == "":
@@ -181,6 +193,7 @@ class AgentBotStore:
                 if bot_id not in existing_ids:
                     break
 
+        existed = bot_id in data["bots"]
         existing = data["bots"].get(bot_id) or {}
 
         level = str(payload.get("level", existing.get("level", DEFAULT_LEVEL))).strip()
@@ -188,13 +201,20 @@ class AgentBotStore:
             raise ValueError(f"未知授权档位：{level!r}")
 
         cli = payload.get("cliId", existing.get("cliId"))
+        cli_id = str(cli) if isinstance(cli, str) and cli else None
+        enabled = bool(payload.get("enabled", existing.get("enabled", True)))
+        # 首轮：只有「新建且当下就能跑」的 Bot 才给首轮；编辑一律沿用原值。
+        # 老行没有这个字段等于没初始化过，不回填 —— 否则升级后老 Bot 会自己冒出
+        # 一句问候，把主人的会话顶掉。
+        first_run = bool(existing.get("firstRun")) if existed else (bool(cli_id) and enabled)
         row = {
             "id": bot_id,
             "name": name,
             "task": _role_text(payload.get("task"), existing.get("task")),
-            "enabled": bool(payload.get("enabled", existing.get("enabled", True))),
+            "enabled": enabled,
             "level": level,
-            "cliId": str(cli) if isinstance(cli, str) and cli else None,
+            "cliId": cli_id,
+            "firstRun": first_run,
             "defaultModel": str(payload.get("defaultModel", existing.get("defaultModel", "")) or ""),
             "defaultEffort": str(payload.get("defaultEffort", existing.get("defaultEffort", "")) or ""),
             "createdAt": existing.get("createdAt") or _now_iso(),
@@ -238,7 +258,28 @@ class AgentBotStore:
         row = self._load()["bots"].get(bot_id)
         if not isinstance(row, dict) or not row.get("id"):
             return None
-        return home_path(self.home_base, str(row.get("name") or ""), bot_id)
+        return resolve_home(self.home_base, str(row.get("name") or ""), bot_id)
+
+    # ---------- 首轮 ----------
+
+    def end_first_run(self, bot_id: str) -> None:
+        """首轮结束：标记落成 false，并顺手刷新家目录的 AGENTS.md。
+
+        AGENTS.md 里内联了一份 SOUL 正文（只读 AGENTS.md 的 CLI 靠它拿人格），
+        只在建 Bot 和启动时重写。首轮里模型可能刚改过 SOUL，这里补刷一次，
+        别让那边停在旧人格上。
+        """
+        data = self._load()
+        row = data["bots"].get(str(bot_id or ""))
+        if not isinstance(row, dict) or not row.get("firstRun"):
+            return
+        row["firstRun"] = False
+        row["updatedAt"] = _now_iso()
+        self._save(data)
+        try:
+            self.ensure_home({**row, "id": str(row.get("id") or bot_id)})
+        except Exception:  # noqa: BLE001 - 刷家失败不能挡住这一轮收尾
+            pass
 
     def toggle(self, bot_id: str, enabled: bool | None = None) -> dict[str, Any]:
         data = self._load()
@@ -251,17 +292,48 @@ class AgentBotStore:
         return self._wire(row)
 
     def remove(self, bot_id: str) -> dict[str, Any]:
-        """删配置行；家目录留在磁盘上（人格与记忆是用户的东西，不跟着删）。"""
+        """删配置行，并把整个家一起删掉（SOUL / MEMORY / skills）。
+
+        家不删会越积越多：每删一个 Bot 就在 home 根下留一份孤儿目录。删除前先按
+        记录里的名字定位家（``resolve_home`` 认 id 尾段，不认当前名字），删的时候
+        由 ``bot_home.remove_home`` 先拆链接，别顺着 skills 的目录联接把仓库公共
+        skill 一起清掉。家删不掉（文件被占用）不拦配置删除，如实回报。
+        """
         data = self._load()
         row = data["bots"].pop(bot_id, None)
         if row is None:
             raise ValueError(f"没有这个 Bot：{bot_id}")
         self._save(data)
-        return dict(row)
+        out: dict[str, Any] = dict(row)
+        if self.home_base is not None:
+            home = resolve_home(self.home_base, str(row.get("name") or ""), bot_id)
+            out["home"] = str(home)
+            try:
+                out["homeRemoved"] = _remove_home(home)
+            except OSError as exc:
+                out["homeRemoved"] = False
+                out["homeError"] = str(exc)
+                logger.warning("删家目录失败 bot=%s home=%s", bot_id, home, exc_info=True)
+        return out
 
 
-def attach_bot_routes(app: Any, *, store: AgentBotStore, running: Any = None) -> None:
-    """路由薄壳：参数校验留给 store，异常统一转 ok=False。"""
+def attach_bot_routes(
+    app: Any,
+    *,
+    store: AgentBotStore,
+    running: Any = None,
+    on_created: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    on_removed: Callable[[str], None] | None = None,
+) -> None:
+    """路由薄壳：参数校验留给 store，异常统一转 ok=False。
+
+    ``on_created`` 在建出**新** Bot 后回调一次（首轮开场由它代发）。
+    建 Bot 的路由因此必须是 ``async def``：同步 def 跑在 FastAPI 线程池里，
+    没有事件循环，起不了后台任务。
+
+    ``on_removed`` 在删掉 Bot 后回调一次（清对话历史用）—— 前端那条确认框
+    写的就是「家目录和对话记录一起删」，两边得说到做到。
+    """
 
     def _busy() -> list[str]:
         return list(running()) if callable(running) else []
@@ -271,11 +343,19 @@ def attach_bot_routes(app: Any, *, store: AgentBotStore, running: Any = None) ->
         return {"bots": store.list(), "running": _busy()}
 
     @app.post(BOTS_PATH, name="bots.save")
-    def save_bot(payload: dict[str, Any]) -> dict[str, Any]:
+    async def save_bot(payload: dict[str, Any]) -> dict[str, Any]:
         try:
-            return {"ok": True, "bot": store.upsert(payload)}
+            wanted = str(payload.get("id") or "").strip()
+            existed = bool(wanted) and store.get(wanted) is not None
+            bot = store.upsert(payload)
         except ValueError as exc:
             return {"ok": False, "reason": str(exc)}
+        if not existed and bot.get("firstRun") and bot.get("cliId") and on_created is not None:
+            try:
+                await on_created(bot)
+            except Exception:  # noqa: BLE001 - 开场起不来不能让建 Bot 变成失败
+                logger.warning("首轮开场没起来 bot=%s", bot.get("id"), exc_info=True)
+        return {"ok": True, "bot": bot}
 
     @app.post(BOTS_TOGGLE_PATH, name="bots.toggle")
     def toggle_bot(payload: dict[str, Any]) -> dict[str, Any]:
@@ -296,16 +376,27 @@ def attach_bot_routes(app: Any, *, store: AgentBotStore, running: Any = None) ->
         if bot_id in _busy():
             return {"ok": False, "reason": "这个 Bot 正在跑，等它结束再删"}
         try:
-            store.remove(bot_id)
+            removed = store.remove(bot_id)
         except ValueError as exc:
             return {"ok": False, "reason": str(exc)}
-        return {"ok": True, "botId": bot_id}
+        if on_removed is not None:
+            try:
+                on_removed(bot_id)
+            except Exception:  # noqa: BLE001 - 清历史失败不能把删 Bot 弄成失败
+                logger.warning("删 Bot 后清历史失败 bot=%s", bot_id, exc_info=True)
+        return {
+            "ok": True,
+            "botId": bot_id,
+            "homeRemoved": bool(removed.get("homeRemoved")),
+            "homeError": str(removed.get("homeError") or ""),
+        }
 
 
 __all__ = [
     "BOTS_DELETE_PATH",
     "BOTS_PATH",
     "BOTS_TOGGLE_PATH",
+    "BOT_ID_RE",
     "DEFAULT_BOTS",
     "DEFAULT_LEVEL",
     "LEVELS",

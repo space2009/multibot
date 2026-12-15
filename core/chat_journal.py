@@ -39,11 +39,12 @@ create index if not exists journal_events_chat_seq on journal_events (chat_id, s
 create table if not exists journal_text (
   chat_id    text not null,
   epoch      text not null,
+  seg_no     integer not null default 0,
   role       text not null,
   text       text not null,
   saved_chars integer not null default 0,
   updated_at real not null,
-  primary key (chat_id, epoch, role)
+  primary key (chat_id, epoch, seg_no)
 );
 
 create table if not exists journal_state (
@@ -95,7 +96,42 @@ class ChatJournal:
             }
             if "prompt" not in cols:
                 self._conn.execute("alter table journal_state add column prompt text not null default ''")
+            text_cols = {
+                str(row["name"])
+                for row in self._conn.execute("pragma table_info(journal_text)").fetchall()
+            }
+            if "seg_no" not in text_cols:
+                self._rebuild_text_table()
             self._conn.commit()
+
+    def _rebuild_text_table(self) -> None:
+        """正文尾巴从「按 role 合并」改成「按段号合并」。
+
+        老表一个 role 一行，接力过来的 Bot 说的话会和主人的正文糊成一段，
+        说话先后也就丢了。journal_text 只是恢复用的缓存，重建不动 events/state。
+        """
+        self._conn.executescript(
+            """
+            alter table journal_text rename to journal_text_old;
+            create table journal_text (
+              chat_id     text not null,
+              epoch       text not null,
+              seg_no      integer not null default 0,
+              role        text not null,
+              text        text not null,
+              saved_chars integer not null default 0,
+              updated_at  real not null,
+              primary key (chat_id, epoch, seg_no)
+            );
+            insert into journal_text (chat_id, epoch, seg_no, role, text, saved_chars, updated_at)
+              select chat_id, epoch,
+                     row_number() over (partition by chat_id, epoch order by rowid) - 1,
+                     role, text, saved_chars, updated_at
+                from journal_text_old;
+            drop table journal_text_old;
+            """
+        )
+        logger.info("journal_text 已按段号重建（老正文保留为独立段）")
 
     # ---------- 写 ----------
 
@@ -108,7 +144,12 @@ class ChatJournal:
         effort: str = "",
         prompt: str = "",
     ) -> str:
-        """开一轮，返回 chatId。同一 Bot 上一轮还 running 的会被标成 aborted。"""
+        """开一轮，返回 chatId。
+
+        同一 Bot 上一轮还 running 的会被标成 aborted —— 正常路径走不到这里：
+        ``AgentChatService.start`` 先用 ``is_running`` 挡了一道（BotBusy）。留着
+        是兜底：孤儿轮次不能永远占着 running 把后来的对话全拦死。
+        """
         now = time.time()
         with self._lock:
             self._counter += 1
@@ -152,30 +193,52 @@ class ChatJournal:
             )
             role = ""
             if kind == "delta":
-                role = "assistant"
+                # 接力过来的成员各占一个 role：重连时按 botId 还原成几条气泡，
+                # 不能把几个 Bot 说的话糊成一段（归属丢了就再也补不回来）。
+                who = str(payload.get("botId") or "")
+                role = f"assistant:{who}" if who else "assistant"
             elif kind == "reasoning":
                 role = "reasoning"
             if role:
                 text = str(payload.get("text") or "")
                 if text:
-                    self._append_text(chat_id, epoch, role, text, now)
+                    seg_no = self._next_seg(chat_id, epoch, role)
+                    self._append_text(chat_id, epoch, seg_no, role, text, now)
             self._conn.commit()
         return seq
 
-    def _append_text(self, chat_id: str, epoch: str, role: str, text: str, now: float) -> None:
+    def _next_seg(self, chat_id: str, epoch: str, role: str) -> int:
+        """这一段接在同一段后面，还是另起一段。
+
+        只有「同一个人接着说」才续写；换人（或从正文换到推理）就新开一段 ——
+        段号是重连还原气泡顺序的唯一依据，按 role 合并会把 A/B 交错说成 A、B。
+        """
+        last = self._conn.execute(
+            "select seg_no, role from journal_text where chat_id=? and epoch=?"
+            " order by seg_no desc limit 1",
+            (chat_id, epoch),
+        ).fetchone()
+        if last is not None and str(last["role"]) == role:
+            return int(last["seg_no"])
+        return (int(last["seg_no"]) + 1) if last is not None else 1
+
+    def _append_text(
+        self, chat_id: str, epoch: str, seg_no: int, role: str, text: str, now: float
+    ) -> None:
         current = self._conn.execute(
-            "select text from journal_text where chat_id=? and epoch=? and role=?",
-            (chat_id, epoch, role),
+            "select text from journal_text where chat_id=? and epoch=? and seg_no=?",
+            (chat_id, epoch, seg_no),
         ).fetchone()
         merged = (str(current["text"]) if current else "") + text
         if len(merged) > _TEXT_TAIL_CHARS:
             merged = merged[-_TEXT_TAIL_CHARS:]
         self._conn.execute(
-            "insert into journal_text (chat_id, epoch, role, text, saved_chars, updated_at)"
-            " values (?, ?, ?, ?, ?, ?)"
-            " on conflict(chat_id, epoch, role) do update set"
-            " text=excluded.text, saved_chars=excluded.saved_chars, updated_at=excluded.updated_at",
-            (chat_id, epoch, role, merged, len(merged), now),
+            "insert into journal_text (chat_id, epoch, seg_no, role, text, saved_chars, updated_at)"
+            " values (?, ?, ?, ?, ?, ?, ?)"
+            " on conflict(chat_id, epoch, seg_no) do update set"
+            " role=excluded.role, text=excluded.text,"
+            " saved_chars=excluded.saved_chars, updated_at=excluded.updated_at",
+            (chat_id, epoch, seg_no, role, merged, len(merged), now),
         )
 
     def finish(
@@ -306,12 +369,44 @@ class ChatJournal:
             out.append(payload)
         return out
 
-    def text_tail(self, chat_id: str) -> dict[str, str]:
+    def text_tail(self, chat_id: str) -> dict[str, Any]:
+        """这一轮已经吐出来的正文/推理尾巴（重开时一次补齐）。
+
+        ``segments`` 按写下来的先后排，每段带 botId：接力链上的成员各说各的，
+        重连之后才还原得回原来那几条气泡。一条接力链是线性的，所以按首次落库
+        的先后排就是原来说话的先后。
+
+        正文和 ``lastSeq`` 必须在同一个锁里读：分开读的话，两次查询之间又写进来的
+        delta 既不在正文里、又会被 lastSeq 跳过，那一截字在界面上就永远丢了。
+        """
         with self._lock:
             rows = self._conn.execute(
-                "select role, text from journal_text where chat_id=?", (chat_id,)
+                "select role, text from journal_text where chat_id=? order by seg_no", (chat_id,)
             ).fetchall()
-        return {str(row["role"]): str(row["text"]) for row in rows}
+            seq_row = self._conn.execute(
+                "select last_seq from journal_state where chat_id=?", (chat_id,)
+            ).fetchone()
+        out: dict[str, Any] = {}
+        if seq_row is not None:
+            out["lastSeq"] = int(seq_row["last_seq"] or 0)
+        segments: list[dict[str, str]] = []
+        body: list[str] = []
+        head: list[str] = []
+        for row in rows:
+            role = str(row["role"])
+            text = str(row["text"])
+            if role == "reasoning":
+                head.append(text)
+            elif role == "assistant" or role.startswith("assistant:"):
+                bot_id = role.split(":", 1)[1] if ":" in role else ""
+                segments.append({"botId": bot_id, "text": text})
+                body.append(text)
+        if segments:
+            out["segments"] = segments
+            out["assistant"] = "".join(body)
+        if head:
+            out["reasoning"] = "".join(head)
+        return out
 
     def last_chat(self, bot_id: str) -> dict[str, Any] | None:
         with self._lock:
