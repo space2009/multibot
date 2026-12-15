@@ -11,10 +11,10 @@
     {
       "id": "ecomcut",
       "name": "爆款拆解",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "summary": "采集竞品账号里挂小黄车的带货视频、按赞排序入库；再配合对话逐条拆镜头、拆话术、出复刻清单，攒成编导经验库。",
-      "url": "ecomcut-0.1.1.zip",
-      "sha256": "071d85a38edf082fedb9bff0c772462b7f3ccea3b2466fee97a3b73d6629c02f"
+      "url": "ecomcut-0.1.2.zip",
+      "sha256": "1af47ebf2f6555a85de723d45f393cece5efb307c1803a7dd5f4b004973569fa"
     }
   ]
 }
