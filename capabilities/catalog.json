@@ -3,10 +3,10 @@
     {
       "id": "live-clip",
       "name": "直播切片",
-      "version": "0.1.6",
-      "summary": "把一场直播录像切成竖屏带货短视频：本地转写、挑片段、烧字幕出片带封面。",
-      "url": "live-clip-0.1.6.zip",
-      "sha256": "961aba8075eb23d102e393a9d33c86ce9668d73bc9722bb0bc774479a909c042"
+      "version": "0.2.0",
+      "summary": "把一场直播录像切成竖屏带货短视频：本地转写、挑片段、烧字幕出片带封面；也能常驻盯 OBS 录像目录，录完自动转写待挑。",
+      "url": "live-clip-0.2.0.zip",
+      "sha256": "a7f3e78b172f85673c1ba839090813a67a9ee9f5d2891b60b0da8fb6a3c37e19"
     },
     {
       "id": "ecomcut",
