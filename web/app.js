@@ -1673,7 +1673,9 @@ async function loadHistory() {
       const who = row.author
         ? state.bots.find((b) => b.name === row.author) || { id: "", name: row.author }
         : null;
-      addMessage(row.role === "user" ? "user" : "assistant", row.text || "", row.attachments || [], who);
+      const el = addMessage(row.role === "user" ? "user" : "assistant", row.text || "", row.attachments || [], who);
+      // 这一轮的过程：默认收起，点开才去拉工具调用和思考。
+      if (row.role !== "user" && row.chatId) addProcessBlock(row.chatId, row.toolCount || 0);
     }
     scrollBottom();
     updateJumpLatest();
@@ -1795,6 +1797,94 @@ function renderToolRows(g) {
   });
 }
 
+function addProcessBlock(chatId, count) {
+  const el = document.createElement("div");
+  el.className = "tool";
+  el.dataset.state = "ok";
+  el.dataset.multi = "true";
+  el.innerHTML = TOOL_ICON;
+  const n = document.createElement("span");
+  n.className = "tool-n";
+  n.textContent = count ? `过程 · ${count} 次调用` : "过程";
+  el.append(n);
+
+  const rows = document.createElement("div");
+  rows.className = "tool-rows";
+  rows.hidden = true;
+  $("#messages").append(el, rows);
+
+  let loaded = false;
+  el.addEventListener("click", async () => {
+    if (!loaded) {
+      loaded = true;
+      rows.innerHTML = `<div class="tool-row" data-state="running"><span class="tool-row-s">加载中…</span></div>`;
+      try {
+        const data = await api(`/ai/chat/process?chatId=${encodeURIComponent(chatId)}`);
+        rows.innerHTML = "";
+        const proc = (data && data.process) || {};
+        if (proc.reasoning) {
+          const head = document.createElement("div");
+          head.className = "tool-row";
+          const s = document.createElement("span");
+          s.className = "tool-row-s";
+          s.textContent = `思考 · ${proc.reasoning.length} 字`;
+          head.append(s);
+          const body = document.createElement("div");
+          body.className = "tool-think";
+          body.textContent = proc.reasoning;
+          rows.append(head, body);
+        }
+        for (const g of proc.tools || []) {
+          const items = g.items || [];
+          const head = document.createElement("div");
+          head.className = "tool-row";
+          head.dataset.state = items.some((it) => it.state === "error") ? "error" : "ok";
+          const s = document.createElement("span");
+          s.className = "tool-row-s";
+          s.textContent = `工具 · ${g.name}` + (items.length > 1 ? ` ×${items.length}` : "");
+          head.append(s);
+          rows.append(head);
+          items.forEach((it, i) => {
+            const row = document.createElement("div");
+            row.className = "tool-row";
+            row.dataset.state = it.state || "ok";
+            const idx = document.createElement("span");
+            idx.className = "tool-row-i";
+            idx.textContent = `#${i + 1}`;
+            const sum = document.createElement("span");
+            sum.className = "tool-row-s";
+            sum.textContent = it.summary || g.name;
+            const ms = document.createElement("span");
+            ms.className = "tool-row-m";
+            ms.textContent = fmtToolMs(it.ms);
+            row.append(idx, sum, ms);
+            rows.append(row);
+          });
+        }
+        if (!rows.children.length) {
+          const none = document.createElement("div");
+          none.className = "tool-row";
+          none.innerHTML = `<span class="tool-row-s">这一轮没有留下过程</span>`;
+          rows.append(none);
+        }
+      } catch (err) {
+        rows.innerHTML = "";
+        const bad = document.createElement("div");
+        bad.className = "tool-row";
+        bad.dataset.state = "error";
+        const s = document.createElement("span");
+        s.className = "tool-row-s";
+        s.textContent = `读取过程失败：${err.message}`;
+        bad.append(s);
+        rows.append(bad);
+      }
+    }
+    rows.hidden = !rows.hidden;
+    el.dataset.open = rows.hidden ? "false" : "true";
+    scrollBottom();
+  });
+}
+
 function paintToolGroup(g) {
   let label = `工具 · ${g.name}`;
   if (g.items.length > 1) label += ` ×${g.items.length}`;
@@ -1877,6 +1967,14 @@ function handleEvent(ev) {
           : `↳ 交给 ${ev.botName || "它"} 接着看`;
       $("#messages").append(relay);
       if (ev.ok !== false) showStatus(`${ev.botName || "它"} 正在看…`);
+      scrollBottom();
+      break;
+    }
+    case "snapshot": {
+      // 刷新/切回来时后端一次补上的已生成正文：直接盖上去，后面再接着收增量。
+      hideStatus();
+      if (!liveBubble || liveBubble.dataset.bot) liveBubble = addMessage("assistant", "");
+      if (ev.text) setMd(liveBubble, ev.text);
       scrollBottom();
       break;
     }
@@ -2184,7 +2282,7 @@ async function resumeIfRunning() {
     setRunning(true);
     showStatus("这一轮还在跑，正在接回…");
     const res = await fetch(
-      `/ai/chat/stream?chatId=${encodeURIComponent(live.chatId)}&after=${live.lastSeq || 0}`
+      `/ai/chat/stream?chatId=${encodeURIComponent(live.chatId)}&after=0`
     );
     await readStream(res, (ev) => {
       if (state.currentId !== botId) return;

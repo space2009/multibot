@@ -32,6 +32,7 @@ SESSIONS_PATH = "/ai/sessions"
 CLEAR_PATH = "/ai/sessions/clear"
 LIVE_PATH = "/ai/chat/live"
 LOG_PATH = "/ai/chat/stream"
+PROCESS_PATH = "/ai/chat/process"
 UPLOAD_PATH = "/ai/chat/upload"
 UPLOAD_FILE_PATH = "/ai/uploads/{attachment_id}"
 
@@ -704,6 +705,47 @@ class AgentChatService:
     def history(self, bot_id: str) -> list[dict[str, Any]]:
         return list(self._load_sessions().get(bot_id, []))
 
+    def process(self, chat_id: str) -> dict[str, Any]:
+        """一轮的过程：工具调用（按连续同名分批）+ 思考。
+
+        数据本来就在 journal_events 里，这里只负责读出来给历史的折叠块；
+        不改历史、不写库。改这一版之前的老轮次没有 chatId，读不到就返回空。
+        """
+        tools: list[dict[str, Any]] = []
+        thinking: list[str] = []
+        count = 0
+        for event in self.journal.events(chat_id, limit=200_000):
+            kind = str(event.get("type") or "")
+            if kind == "tool":
+                count += 1
+                name = str(event.get("name") or "tool")
+                raw = str(event.get("status") or "ok")
+                state = "running" if raw == "running" else ("error" if raw == "error" else "ok")
+                ms = event.get("ms")
+                batch = tools[-1] if tools else None
+                # 和界面同一口径：连续同名归一批，这一批都收尾了就另起一批。
+                if batch is None or batch["name"] != name or not any(
+                    item["state"] == "running" for item in batch["items"]
+                ):
+                    batch = {"name": name, "items": []}
+                    tools.append(batch)
+                batch["items"].append(
+                    {
+                        "summary": str(event.get("summary") or ""),
+                        "state": state,
+                        "ms": ms if isinstance(ms, int) else None,
+                    }
+                )
+            elif kind == "reasoning":
+                text = str(event.get("text") or "")
+                if text:
+                    thinking.append(text)
+        return {
+            "tools": tools,
+            "reasoning": "".join(thinking)[:40_000],
+            "toolCount": count,
+        }
+
     def append(self, bot_id: str, message: dict[str, Any]) -> None:
         record = dict(message)
         # 入库即洗：工具调用残留（<tool_call>…）既不该显示给用户，也不该回喂给模型。
@@ -1160,6 +1202,17 @@ class AgentChatService:
         回放与实时是同一条路径 —— 刷新、切页、换 Bot、后端重启后接上，都走这里。
         """
         seq = int(after or 0)
+        if seq <= 0:
+            # 刷新 / 切 Bot 回来：先把这一轮已经吐出来的正文一次补上，再接着收增量。
+            # 不补就是从空白开始，屏幕上已经显示过的字会凭空消失。
+            tail = self.journal.text_tail(chat_id)
+            body = str(tail.get("assistant") or "").strip()
+            head = str(tail.get("reasoning") or "").strip()
+            if body or head:
+                yield {"type": "snapshot", "text": body, "reasoning": head[:40_000]}
+                # 正文已一次性给全，再把几千条 delta 逐条重放没有意义，直接跳到最新序号。
+                state = self.journal.state(chat_id) or {}
+                seq = int(state.get("last_seq") or 0)
         while True:
             rows = self.journal.events(chat_id, after=seq)
             if rows:
@@ -1612,6 +1665,10 @@ class AgentChatService:
                     "cliAtTime": cli_id,
                     "elapsedMs": elapsed_ms,
                     "ok": ok,
+                    # 这一轮在日志里的号：历史气泡靠它回查过程（工具调用、思考）。
+                    "chatId": chat_id,
+                    # 真实调用总条数（tools 只留前 20 条摘要，计数不能拿它算）。
+                    "toolCount": len(st.tool_events),
                     # 思考合并成一段（超长截断），工具只留摘要：历史里不存参数全文。
                     "reasoning": "".join(st.reasoning_parts)[:8000],
                     "tools": st.tool_events[:20],
@@ -1967,6 +2024,13 @@ def attach_agent_chat_routes(
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    @app.get(PROCESS_PATH, name="ai.chat.process")
+    def ai_chat_process(chatId: str) -> dict[str, Any]:
+        """一轮的过程（工具调用、思考）：历史里那个折叠块展开时才来拉。"""
+        if service.journal.state(chatId) is None:
+            return {"ok": False, "reason": "这一轮没有留过程（这版之前的对话）"}
+        return {"ok": True, "chatId": chatId, "process": service.process(chatId)}
 
     @app.post(CLEAR_PATH, name="ai.sessions.clear")
     def ai_sessions_clear(payload: dict[str, Any]) -> Any:
