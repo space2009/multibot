@@ -83,7 +83,6 @@
         <span class="seg-thumb"></span>
         <button class="tab seg-btn active" data-tab="chat">对话</button>
         <button class="tab seg-btn" data-tab="tasks">任务<span id="taskBadge" class="tab-badge" hidden></span></button>
-        <button class="tab seg-btn" data-tab="caps" id="tabCaps" hidden>能力</button>
       </div>
       <div class="chat-title">
         <span class="ct-name" id="whoName">未选择 Bot</span>
@@ -179,17 +178,6 @@
           </svg>
           <span>还没有任务。点右上角「+ 新任务」派一件活出去。</span>
         </div>
-      </div>
-    </div>
-
-    <!-- 能力：只列这只 Bot 勾选启用的能力，配置与状态都在这 -->
-    <div id="capPane" class="pane" hidden>
-      <div class="task-bar">
-        <span class="task-counts" id="capCounts"></span>
-        <span class="hint">能力装在本机、按 Bot 开关；产物文件夹按这只 Bot 存。要加能力去左下角的能力商店。</span>
-      </div>
-      <div id="capList" class="cap-list">
-        <div class="empty"><span>这只 Bot 还没启用能力。</span></div>
       </div>
     </div>
   </main>
@@ -405,13 +393,6 @@
   <h2>能力商店</h2><button type="button" class="m-x" data-close title="关闭"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M3 3l6 6M9 3L3 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>
   <p class="note muted" id="capStoreNote">正在读取清单…</p>
   <div class="cap-store-list" id="capStoreList"></div>
-  <details class="cap-src-adv">
-    <summary>自定义源（高级）</summary>
-    <div class="cap-src">
-      <input id="capSrc" placeholder="https://…/catalog.json，或本机目录 / catalog.json 路径；留空用官方源" />
-      <button type="button" id="capSrcSave" class="btn tiny">保存源</button>
-    </div>
-  </details>
 </dialog>
 
 <!-- ============ CLI 管理 ============ -->

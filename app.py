@@ -38,6 +38,7 @@ from core.agent_options import attach_agent_options_routes  # noqa: E402
 from core.capabilities import CapabilityStore, attach_capability_routes  # noqa: E402
 from core.cli_install import InstallManager, attach_cli_install_routes  # noqa: E402
 from core.tasks import TaskActionSink, attach_task_routes  # noqa: E402
+from core.cap_actions import CapActionSink, CombinedActionSink  # noqa: E402
 from core.tasks.events import EventStore  # noqa: E402
 from core.tasks.scheduler import TaskScheduler  # noqa: E402
 from core.tasks.store import TaskStore  # noqa: E402
@@ -56,7 +57,20 @@ def build_app() -> FastAPI:
 
     task_store = TaskStore(DATA / "tasks.db", artifact_root=DATA / "artifacts")
     events = EventStore(task_store)
-    action_sink = TaskActionSink(store=task_store, events=events, bots=bot_store)
+    task_sink = TaskActionSink(store=task_store, events=events, bots=bot_store)
+
+    # 能力宿主：程序里不写任何具体能力，装什么全看 extras/ 与商店清单。
+    capabilities = CapabilityStore(DATA, home_of=bot_store.home_of, bot_of=bot_store.get)
+    for row in bot_store.list():
+        capabilities._sync_links(str(row.get("id") or ""))
+
+    cap_sink = CapActionSink(
+        store=capabilities,
+        task_store=task_store,
+        events=events,
+        bots=bot_store,
+    )
+    action_sink = CombinedActionSink(cap_sink, task_sink)
 
     def _role_of(bot_id: str) -> str:
         """角色只有一份真相：家目录里的 SOUL.md；家还没建时退回配置里的 task。"""
@@ -67,11 +81,25 @@ def build_app() -> FastAPI:
                 return soul_path.read_text(encoding="utf-8").strip()
         return str((bot_store.get(bot_id) or {}).get("task") or "")
 
+    def _cap_context(bot_id: str) -> str:
+        """只给本 bot 已启用能力的 id / 用途，供动作块带上正确 capId。"""
+        try:
+            enabled = [r for r in capabilities.bot_caps(bot_id) if r.get("enabled")]
+        except Exception:  # noqa: BLE001 - 采不到就不带这段
+            return ""
+        if not enabled:
+            return ""
+        lines = ["已启用能力："]
+        for row in enabled:
+            lines.append(f"- {row['id']}：{row.get('summary') or row.get('name')}")
+        lines.append("需要时直接发 cap.run 派活；缺依赖或缺模型就直接回话引导去装。")
+        return "\n".join(lines)
+
     chat = AgentChatService(
         ROOT,
         state / "sessions.json",
         scanner=scanner,
-        context_provider=None,
+        context_provider=_cap_context,
         role_provider=_role_of,
         home_resolver=bot_store.home_of,
         level_provider=bot_store.level,
@@ -81,11 +109,7 @@ def build_app() -> FastAPI:
     )
 
     scheduler = TaskScheduler(store=task_store, events=events, bots=bot_store, chat=chat)
-
-    # 能力宿主：程序里不写任何具体能力，装什么全看 extras/ 与商店清单。
-    capabilities = CapabilityStore(DATA, home_of=bot_store.home_of, bot_of=bot_store.get)
-    for row in bot_store.list():
-        capabilities._sync_links(str(row.get("id") or ""))
+    cap_sink.scheduler = scheduler
 
     # 群聊：几个 Bot + 一段共用对话。发言顺序、上下文裁剪都在 GroupChatService 里。
     groups = GroupChatService(

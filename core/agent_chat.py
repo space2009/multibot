@@ -102,6 +102,7 @@ ACTIONS_HINT = """\
 [待确认动作]
 - 需要人来点确认的事，在回答末尾另起一行写 <<AI_ACTION>>{"action":"动作名","payload":{...}}<<END_ACTION>>。
 - 后端只会落一条待确认请求，不会自己执行；没有动作需求就别写这个块。
+- 能力动作：开工前直接派活 <<AI_ACTION>>{"action":"cap.run","payload":{"capId":"能力id","input":"素材路径"}}<<END_ACTION>>。
 """
 
 
@@ -917,7 +918,7 @@ class AgentChatService:
         context_text = ""
         if self.context_provider is not None:
             try:
-                context_text = str(self.context_provider() or "").strip()
+                context_text = str(self.context_provider(bot_id) or "").strip()
             except Exception:  # noqa: BLE001 - 上下文采不到就退化，不影响对话
                 context_text = ""
         head: list[str] = []
