@@ -549,7 +549,6 @@ async function enterConversation() {
   closeLive(); // 只掉读者；后端那一轮照跑，回来接着接
   hideStatus();
   liveBubble = null;
-  resetToolGroups();
   state.history = [];
   setRunning(false);
   renderBots();
@@ -1590,6 +1589,13 @@ let mdFrame = 0;
 function paintMd(el) {
   el.innerHTML = mdRender(el._raw || "");
   highlightIn(el);
+  // 正在写的那条：光标要贴在最后一行文字末尾，不能另起一行。
+  const w = el._work;
+  if (w && w.running) {
+    const last = el.lastElementChild;
+    const inlineSafe = last && /^(P|PRE|LI|H1|H2|H3|H4|H5|H6|BLOCKQUOTE|TD)$/.test(last.tagName);
+    (inlineSafe ? last : el).append(w.caret);
+  }
 }
 
 /* 代码块上色：highlight.js 本地内置，离线可用 */
@@ -1695,8 +1701,8 @@ async function loadHistory() {
         ? state.bots.find((b) => b.name === row.author) || { id: "", name: row.author }
         : null;
       const el = addMessage(row.role === "user" ? "user" : "assistant", row.text || "", row.attachments || [], who, row.synthetic);
-      // 这一轮的过程：默认收起，点开才去拉工具调用和思考。
-      if (row.role !== "user" && row.chatId) addProcessBlock(row.chatId, row.toolCount || 0);
+      // 这一轮的过程：气泡顶部一行，默认收起，点开才去拉工具调用和思考。
+      if (row.role !== "user" && row.chatId) attachHistoryWork(el, row.chatId, row.toolCount || 0);
     }
     scrollBottom();
     updateJumpLatest();
@@ -1783,7 +1789,6 @@ async function openLive(key, chatId, after = 0) {
   closeLive();
   hideStatus();
   liveBubble = null;
-  resetToolGroups();
   const ctrl = new AbortController();
   state.live = { key, chatId, ctrl };
   const run = runOf(key);
@@ -1815,7 +1820,6 @@ async function openLive(key, chatId, after = 0) {
       if (convKey() === key) {
         hideStatus();
         liveBubble = null;
-        resetToolGroups();
       }
     }
     // 流正常读完 = 这一轮确实收尾了（日志到头了）：把运行态收回空闲。
@@ -1863,7 +1867,6 @@ async function syncRunning({ quiet = false } = {}) {
       closeLive();
       hideStatus();
       liveBubble = null;
-      resetToolGroups();
       setRunning(false);
       await loadHistory();
     }
@@ -1974,15 +1977,18 @@ function hideStatus() {
   statusEl = null;
 }
 
-const TOOL_ICON = `<span class="tool-ico"><svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M3 4l2 2-2 2M6.6 8h2.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`;
+/* ---------------- 气泡里的过程区 ---------------- */
+// 过程不进正文：正文只装这一轮的回答，工具和思考折进同一个气泡顶部的过程区。
+// 跑着是一行会动的状态（● 正在调用工具 · 12s），跑完换成「已处理 1 分 23 秒」；
+// 第二行只报数（已使用工具 12 条 · 已读取 3 个文件），点「明细」才逐条展开。
+// 这样一轮永远是一条气泡：不会被一串工具卡片劈成几段，也不用等整轮结束才知道它在干什么。
+const PHASE_IDLE = "思考中";
 
-/* ---------------- 工具条：同名连续调用聚成一条 ×N ---------------- */
-// 后端一次调用发两条事件（running → ok/error），同名连着的就地并进同一条，
-// 不再一条事件一个块；点开才看逐条明细。
-let toolGroups = [];
-
-function resetToolGroups() {
-  toolGroups = [];
+/** 83s → 1 分 23 秒；不足 1 秒也显示 1 秒，别让人看见「已处理 0 秒」。 */
+function fmtElapsed(ms) {
+  const total = Math.max(1, Math.round((Number(ms) || 0) / 1000));
+  if (total < 60) return `${total} 秒`;
+  return `${Math.floor(total / 60)} 分 ${total % 60} 秒`;
 }
 
 function fmtToolMs(ms) {
@@ -1990,188 +1996,349 @@ function fmtToolMs(ms) {
   return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
 }
 
-function renderToolRows(g) {
-  g.rows.innerHTML = "";
-  g.items.forEach((item, i) => {
-    const row = document.createElement("div");
-    row.className = "tool-row";
-    row.dataset.state = item.state;
-    const idx = document.createElement("span");
-    idx.className = "tool-row-i";
-    idx.textContent = `#${i + 1}`;
-    const sum = document.createElement("span");
-    sum.className = "tool-row-s";
-    sum.textContent = item.summary || g.name;
-    const ms = document.createElement("span");
-    ms.className = "tool-row-m";
-    ms.textContent = item.state === "running" ? "…" : fmtToolMs(item.ms);
-    row.append(idx, sum, ms);
-    g.rows.append(row);
-  });
+/** 从工具明细里认出读过的文件：带路径或带扩展名才算，不猜。 */
+function readFiles(rows) {
+  const out = new Set();
+  for (const row of rows) {
+    const detail = (row.detail || "").trim();
+    if (!detail) continue;
+    const looksLikePath = /[\\/]/.test(detail) || /\.[a-z0-9]{1,6}\s*$/i.test(detail);
+    const isReader = /read|cat|open|view|grep|glob|list|ls\b/i.test(row.name || "");
+    if (!looksLikePath && !isReader) continue;
+    if (!/\.[a-z0-9]{1,6}\b/i.test(detail)) continue;
+    out.add(detail);
+  }
+  return [...out];
 }
 
-function addProcessBlock(chatId, count) {
-  const el = document.createElement("div");
-  el.className = "tool";
-  el.dataset.state = "ok";
-  el.dataset.multi = "true";
-  el.innerHTML = TOOL_ICON;
-  const n = document.createElement("span");
-  n.className = "tool-n";
-  n.textContent = count ? `过程 · ${count} 次调用` : "过程";
-  el.append(n);
+/** 取（或就地建）这条气泡的过程区。正文节点是 textEl，过程区插在它上面。 */
+function workOf(textEl) {
+  if (!textEl) return null;
+  if (textEl._work) return textEl._work;
+  const body = textEl.parentElement;
+  const root = document.createElement("div");
+  root.className = "work";
 
-  const rows = document.createElement("div");
-  rows.className = "tool-rows";
-  rows.hidden = true;
-  $("#messages").append(el, rows);
+  const status = document.createElement("button");
+  status.type = "button";
+  status.className = "work-status";
+  status.dataset.running = "false";
+  const dot = document.createElement("span");
+  dot.className = "work-dot";
+  dot.hidden = true;
+  const label = document.createElement("span");
+  label.className = "work-label";
+  const toggle = document.createElement("span");
+  toggle.className = "work-toggle";
+  toggle.textContent = "明细";
+  toggle.hidden = true;
+  status.append(dot, label, toggle);
 
-  let loaded = false;
-  el.addEventListener("click", async () => {
-    if (!loaded) {
-      loaded = true;
-      rows.innerHTML = `<div class="tool-row" data-state="running"><span class="tool-row-s">加载中…</span></div>`;
-      try {
-        const data = await api(`/ai/chat/process?chatId=${encodeURIComponent(chatId)}`);
-        rows.innerHTML = "";
-        const proc = (data && data.process) || {};
-        if (proc.reasoning) {
-          const head = document.createElement("div");
-          head.className = "tool-row";
-          const s = document.createElement("span");
-          s.className = "tool-row-s";
-          s.textContent = `思考 · ${proc.reasoning.length} 字`;
-          head.append(s);
-          const body = document.createElement("div");
-          body.className = "tool-think";
-          body.textContent = proc.reasoning;
-          rows.append(head, body);
-        }
-        for (const g of proc.tools || []) {
-          const items = g.items || [];
-          const head = document.createElement("div");
-          head.className = "tool-row";
-          head.dataset.state = items.some((it) => it.state === "error") ? "error" : "ok";
-          const s = document.createElement("span");
-          s.className = "tool-row-s";
-          s.textContent = `工具 · ${g.name}` + (items.length > 1 ? ` ×${items.length}` : "");
-          head.append(s);
-          rows.append(head);
-          items.forEach((it, i) => {
-            const row = document.createElement("div");
-            row.className = "tool-row";
-            row.dataset.state = it.state || "ok";
-            const idx = document.createElement("span");
-            idx.className = "tool-row-i";
-            idx.textContent = `#${i + 1}`;
-            const sum = document.createElement("span");
-            sum.className = "tool-row-s";
-            sum.textContent = it.summary || g.name;
-            const ms = document.createElement("span");
-            ms.className = "tool-row-m";
-            ms.textContent = fmtToolMs(it.ms);
-            row.append(idx, sum, ms);
-            rows.append(row);
-          });
-        }
-        if (!rows.children.length) {
-          const none = document.createElement("div");
-          none.className = "tool-row";
-          none.innerHTML = `<span class="tool-row-s">这一轮没有留下过程</span>`;
-          rows.append(none);
-        }
-      } catch (err) {
-        rows.innerHTML = "";
-        const bad = document.createElement("div");
-        bad.className = "tool-row";
-        bad.dataset.state = "error";
-        const s = document.createElement("span");
-        s.className = "tool-row-s";
-        s.textContent = `读取过程失败：${err.message}`;
-        bad.append(s);
-        rows.append(bad);
-      }
-    }
-    rows.hidden = !rows.hidden;
-    el.dataset.open = rows.hidden ? "false" : "true";
+  const summary = document.createElement("p");
+  summary.className = "work-summary";
+  summary.hidden = true;
+  const rule = document.createElement("hr");
+  rule.className = "work-rule";
+
+  const detail = document.createElement("div");
+  detail.className = "work-detail";
+  detail.hidden = true;
+
+  const think = document.createElement("details");
+  think.className = "work-think";
+  think.hidden = true;
+  const thinkHead = document.createElement("summary");
+  thinkHead.textContent = "思考过程";
+  const thinkBody = document.createElement("pre");
+  thinkBody.className = "work-think-body";
+  think.append(thinkHead, thinkBody);
+
+  const tools = document.createElement("ul");
+  tools.className = "work-tools";
+  detail.append(think, tools);
+
+  // 正文末尾的光标：正在写的时候才挂（位置由 paintMd 贴到最后一行），收尾就摘掉。
+  const caret = document.createElement("span");
+  caret.className = "caret";
+  caret.textContent = "▍";
+  caret.hidden = true;
+
+  body.insertBefore(root, textEl);
+  if (!textEl.textContent) textEl.append(caret);
+
+  const w = {
+    root, status, dot, label, toggle, summary, rule, detail, think, thinkHead, thinkBody,
+    tools, caret, rows: [], open: false, running: false, base: "", at: 0, timer: 0,
+  };
+  root.hidden = true;
+  root.append(status, summary, rule, detail);
+
+  status.addEventListener("click", () => {
+    if (!w.hasDetail) return;
+    w.open = !w.open;
+    detail.hidden = !w.open;
+    root.dataset.open = w.open ? "true" : "false";
+    toggle.textContent = w.open ? "收起" : "明细";
     scrollBottom();
   });
+
+  textEl._work = w;
+  return w;
 }
 
-function paintToolGroup(g) {
-  let label = `工具 · ${g.name}`;
-  if (g.items.length > 1) label += ` ×${g.items.length}`;
-  if (g.pending > 0) {
-    label += " · 运行中";
+function workPaint(w) {
+  if (!w || !w.running) return;
+  const sec = Math.floor((Date.now() - w.at) / 1000);
+  w.label.textContent = sec >= 2 ? `${w.base} · ${sec}s` : w.base;
+}
+
+/** 跑着：换文案、开脉冲点、继续数秒。 */
+function workRunning(w, text, sinceSec) {
+  if (!w) return;
+  w.root.hidden = false;
+  w.base = String(text || w.base || PHASE_IDLE);
+  w.at = Date.now() - Math.max(0, Number(sinceSec) || 0) * 1000;
+  w.running = true;
+  w.status.dataset.running = "true";
+  w.dot.hidden = false;
+  w.caret.hidden = false;
+  workPaint(w);
+  if (!w.timer) w.timer = setInterval(() => workPaint(w), 1000);
+}
+
+/** 收尾：停秒、摘点、换「已处理 N 秒」。 */
+function workFinish(w, ms, failed) {
+  if (!w) return;
+  w.root.hidden = false;
+  if (w.timer) {
+    clearInterval(w.timer);
+    w.timer = 0;
+  }
+  w.running = false;
+  w.status.dataset.running = "false";
+  w.dot.hidden = true;
+  w.caret.hidden = true;
+  w.caret.remove();
+  if (typeof ms === "number" && ms >= 0) {
+    w.label.textContent = `已处理 ${fmtElapsed(ms)}` + (failed ? " · 失败" : "");
+    w.hasStatus = true;
+  } else if (failed) {
+    w.label.textContent = `${w.base || "这一轮"} · 失败`;
+    w.hasStatus = true;
   } else {
-    const total = g.items.reduce((sum, item) => sum + (item.ms || 0), 0);
-    if (total) label += ` · ${fmtToolMs(total)}`;
+    w.label.textContent = w.base;
   }
-  g.el.querySelector(".tool-n").textContent = label;
-  g.el.dataset.state = g.pending > 0 ? "running" : g.items.some((it) => it.state === "error") ? "error" : "ok";
-  g.el.dataset.multi = g.items.length > 1 ? "true" : "false";
-  if (g.open) renderToolRows(g);
 }
 
-function newToolGroup(name) {
-  const el = document.createElement("div");
-  el.className = "tool";
-  el.dataset.state = "running";
-  el.innerHTML = TOOL_ICON;
+/** 一行汇总：只报数，逐条留在明细里。 */
+function paintWorkSummary(w) {
+  const files = readFiles(w.rows);
+  const parts = [];
+  if (w.rows.length) parts.push(`已使用工具 ${w.rows.length} 条`);
+  if (files.length) parts.push(`已读取 ${files.length} 个文件`);
+  w.summary.textContent = parts.join(" · ");
+  w.summary.hidden = parts.length === 0;
+}
+
+function paintDetailToggle(w) {
+  w.hasDetail = w.rows.length > 0 || !w.think.hidden;
+  w.toggle.hidden = !w.hasDetail;
+  w.status.disabled = !w.hasDetail;
+}
+
+function toolRowNode(name, summary) {
+  const li = document.createElement("li");
+  li.className = "work-tool";
+  li.dataset.state = "running";
+  li.dataset.name = name;
+  const glyph = document.createElement("span");
+  glyph.className = "work-tool-glyph";
+  glyph.textContent = "…";
   const n = document.createElement("span");
-  n.className = "tool-n";
-  n.textContent = `工具 · ${name}`;
-  el.append(n);
+  n.className = "work-tool-name";
+  n.textContent = name;
+  const d = document.createElement("span");
+  d.className = "work-tool-detail";
+  d.textContent = summary || "";
+  const m = document.createElement("span");
+  m.className = "work-tool-ms";
+  li.append(glyph, n, d, m);
+  return li;
+}
 
-  const rows = document.createElement("div");
-  rows.className = "tool-rows";
-  rows.hidden = true;
+/** 一次工具调用：running 加一行，ok/error 把还在跑的那行收尾（带耗时）。 */
+function workTool(w, ev) {
+  if (!w) return;
+  const name = ev.name || ev.tool || "调用";
+  if ((ev.status || "running") === "running") {
+    const li = toolRowNode(name, ev.summary);
+    w.tools.append(li);
+    w.rows.push({ name, detail: ev.summary || "", state: "running", ms: null });
+    li._row = w.rows[w.rows.length - 1];
+    workRunning(w, `正在调用 ${name}`);
+  } else {
+    const li = [...w.tools.querySelectorAll(".work-tool")]
+      .reverse()
+      .find((node) => node.dataset.state === "running" && node.dataset.name === name);
+    const state = ev.status === "error" ? "error" : "ok";
+    if (li) {
+      li.dataset.state = state;
+      li.querySelector(".work-tool-glyph").textContent = state === "ok" ? "✓" : "✕";
+      li.querySelector(".work-tool-ms").textContent = fmtToolMs(ev.ms);
+      if (ev.summary) li.querySelector(".work-tool-detail").textContent = ev.summary;
+      if (li._row) {
+        li._row.state = state;
+        li._row.ms = typeof ev.ms === "number" ? ev.ms : null;
+        if (ev.summary) li._row.detail = ev.summary;
+      }
+    } else {
+      // 配不上的收尾事件（跨轮 / 重启续上）：单独落一行，别吞掉。
+      const solo = toolRowNode(name, ev.summary);
+      solo.dataset.state = state;
+      solo.querySelector(".work-tool-glyph").textContent = state === "ok" ? "✓" : "✕";
+      solo.querySelector(".work-tool-ms").textContent = fmtToolMs(ev.ms);
+      w.tools.append(solo);
+      w.rows.push({ name, detail: ev.summary || "", state, ms: ev.ms });
+    }
+  }
+  paintWorkSummary(w);
+  paintDetailToggle(w);
+  scrollBottom();
+}
 
-  const g = { name, items: [], pending: 0, el, rows, open: false };
-  el.addEventListener("click", () => {
-    if (g.items.length < 2) return;
-    g.open = !g.open;
-    rows.hidden = !g.open;
-    el.dataset.open = g.open ? "true" : "false";
-    if (g.open) renderToolRows(g);
+/** 思考块：一轮合成一段，点开才看。 */
+function workReasoning(w, piece) {
+  if (!w || !piece) return;
+  w.think.hidden = false;
+  w.thinkBody.textContent = (w.thinkBody.textContent || "") + piece;
+  w.thinkHead.textContent = `思考过程 · ${w.thinkBody.textContent.length} 字`;
+  paintDetailToggle(w);
+}
+
+/** 把后端 /ai/chat/process 的结构铺进过程区（思考和逐条工具）。 */
+function renderProcess(w, proc) {
+  if (!w || !proc) return;
+  if (proc.reasoning) {
+    w.think.hidden = false;
+    w.thinkBody.textContent = proc.reasoning;
+    w.thinkHead.textContent = `思考过程 · ${proc.reasoning.length} 字`;
+  }
+  for (const g of proc.tools || []) {
+    const items = g.items || [];
+    // 日志里每次调用有两条记录：running 一条、收尾一条。按先来后到配对，
+    // 收尾的那条就是这条调用的结果，前面那条空壳丢掉 —— 否则会永远挂着「… 还在跑」。
+    const waiting = [];
+    const skip = new Set();
+    items.forEach((it, idx) => {
+      if ((it.state || "running") === "running") waiting.push(idx);
+      else if (waiting.length) skip.add(waiting.shift());
+    });
+    items.forEach((it, idx) => {
+      if (skip.has(idx)) return;
+      const li = toolRowNode(g.name, it.summary);
+      const state = it.state || "ok";
+      li.dataset.state = state;
+      li.querySelector(".work-tool-glyph").textContent =
+        state === "error" ? "✕" : state === "running" ? "…" : "✓";
+      li.querySelector(".work-tool-ms").textContent = fmtToolMs(it.ms);
+      w.tools.append(li);
+      w.rows.push({ name: g.name, detail: it.summary || "", state, ms: it.ms });
+    });
+  }
+  paintWorkSummary(w);
+  paintDetailToggle(w);
+}
+
+/** 断线/刷新接回一轮在跑的过程中：把这一轮已经发生的思考与工具补回来。 */
+async function seedWork(chatId) {
+  if (!chatId || !liveBubble) return;
+  const w = workOf(liveBubble);
+  try {
+    const data = await api(`/ai/chat/process?chatId=${encodeURIComponent(chatId)}`);
+    renderProcess(w, (data && data.process) || {});
+  } catch {
+    /* 补不回来就当没有：状态行照样在走，不影响正文 */
+  }
+}
+
+/** 历史里的那一轮：气泡里放一个可展开的过程区，点开才去后端拉明细。 */
+function attachHistoryWork(textEl, chatId, count) {
+  const w = workOf(textEl);
+  if (!w) return;
+  w.root.hidden = false;
+  const n = Number(count) || 0;
+  w.label.textContent = n ? `过程 · ${n} 次调用` : "过程";
+  w.hasStatus = true;
+  w.status.disabled = false;
+  w.toggle.hidden = false;
+  if (n) {
+    w.summary.textContent = `已使用工具 ${n} 条`;
+    w.summary.hidden = false;
+  }
+  let loaded = false;
+  w.status.addEventListener("click", async () => {
+    if (loaded) return;
+    loaded = true;
+    w.status.disabled = true;
+    w.toggle.textContent = "加载中…";
+    try {
+      const data = await api(`/ai/chat/process?chatId=${encodeURIComponent(chatId)}`);
+      renderProcess(w, (data && data.process) || {});
+      if (!w.rows.length && w.think.hidden) {
+        const li = toolRowNode("过程", "这一轮没有留下过程");
+        li.dataset.state = "ok";
+        w.tools.append(li);
+      }
+      w.detail.hidden = false;
+      w.open = true;
+      w.root.dataset.open = "true";
+      w.toggle.hidden = false;
+      w.toggle.textContent = "收起";
+    } catch (err) {
+      const li = toolRowNode("读取过程", err.message);
+      li.dataset.state = "error";
+      w.tools.append(li);
+      w.detail.hidden = false;
+    }
     scrollBottom();
   });
-
-  $("#messages").append(el, rows);
-  toolGroups.push(g);
-  return g;
 }
 
-/** 把收尾事件并回还在跑的那条；配不上就返回 false。 */
-function settleToolGroup(name, ev) {
-  for (let i = toolGroups.length - 1; i >= 0; i -= 1) {
-    const g = toolGroups[i];
-    if (g.name !== name || g.pending < 1) continue;
-    const item = [...g.items].reverse().find((it) => it.state === "running");
-    if (!item) continue;
-    item.state = ev.status === "error" ? "error" : "ok";
-    item.ms = typeof ev.ms === "number" ? ev.ms : null;
-    if (ev.summary) item.summary = ev.summary;
-    g.pending -= 1;
-    paintToolGroup(g);
-    return true;
-  }
-  return false;
+function fmtToolMs(ms) {
+  if (typeof ms !== "number" || ms < 0) return "";
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
+}
+
+/** 一开轮就把气泡落下来，过程区立刻能显示状态，不用等第一段正文。 */
+function ensureLiveBubble(who) {
+  if (liveBubble) return liveBubble;
+  liveBubble = addMessage("assistant", "", null, who || null);
+  return liveBubble;
 }
 
 function handleEvent(ev) {
   switch (ev.type) {
-    case "start":
-      resetToolGroups();
-      showStatus(`已启动 ${ev.cli || ""}`.trim());
+    case "start": {
+      hideStatus();
+      const b = ensureLiveBubble(null);
+      workRunning(workOf(b), `已启动 ${ev.cli || ""}`.trim() || "已启动");
+      scrollBottom();
       break;
-    case "status":
-      if (ev.text) showStatus(ev.text, ev.silentSec);
+    }
+    case "status": {
+      if (!ev.text) break;
+      if (liveBubble) {
+        // 后端每次都带 silentSec：切走再回来接着数，不会把计时从头来过。
+        workRunning(workOf(liveBubble), ev.text, ev.silentSec);
+        scrollBottom();
+      } else {
+        showStatus(ev.text, ev.silentSec);
+      }
       break;
+    }
     case "handoff": {
       hideStatus();
       liveBubble = null;
-      resetToolGroups();
       const relay = document.createElement("div");
       relay.className = "relay" + (ev.ok === false ? " relay-off" : "");
       relay.textContent =
@@ -2200,7 +2367,8 @@ function handleEvent(ev) {
         if (last && last.botId === bid) last.text += seg.text || "";
         else groups.push({ botId: bid, name: seg.botName || "", text: seg.text || "" });
       }
-      for (const g of groups) {
+      for (let i = 0; i < groups.length; i += 1) {
+        const g = groups[i];
         liveBubble = addMessage(
           "assistant",
           "",
@@ -2209,6 +2377,13 @@ function handleEvent(ev) {
         );
         if (g.botId) liveBubble.dataset.bot = g.botId;
         setMd(liveBubble, g.text);
+        // 最后一段就是还在长的那条：过程区接着显示「在跑」，后面的 status 会接手。
+        if (i === groups.length - 1 && runOf(convKey()).running) {
+          const w = workOf(liveBubble);
+          workRunning(w, PHASE_IDLE);
+          workReasoning(w, ev.reasoning || "");
+          seedWork(state.live && state.live.chatId);
+        }
       }
       scrollBottom();
       break;
@@ -2227,34 +2402,32 @@ function handleEvent(ev) {
       } else if (!liveBubble || liveBubble.dataset.bot) {
         liveBubble = addMessage("assistant", "");
       }
+      // 正文开始往下长：状态就地换成「正在写答复」，过程区不动，绝不在正文中间另起一条。
+      const w = workOf(liveBubble);
+      if (w.running) workRunning(w, "正在写答复");
+      else if (!w.hasStatus) workRunning(w, "正在写答复");
       streamMd(liveBubble, ev.text || "");
       break;
     }
+    case "reasoning": {
+      if (!liveBubble) break;
+      workReasoning(workOf(liveBubble), ev.text || "");
+      break;
+    }
     case "tool": {
-      const name = ev.name || ev.tool || "调用";
-      const status = ev.status || "running";
-      if (status === "running") {
-        // 正文已经流出来之后又是一批调用：另起一条，不并进上一批。
-        const last = liveBubble ? null : toolGroups[toolGroups.length - 1];
-        const g = last && last.name === name ? last : newToolGroup(name);
-        g.items.push({ summary: ev.summary || "", ms: null, state: "running" });
-        g.pending += 1;
-        paintToolGroup(g);
-      } else if (!settleToolGroup(name, ev)) {
-        // 配不上的收尾事件（跨轮 / 重启续上）：单独落地，别吞掉。
-        const g = newToolGroup(name);
-        g.items.push({
-          summary: ev.summary || "",
-          ms: typeof ev.ms === "number" ? ev.ms : null,
-          state: status === "error" ? "error" : "ok",
-        });
-        paintToolGroup(g);
+      if (ev.botId && liveBubble && liveBubble.dataset.bot && liveBubble.dataset.bot !== ev.botId) {
+        liveBubble = null; // 换了一个 Bot 调工具：另起一条，别混进上一条的过程
       }
-      scrollBottom();
+      const b = ensureLiveBubble(
+        ev.botId ? { id: ev.botId, name: ev.botName || "Bot" } : null
+      );
+      if (ev.botId && !b.dataset.bot) b.dataset.bot = ev.botId;
+      workTool(workOf(b), ev);
       break;
     }
     case "error": {
       hideStatus();
+      if (liveBubble) workFinish(workOf(liveBubble), null, true);
       const box = document.createElement("div");
       box.className = "err";
       box.textContent = ev.reason || "运行失败";
@@ -2267,8 +2440,8 @@ function handleEvent(ev) {
       hideStatus();
       if (liveBubble && !(liveBubble._raw || "").trim() && ev.text) {
         setMd(liveBubble, ev.text);
-        scrollBottom();
       }
+      if (liveBubble) workFinish(workOf(liveBubble), ev.elapsedMs);
       liveBubble = null;
       runOf(convKey()).running = false;
       scrollBottom();
@@ -2278,7 +2451,6 @@ function handleEvent(ev) {
     case "group": {
       hideStatus();
       liveBubble = null;
-      resetToolGroups();
       const names = (ev.queue || []).map((m) => m.name).join("、");
       const line = document.createElement("div");
       line.className = "relay";
@@ -2290,7 +2462,6 @@ function handleEvent(ev) {
     case "member": {
       hideStatus();
       liveBubble = null;
-      resetToolGroups();
       showStatus(`${ev.botName || "它"} 正在说…`);
       break;
     }
@@ -2306,7 +2477,6 @@ function handleEvent(ev) {
     case "end": {
       hideStatus();
       liveBubble = null;
-      resetToolGroups();
       runOf(convKey()).running = false;
       break;
     }
@@ -2434,7 +2604,6 @@ async function send() {
       state.live = null;
       hideStatus();
       liveBubble = null;
-      resetToolGroups();
     }
     state.busy = false;
     if (!run.running) setRunning(false);
@@ -2968,7 +3137,6 @@ $("#btnStop").addEventListener("click", async () => {
     renderBots();
     hideStatus();
     liveBubble = null;
-    resetToolGroups();
     await loadHistory();
   } catch (err) {
     $("#hint").textContent = err.message;
