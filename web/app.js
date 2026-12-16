@@ -31,6 +31,20 @@ const state = {
   editingId: null,
   menuBotId: null,
   history: [],
+  // 后台 worker：侧栏父 bot 行下面的那几行。数据只有 /ai/workers/gui/board 一处。
+  workers: [],
+  workerMax: 0,
+  // 上一拍还在跑的 worker id：用来认出「刚刚收工」的那一下
+  workerLive: new Set(),
+  // 收工时要在父行闪一下的 bot
+  workerFlash: new Set(),
+  // 哪个 bot 的「还有 N 个」被点开了：点开就画全
+  workerAll: new Set(),
+  // 面板在展开正文的 worker id（子行点名字才展开，默认不展开）
+  workerOpen: null,
+  workerText: {},
+  // 后端认的「这一轮在跑」的 bot id：/ai/bots 的 running。切走也准。
+  runningBots: new Set(),
   // 按 cliId 缓存探测器结果：模型清单要 spawn 一次 CLI，不能每敲一下就探
   options: {},
   optionsAt: {},
@@ -359,6 +373,8 @@ async function loadClis(force = false) {
 async function loadBots() {
   const data = await api("/ai/bots");
   state.bots = data.bots || [];
+  // /ai/bots 本来就回了 running，以前只取 bots、运行态全靠本地猜，切走就丢。
+  state.runningBots = new Set(data.running || []);
   renderBots();
 
   if (!state.bots.length) {
@@ -374,6 +390,151 @@ async function loadBots() {
   const last = preferredKey();
   const wanted = last.startsWith("bot:") ? state.bots.find((b) => `bot:${b.id}` === last) : null;
   await selectBot((wanted || state.bots[0]).id);
+}
+
+/* ---------------- worker：父 bot 行下面挂子行 ---------------- */
+
+const WORKER_LIVE = new Set(["starting", "running"]);
+const WORKER_ROWS_MAX = 8;
+
+async function loadWorkers() {
+  let data;
+  try {
+    data = await api("/ai/workers/gui/board");
+  } catch {
+    return; // 后端刚起 / 这一拍撞上了：不把界面搞成错误页，下一拍再来
+  }
+  const rows = data.workers || [];
+  const liveNow = new Set(rows.filter((r) => WORKER_LIVE.has(r.state)).map((r) => r.id));
+  // 刚收工的那一下：父行折叠着就别让它悄悄消失，闪个点。
+  for (const id of state.workerLive) {
+    if (liveNow.has(id)) continue;
+    const gone = state.workers.find((w) => w.id === id);
+    if (gone && workersFolded(gone.parent_bot_id)) flashWorker(gone.parent_bot_id);
+  }
+  state.workerLive = liveNow;
+  state.workers = rows;
+  state.workerMax = data.max || 0;
+  renderBots();
+}
+
+function flashWorker(botId) {
+  state.workerFlash.add(botId);
+  setTimeout(() => {
+    state.workerFlash.delete(botId);
+    renderBots();
+  }, 2000);
+}
+
+function botWorkers(botId) {
+  return state.workers.filter((w) => w.parent_bot_id === botId);
+}
+
+function workersFolded(botId) {
+  try {
+    return localStorage.getItem(`workers:${botId}:folded`) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function setWorkersFolded(botId, folded) {
+  try {
+    localStorage.setItem(`workers:${botId}:folded`, folded ? "1" : "0");
+  } catch {
+    /* 存不下就这一屏有效，不影响看 */
+  }
+}
+
+function workerAge(row) {
+  const now = Date.now() / 1000;
+  const from = Number(row.started_at || row.created_at || now);
+  const to = WORKER_LIVE.has(row.state) ? now : Number(row.ended_at || now);
+  const sec = Math.max(0, Math.round(to - from));
+  if (sec < 60) return `${sec}s`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m${String(sec % 60).padStart(2, "0")}s`;
+  return `${Math.floor(sec / 3600)}h${String(Math.floor((sec % 3600) / 60)).padStart(2, "0")}m`;
+}
+
+function workerStateText(state) {
+  return (
+    { starting: "启动中", running: "在跑", done: "完成", failed: "失败", stopped: "被停", orphaned: "失去执行者" }[
+      state
+    ] || state || ""
+  );
+}
+
+function workerRow(row, last) {
+  const li = document.createElement("li");
+  li.className =
+    "wrow" +
+    (last ? " last" : "") +
+    (WORKER_LIVE.has(row.state) ? " wlive" : " wdone");
+  li.dataset.worker = row.id;
+  li.title = `${row.id}${row.reason ? " · " + row.reason : ""}`;
+
+  const dot = document.createElement("span");
+  dot.className = "wdot " + (row.state || "");
+
+  const name = document.createElement("button");
+  name.className = "wname";
+  // worktree 里的 label 可能是任务首行，别让它把行撑开
+  name.textContent = String(row.label || row.id.replace(/^worker-/, "")).slice(0, 40);
+  name.title = `${workerStateText(row.state)}${row.reason ? "：" + row.reason : ""}（点开看这一截输出）`;
+
+  const meta = document.createElement("span");
+  meta.className = "wmeta";
+  meta.textContent = WORKER_LIVE.has(row.state) ? `已跑 ${workerAge(row)}` : workerAge(row);
+
+  const stop = document.createElement("button");
+  stop.className = "wstop";
+  stop.title = "停掉这个 worker";
+  stop.innerHTML =
+    '<svg width="9" height="9" viewBox="0 0 9 9"><rect x="1" y="1" width="7" height="7" rx="1.4" fill="currentColor"/></svg>';
+
+  name.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleWorkerOutput(row);
+  });
+  stop.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    stop.remove();
+    await haltWorker(row);
+  });
+  li.addEventListener("click", () => selectBot(row.parent_bot_id));
+
+  li.append(dot, name, meta);
+  if (WORKER_LIVE.has(row.state)) li.append(stop);
+  return li;
+}
+
+async function haltWorker(row) {
+  try {
+    await post(`/ai/workers/gui/${encodeURIComponent(row.id)}/halt`, {});
+    $("#hint").textContent = `已停掉 ${row.label || row.id}`;
+  } catch (err) {
+    $("#hint").textContent = `停下失败：${err.message}`;
+  }
+  loadWorkers();
+}
+
+async function toggleWorkerOutput(row) {
+  if (state.workerOpen === row.id) {
+    state.workerOpen = null;
+    renderBots();
+    return;
+  }
+  state.workerOpen = row.id;
+  renderBots();
+  if (!state.workerText[row.id]) {
+    try {
+      const data = await api(`/ai/workers/gui/${encodeURIComponent(row.id)}/tail?chars=1200`);
+      state.workerText[row.id] = String(data.text || "").trim() || "（还没有输出）";
+    } catch (err) {
+      state.workerText[row.id] = `取不到输出：${err.message}`;
+    }
+  }
+  if (state.workerOpen === row.id) renderBots();
 }
 
 function renderBots() {
@@ -409,7 +570,29 @@ function renderBots() {
     more.title = "配置";
     more.innerHTML = `<svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor"><circle cx="2.6" cy="7" r="1.15"/><circle cx="7" cy="7" r="1.15"/><circle cx="11.4" cy="7" r="1.15"/></svg>`;
 
-    li.append(av, txt, more);
+    const workers = botWorkers(bot.id);
+    const folded = workersFolded(bot.id);
+
+    li.append(av, txt);
+    if (workers.length) {
+      // 有子行才给折叠箭头：没有 worker 的 bot 行跟原来一模一样。
+      const fold = document.createElement("button");
+      fold.className = "bot-fold" + (folded ? " folded" : "");
+      fold.title = folded ? `展开 ${workers.length} 个 worker` : "收起 worker";
+      fold.innerHTML = `<svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M1.6 2.9L4.5 6l2.9-3.1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+      fold.addEventListener("click", (e) => {
+        e.stopPropagation();
+        setWorkersFolded(bot.id, !folded);
+        renderBots();
+      });
+      li.append(fold);
+    }
+    li.append(more);
+    if (state.workerFlash.has(bot.id)) {
+      const spark = document.createElement("span");
+      spark.className = "bot-spark";
+      li.append(spark);
+    }
 
     li.addEventListener("click", (e) => {
       if (e.target.closest(".bot-more")) return;
@@ -436,8 +619,40 @@ function renderBots() {
     });
 
     list.append(li);
+
+    // 子行紧跟在父行后面：同一棵树、同一个滚动区，不另起一块面板。
+    if (workers.length && !folded) {
+      const cap = state.workerAll.has(bot.id) ? workers.length : WORKER_ROWS_MAX;
+      const shown = workers.slice(0, cap);
+      shown.forEach((row, i) => {
+        list.append(workerRow(row, i === shown.length - 1 && workers.length <= cap));
+        if (state.workerOpen === row.id) list.append(workerOutRow(row));
+      });
+      if (workers.length > cap) {
+        const rest = document.createElement("li");
+        rest.className = "wmore last";
+        rest.textContent = `还有 ${workers.length - cap} 个在跑`;
+        rest.title = "点开画全（同一父 bot 最多能挂到名额池上限）";
+        rest.addEventListener("click", (e) => {
+          e.stopPropagation();
+          state.workerAll.add(bot.id);
+          renderBots();
+        });
+        list.append(rest);
+      }
+    }
   }
   renderGroups();
+}
+
+function workerOutRow(row) {
+  const li = document.createElement("li");
+  li.className = "wout";
+  const pre = document.createElement("pre");
+  pre.textContent = state.workerText[row.id] || "取输出中…";
+  li.append(pre);
+  li.addEventListener("click", (e) => e.stopPropagation());
+  return li;
 }
 
 /* ---------------- 群聊 ---------------- */
@@ -1759,9 +1974,11 @@ function runOf(key) {
 }
 
 function botRunning(botId) {
+  // 真相在后端：/ai/bots 的 running。本地 state.runs 只是给「当前这一轮」垫底的，
+  // 以前只信它，切走再回来的那一轮会一直显示「运行中」——那是假的。
+  if (state.runningBots.has(botId)) return true;
   if (botId === state.currentId && state.running) return true;
-  const run = state.runs[`bot:${botId}`];
-  return Boolean(run && run.running);
+  return false;
 }
 
 function botById(id) {
@@ -1828,7 +2045,8 @@ async function openLive(key, chatId, after = 0) {
       run.running = false;
       run.chatId = null;
       if (convKey() === key) setRunning(false);
-      renderBots();
+      // 收尾了：侧栏跟着后端走（本地那点运行态不算数）。
+      syncRunningBots();
     }
     // 此刻还在 syncRunning 里面（syncing 标记未清），隔一拍再对账。
     setTimeout(() => syncRunning({ quiet: true }), 300);
@@ -3459,6 +3677,33 @@ $("#btnInstallHide").addEventListener("click", () => {
   $("#installLog").hidden = true;
 });
 
+/* 后台面：不和对话流抢，4 秒一拍。两件事——谁在跑（后端为准）、谁派了 worker。 */
+function watchBackground() {
+  const tick = () => {
+    if (document.hidden) return;
+    loadWorkers();
+    syncRunningBots();
+  };
+  setInterval(tick, 4000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) tick();
+  });
+}
+
+/* 只更新「在跑」这一列，不动当前会话：侧栏的运行态不该靠本地猜。 */
+async function syncRunningBots() {
+  try {
+    const data = await api("/ai/bots");
+    const next = new Set(data.running || []);
+    const changed =
+      next.size !== state.runningBots.size || [...next].some((id) => !state.runningBots.has(id));
+    state.runningBots = next;
+    if (changed) renderBots();
+  } catch {
+    /* 后端刚起：下一拍再说 */
+  }
+}
+
 /* ---------------- 启动 ---------------- */
 
 (async function boot() {
@@ -3467,12 +3712,14 @@ $("#btnInstallHide").addEventListener("click", () => {
   autoGrow();
   showVersion();
   watchWake();
+  watchBackground();
   // Bot 列表不等 CLI 探测：探测本机十几个 CLI 要几秒，等它首屏就白着。
   const clis = loadClis();
   await loadGroups();
   await loadBots();
   if (!state.bots.length) renderHead();
   await clis;
+  loadWorkers();
   renderBots();
   renderHead();
 })();

@@ -11,6 +11,7 @@ MCP 是 CLI 拉起来的独立进程，可能同时有好几个 —— 各自写
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from fastapi import Header, HTTPException
@@ -18,8 +19,19 @@ from fastapi import Header, HTTPException
 from .runtime import WorkerError, WorkerRuntime
 
 WORKERS_PATH = "/ai/workers"
+# GUI 用的同源面：页面跑在本机浏览器里，拿不到 MCP 那把 token。这一组**不校验 token**，
+# 只做「看和停」——不看完整输出落不落缓存、不改任何策略，配额与深度仍由 runtime 决定。
+GUI_PATH = f"{WORKERS_PATH}/gui"
 
-__all__ = ["WORKERS_PATH", "attach_worker_routes"]
+__all__ = ["WORKERS_PATH", "GUI_PATH", "attach_worker_routes"]
+
+# 面板只给「谁在跑、跑了多久」，不给结论全文（那是 output 的事）。
+_BOARD_KEEP = (
+    "id", "label", "state", "reason", "parent_bot_id", "parent_name",
+    "cli_id", "started_at", "ended_at", "created_at",
+)
+_RUNNING_STATES = ("starting", "running")
+_CLOSED_STATES = ("done", "failed", "stopped", "orphaned")
 
 
 def attach_worker_routes(app: Any, *, runtime: WorkerRuntime) -> None:
@@ -192,3 +204,50 @@ def attach_worker_routes(app: Any, *, runtime: WorkerRuntime) -> None:
             return {"ok": True, "merge": runtime.merge_abort(worker_id)}
         except WorkerError as exc:
             raise _fail(exc) from exc
+
+    # ---------- GUI 同源面（不校验 token，仅本机前端用） ----------
+
+    @app.get(f"{GUI_PATH}/board", name="workers.board")
+    def workers_board(recent: int = 20) -> dict[str, Any]:
+        """侧栏子行要的清单：在跑的 + 刚收工（留着做淡出）。
+
+        ``recent`` 是「收工后还报多久」（秒）：前端靠它把最后一行画完再撤掉，
+        不然 worker 一收工行就消失，看起来像没发生过。
+        """
+        now = time.time()
+        keep_for = max(0, int(recent or 0))
+        rows: list[dict[str, Any]] = []
+        for row in runtime.list():
+            state = str(row.get("state") or "")
+            if state in _RUNNING_STATES:
+                pass
+            elif state in _CLOSED_STATES and now - float(row.get("ended_at") or 0) <= keep_for:
+                pass
+            else:
+                continue
+            rows.append({key: row.get(key) for key in _BOARD_KEEP})
+        rows.sort(key=lambda r: float(r.get("started_at") or r.get("created_at") or 0))
+        return {"ok": True, "workers": rows, "max": runtime.max_running, "now": now}
+
+    @app.get(f"{GUI_PATH}/{{worker_id}}/tail", name="workers.gui_tail")
+    def workers_gui_tail(worker_id: str, chars: int = 1200) -> dict[str, Any]:
+        """子行展开时看的那一截：只有正文，不带工具流水。"""
+        try:
+            row = runtime.output(worker_id, tail=max(200, min(int(chars), 8000)))
+        except WorkerError as exc:
+            raise _fail(exc) from exc
+        return {
+            "ok": True,
+            "id": worker_id,
+            "state": row.get("state"),
+            "text": str(row.get("text") or ""),
+        }
+
+    @app.post(f"{GUI_PATH}/{{worker_id}}/halt", name="workers.gui_halt")
+    async def workers_gui_halt(worker_id: str) -> dict[str, Any]:
+        """子行上那个 ⏹：停掉一个 worker，落终态。"""
+        try:
+            row = await runtime.stop(worker_id, reason="被界面停掉")
+        except WorkerError as exc:
+            raise _fail(exc) from exc
+        return {"ok": True, "worker": row}

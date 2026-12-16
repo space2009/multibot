@@ -33,6 +33,7 @@ from core.agent_bots import AgentBotStore, attach_bot_routes  # noqa: E402
 from core.agent_chat import (  # noqa: E402
     FIRST_RUN_KICKOFF,
     AgentChatService,
+    BotBusy,
     attach_agent_chat_routes,
 )
 from core.agent_cli import AgentCliScanner, attach_agent_cli_routes  # noqa: E402
@@ -113,7 +114,7 @@ def build_app() -> FastAPI:
         bot_store=bot_store,
         project_root=ROOT,
         state_dir=state,
-        max_running=int(os.environ.get("MULTIBOT_WORKERS_MAX") or 4),
+        max_running=int(os.environ.get("MULTIBOT_WORKERS_MAX") or 100),
         max_depth=1,
         default_verify=os.environ.get("MULTIBOT_WORKER_VERIFY") or "",
     )
@@ -139,11 +140,50 @@ def build_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        def _wake_idle_parents() -> None:
+            """worker 收工了就把空着的父 bot 叫醒接着干 —— 「干完回来」。
+
+            三条边界：
+            - 父 bot 正在跑就不叫：那一轮开头本来就会把回报注入进 prompt，插进去只会打架；
+            - 叫醒用的正是那条回报正文，所以 notice 在这里已经被取走，``_build_prompt``
+              再取是空的，同一个回报不会说两遍；
+            - 停用 / 没绑 CLI / BotBusy 一律跳过，不能因为叫不醒就把回报丢了再叫一遍。
+            """
+            for bot in bot_store.list():
+                bot_id = str(bot.get("id") or "")
+                if not bot_id or not bot.get("enabled", True):
+                    continue
+                if not bot.get("cliId"):
+                    continue
+                try:
+                    if workers.pending(bot_id) <= 0:
+                        continue
+                    if chat.is_running(bot_id):
+                        continue
+                    text = workers.notice_text(bot_id)
+                    if not text:
+                        continue
+                    chat.start(
+                        bot_id=bot_id,
+                        cli_id=str(bot.get("cliId") or ""),
+                        message=text,
+                        origin="worker",
+                    )
+                except BotBusy:
+                    continue
+                except Exception:  # noqa: BLE001 - 叫不醒不能让轮询停掉
+                    logger.warning("唤醒父 bot 失败 bot=%s", bot_id, exc_info=True)
+
         async def _sweep_loop() -> None:
-            """worker 收工靠这里落账：不轮询就没人知道它已经干完了。"""
+            """worker 收工靠这里落账：不轮询就没人知道它已经干完了。
+
+            ``sweep_once`` 有 git 落提交，扔线程；叫醒父 bot 要 ``chat.start``（要事件循环），
+            所以必须回到这一层再做 —— 顺序就是「先落账，再叫人」。
+            """
             while True:
                 try:
                     await asyncio.to_thread(workers.sweep_once)
+                    _wake_idle_parents()
                 except Exception:  # noqa: BLE001 - 一轮失败不能让循环停掉
                     logger.warning("worker 收尾轮询失败", exc_info=True)
                 await asyncio.sleep(3)

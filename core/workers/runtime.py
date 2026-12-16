@@ -89,7 +89,7 @@ class WorkerRuntime:
         bot_store: Any,
         project_root: Path,
         state_dir: Path,
-        max_running: int = 4,
+        max_running: int = 100,
         max_depth: int = 1,
         default_verify: str = "",
     ) -> None:
@@ -706,6 +706,13 @@ class WorkerRuntime:
         return {"removed": removed, "kept": kept, "orphans": orphans}
 
     # ---------- 回合边界回报 ----------
+
+    def pending(self, bot_id: str) -> int:
+        """这个 bot 手上还有几条没送出去的 worker 回报。
+
+        叫醒空闲父 bot 前先用它问一句：有货才叫，别让空轮把会话刷满。
+        """
+        return self.store.pending_notices(bot_id)
 
     def notice_text(self, bot_id: str) -> str:
         """父 bot 下一个回合开始时调用：把没收到的回报拼成一段，并清账。"""

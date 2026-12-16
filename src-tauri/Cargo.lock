@@ -2144,7 +2144,7 @@ dependencies = [
 
 [[package]]
 name = "multibot"
-version = "0.6.6"
+version = "0.6.8"
 dependencies = [
  "serde",
  "serde_json",

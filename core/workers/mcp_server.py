@@ -85,8 +85,10 @@ def _spawn_tools() -> list[dict[str, Any]]:
                 "派一个 worker 去干一件具体的事。worker 不是 bot：bot 是界面上长期存在的角色，"
                 "worker 是你临时开的一次性执行进程，只做这一件事，做完就结束，不出现在 bot 列表里，"
                 "不保留记忆，也不能再派 worker；不要为干活去新建 bot。它会拿到一个独立的 git 工作树"
-                "（默认），改动与主目录隔离。派完立刻返回 id，用 worker_wait 等结果，"
-                "或用 worker_list/worker_output 看进度。可以一次派多个并行干。"
+                "（默认），改动与主目录隔离。派完立刻返回 id：**接着说完你要说的话就收尾**，"
+                "worker 收工会自己回到你下一轮（回报作为系统消息送到你眼前，界面上也能看到它挂着）。"
+                "只有「没有这个结果就没法往下走」时才用 worker_wait，并且 timeout 给 60 秒以内："
+                "它在原地等的时候你这一轮一直挂住，界面上会显示成「运行中」。可以一次派多个并行干。"
             ),
             "inputSchema": {
                 "type": "object",
@@ -155,12 +157,17 @@ COMMON_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "worker_wait",
-        "description": "等这些 worker 全部收工（最多 timeout 秒）。返回各自状态与结论；超时会标 timedOut。",
+        "description": (
+            "等这些 worker 全部收工（最多 timeout 秒）。返回各自状态与结论；超时会标 timedOut。"
+            "**能不等就别等**：等待期间你这一轮一直挂住、界面显示「运行中」，收工回报本来就会"
+            "自己回到你下一轮。确实要结果才能继续时再调，timeout 给 60 秒以内，超时就去干别的、"
+            "回头用 worker_status 查。"
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "ids": {"type": "array", "items": {"type": "string"}},
-                "timeout": {"type": "integer", "description": "秒，默认 120，上限 900"},
+                "timeout": {"type": "integer", "description": "秒，默认 60，上限 900"},
             },
             "required": ["ids"],
         },
@@ -284,7 +291,7 @@ def handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 ids = [ids]
             if not isinstance(ids, list) or not ids:
                 return _error("缺 ids：要等哪些 worker？")
-            timeout = int(args.get("timeout") or 120)
+            timeout = int(args.get("timeout") or 60)
             return _text(
                 _call(
                     "POST",

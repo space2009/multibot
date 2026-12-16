@@ -307,6 +307,116 @@ body::after {
 
 @keyframes botIn { from { transform: translateY(-6px) scale(.97); } to { transform: none; } }
 
+/* ---------------- worker 子行：挂在父 bot 行下面 ---------------- */
+
+/* 折叠箭头：有子行才出现，位置在「配置」按钮左边。 */
+.bot-fold {
+  width: 16px; height: 22px; flex: 0 0 16px; border: 0; border-radius: 5px;
+  background: transparent; color: var(--ink-3); cursor: pointer; padding: 0;
+  display: grid; place-items: center;
+  opacity: .55; transform: rotate(180deg);
+  transition: opacity 160ms var(--e-io), transform var(--d-base) var(--e-io), background-color 160ms var(--e-io);
+}
+.bot-fold:hover { opacity: 1; background: rgba(28, 26, 22, .07); }
+[data-theme="dark"] .bot-fold:hover { background: rgba(255, 255, 255, .09); }
+.bot-fold.folded { transform: none; }
+
+/* 折叠状态下有 worker 收工：父行右侧闪一下，不然子行是“悄悄消失”的。 */
+.bot-spark {
+  position: absolute; right: 4px; top: 50%; width: 5px; height: 5px; margin-top: -2.5px;
+  border-radius: 50%; background: var(--ok); pointer-events: none;
+  animation: sparkOut 2s var(--e-io) forwards;
+}
+@keyframes sparkOut {
+  0% { opacity: 0; transform: scale(.6); }
+  12% { opacity: 1; transform: scale(1); }
+  75% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+/* 一行一个 worker：左边一条竖线 + 拐角，落到父行头像中线，然后是不缩进的正文。 */
+.wrow {
+  position: relative; display: flex; align-items: center; gap: 6px;
+  height: 30px; padding: 0 8px 0 36px; border-radius: 8px;
+  cursor: default; color: var(--ink-2);
+  transition: background-color 150ms var(--e-io), opacity 200ms var(--e-io);
+}
+.wrow:hover { background: rgba(28, 26, 22, .035); }
+[data-theme="dark"] .wrow:hover { background: rgba(255, 255, 255, .04); }
+.wrow::before {
+  content: ""; position: absolute; left: 24px; top: 0; bottom: 0; width: 1px;
+  background: var(--line-2);
+}
+.wrow.last::before { display: none; }
+.wrow::after {
+  content: ""; position: absolute; left: 24px; top: 0; width: 10px; height: 15px;
+  border-left: 1px solid var(--line-2); border-bottom: 1px solid var(--line-2);
+  border-bottom-left-radius: 7px;
+}
+.wrow.wdone { opacity: .62; }
+.wrow.wdone:hover { opacity: 1; }
+
+.wdot {
+  width: 8px; height: 8px; flex: 0 0 8px; border-radius: 50%;
+  background: var(--ink-3); transition: background-color 200ms var(--e-io);
+}
+.wdot.running { background: var(--ok); animation: wPulse 1.9s var(--e-io) infinite; }
+.wdot.starting { background: transparent; box-shadow: inset 0 0 0 1.4px var(--accent); }
+.wdot.done { background: var(--ok); }
+.wdot.failed { background: var(--danger); }
+.wdot.stopped, .wdot.orphaned { background: var(--ink-3); }
+@keyframes wPulse {
+  0%, 100% { box-shadow: 0 0 0 0 var(--ok-soft); }
+  50% { box-shadow: 0 0 0 3.5px var(--ok-soft); }
+}
+
+.wname {
+  min-width: 0; flex: 1; border: 0; background: transparent; padding: 0;
+  font: inherit; font-size: 12.5px; color: var(--ink-2); text-align: left;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  cursor: pointer; border-radius: 4px;
+}
+.wname:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 2px; }
+.wrow.wdone .wname { color: var(--ink-3); }
+
+.wmeta {
+  flex: 0 0 auto; font-size: 10.5px; color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.wrow.wlive:hover .wmeta { opacity: 0; }
+.wstop {
+  position: absolute; right: 6px; top: 50%; margin-top: -11px;
+  width: 22px; height: 22px; border: 0; border-radius: 6px; padding: 0;
+  background: transparent; color: var(--ink-3); cursor: pointer;
+  display: grid; place-items: center; opacity: 0;
+  transition: opacity 150ms var(--e-io), background-color 150ms var(--e-io), color 150ms var(--e-io);
+}
+.wrow:hover .wstop { opacity: 1; }
+.wstop:hover { background: var(--danger-soft); color: var(--danger); }
+
+/* 点名字展开的那一截输出：只读、限高，别把侧栏撑开。 */
+.wout { padding: 0 8px 6px 36px; }
+.wout pre {
+  margin: 0; max-height: 132px; overflow: auto;
+  padding: 7px 8px; border-radius: 7px;
+  border: 1px solid var(--line-2); background: var(--surface);
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px; line-height: 1.5; color: var(--ink-2);
+  white-space: pre-wrap; word-break: break-word;
+}
+
+.wmore {
+  position: relative; height: 26px; padding-left: 36px;
+  display: flex; align-items: center;
+  font-size: 11px; color: var(--ink-3); cursor: pointer;
+}
+.wmore:hover { color: var(--ink-2); }
+.wmore::after {
+  content: ""; position: absolute; left: 24px; top: 0; width: 10px; height: 13px;
+  border-left: 1px solid var(--line-2); border-bottom: 1px solid var(--line-2);
+  border-bottom-left-radius: 7px;
+}
+
 .side-foot {
   flex: 0 0 auto;
   padding: 10px 12px 12px 16px;

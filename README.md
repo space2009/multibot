@@ -33,9 +33,12 @@ Bot 在对话里可以把一件具体的事派出去，让一个**临时会话**
   主目录里留标记，bot 自己改文件、`git add`、`git commit` 收尾，或者 `worker_merge_abort` 退回。
   给 `verify` 命令的话会在提交前跑一遍，跑不过自动回滚。
 - **深度一层**：worker 拿不到派活工具，后端也拒 `depth>=1` 的派活请求。
-- worker 收工不打断父会话：结论存着，父 bot 下一个回合开头随 prompt 注入一次；
-  急着要就 `worker_wait` 阻塞等。
-- 并行上限默认 4（`MULTIBOT_WORKERS_MAX`），满了直接拒并列出在跑的；
+- worker 收工**自己回到父 bot**：结论存成回报，3 秒轮询发现父 bot 空着就替它开一轮
+  （回报正文当这一轮的输入，前端画成系统话）；父 bot 正在跑就不打断，等它下一轮开头注入。
+  所以「派完就收尾」是正常姿势，`worker_wait` 只留给「没有这个结果没法往下走」的场合（默认 60 秒）。
+- **界面上看得见**：侧栏父 bot 行下面挂一排子行（状态点 + 名字 + 已跑多久，hover 出 ⏹），
+  点在名字上就地展开这一截输出；父行右侧的箭头可以收起。数据走 `/ai/workers/gui/*`（本机同源，不要 token）。
+- 并行上限默认 100（`MULTIBOT_WORKERS_MAX`，所有 bot 共享这一个名额池），满了直接拒并列出在跑的；
   后端重启时台账里还 `running` 的一律当孤儿，先杀进程树再落账。
 - `worker_prune` 清过期工作区（**分支保留**）：只删目录，改动还在分支上。
 
@@ -124,4 +127,7 @@ data/               运行时：state/ 配置与日志、home/ Bot 家目录、c
 | GET | `/ai/sessions?botId=` | 历史 |
 | POST | `/ai/sessions/clear` | 清空 |
 | GET/POST | `/ai/workers*` | worker 的派活 / 状态 / 输出 / 停 / 重派 / diff / merge / prune（要 `X-Worker-Token`） |
+| GET | `/ai/workers/gui/board` | 侧栏子行的清单：在跑的 + 刚收工（不收 token，本机前端用） |
+| GET | `/ai/workers/gui/{id}/tail?chars=` | 子行点开看的那一截正文 |
+| POST | `/ai/workers/gui/{id}/halt` | 子行上那个 ⏹ |
 | GET | `/healthz` | 存活 + Bot 数 |

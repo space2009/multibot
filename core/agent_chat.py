@@ -128,6 +128,8 @@ WORKER_BRIEF = """\
   收工或被杀就没了，不出现在 bot 列表里，也不能再派 worker。
 - 要动手干活（改文件、跑长任务、几件互不相干的事并行）就用 worker_* 工具派 worker；
   不要新建 bot、不要让用户自己去加 bot 或开窗口代劳。
+- 派完就收尾：worker 收工会自己回到你下一轮，回报已经在你眼前。别用 worker_wait 原地等，
+  那会把这一轮挂住、界面上你就一直是「运行中」；真要结果才能往下走，timeout 给 60 秒以内。
 - 对用户说话时说「我派的 worker（worker-xxxxxxxx）」，不要说成「新 bot / 我建了个 bot」。
 - bot 之间是长期分工（互相 @ 交接）；worker 是这一次的临时工，两者不要混着说。
 """
@@ -1623,8 +1625,9 @@ class AgentChatService:
                     "role": "user",
                     "text": text,
                     "at": datetime.now().isoformat(timespec="seconds"),
-                    # 系统代发的开场要标出来，前端才能画成系统话而不是「我」的气泡。
-                    **({"synthetic": True} if origin == "kickoff" else {}),
+                    # 系统代发的句子要标出来，前端才能画成系统话而不是「我」的气泡：
+                    # kickoff 是新建 Bot 的开场，worker 是收工回报叫醒的那一轮。
+                    **({"synthetic": True} if origin in ("kickoff", "worker") else {}),
                     **(
                         {
                             "attachments": [
