@@ -88,6 +88,32 @@ INSTALL_RECIPES: dict[str, dict[str, Any]] = {
             }
         ],
     },
+    "dsh": {
+        "name": "DeepSeek Harness",
+        "bin": ["dsh"],
+        "methods": [
+            {
+                "id": "npm",
+                "label": "npm 全局安装",
+                "kind": "npm",
+                "package": "@deepseek-ai/dsh",
+                "args": [],
+            }
+        ],
+    },
+    "qwen": {
+        "name": "Qwen Code",
+        "bin": ["qwen"],
+        "methods": [
+            {
+                "id": "npm",
+                "label": "npm 全局安装",
+                "kind": "npm",
+                "package": "@qwen-code/qwen-code",
+                "args": [],
+            }
+        ],
+    },
     "codebuddy": {
         "name": "CodeBuddy",
         "bin": ["codebuddy"],

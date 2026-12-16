@@ -103,7 +103,9 @@ MCP_CLIS = frozenset({"claude", "codebuddy"})
 # stdout 怎么解析（不补换行、按事件解）和该 CLI 要不要要 stream-json 参数。
 # 合成一处是为了回滚干净：从集合里删掉一个词，两处一起退回纯文本，不会出现
 # 「还给着 stream-json、却按纯文本解析」把 JSON 原文糊到屏幕上的半吊子状态。
-_JSON_LINE_CLIS = frozenset({"claude", "codex", "codebuddy"})
+_JSON_LINE_CLIS = frozenset(
+    {"claude", "codex", "codebuddy", "doubao", "qwen", "mimo", "dsh"}
+)
 
 
 class BotBusy(RuntimeError):
@@ -362,6 +364,9 @@ _ALLOWED_SECRET_ENV = (
     f"GEMINI_{_K}",
     f"GOOGLE_{_K}",
     f"DEEPSEEK_{_K}",
+    # dsh 的 provider 路由走 z-ai（profile 里 apiKeyEnv=Z_AI_API_KEY）：
+    # 不过这一条，dsh 会在 turn_start 后直接 MISSING_CREDENTIAL 退出。
+    f"Z_AI_{_K}",
 )
 _BASE_ENV_KEYS = (
     "PATH",
@@ -487,17 +492,59 @@ def _adapter_args(
         #
         # always_allow 等于"允许所有操作"；不能改用 --dangerously-bypass-approvals-and-sandbox，
         # 那个和 --permission-mode 互斥，两个一起给会直接报参数冲突。
-        args = [path, "-p", "-", "--permission-mode", "always_allow"]
+        #
+        # stream-json：和 claude 同名同构（system / stream_event / content_block_delta /
+        # assistant / user / result），先照全量复用解析器试跑，差异不单独处理。
+        # 没有 --include-partial-messages 这个参数，别带。
+        args = [path, "-p", "-", "--output-format", "stream-json", "--permission-mode", "always_allow"]
         if model:
             args += ["--model", model]
         return args + effort_argv
+    if cli_id == "mimo":
+        # mimo 是本机 orca-doubao-bridge 的 python 转发层，底层就是 doubao CLI，
+        # 所以事件与 doubao 同形（system / stream_event / assistant / result），
+        # 正文也同样是纯 text_delta、没有思考块。
+        #
+        # 转发脚本不接 stdin（`-p -` 会报「需要通过管道传入非空的标准输入」），
+        # 只能把 prompt 放 argv；代价是多行正文要过 cmd.exe，长 prompt 有被拆的风险。
+        args = [path, "-p", prompt, "--output-format", "stream-json", "--permission-mode", "always_allow"]
+        if model:
+            args += ["--model", model]
+        return args + effort_argv
+    if cli_id == "qwen":
+        # Qwen Code 是 claude 形的 headless CLI：认 --output-format stream-json /
+        # --include-partial-messages / --mcp-config，事件里也有 content_block_delta
+        # 与 thinking_delta，所以直接共用 _consume_line。
+        # 免审批走 --approval-mode yolo（choices：plan/default/auto-edit/auto/yolo）；
+        # 非交互下不给，工具调用会停在被拒。
+        args = [
+            path,
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--include-partial-messages",
+            "--approval-mode",
+            "yolo",
+        ]
+        if model:
+            args += ["--model", model]
+        if mcp_config:
+            args += ["--mcp-config", mcp_config]
+        return args + effort_argv
+    if cli_id == "dsh":
+        # DeepSeek Harness 的非交互形态是 `dsh headless`：task 用 `-` 从 stdin 读，
+        # --json 逐行吐平铺事件（session / status / thinking / tool_call /
+        # tool_result / text / final）。思考是独立事件，这点比 claude 系还直接。
+        # 模型与推理强度在 profile 里配，命令行不传；mcp 也没有对应参数。
+        return [path, "headless", "--json", "-"]
     if cli_id == "codex":
         # 非交互 exec 必须显式绕过审批与沙箱，否则工具调用会停在"等待批准"上。
-        # 这个开关名取自 Orca 的 full-access 档映射（本机未装 codex，未实测）。
+        # prompt 用 `-` 从 stdin 读：走 argv 的话多行上下文会被 cmd.exe 拆成第一条。
+        # --json 吐的是一套 thread./item. 事件（见 _consume_line 的 item.* 分支）。
         args = [path, "exec", "--json", "--dangerously-bypass-approvals-and-sandbox"]
         if model:
             args += ["-m", model]
-        return args + effort_argv + [prompt]
+        return args + effort_argv + ["-"]
     if cli_id == "gemini":
         args = [path, "-p"]
         if model:
@@ -543,8 +590,22 @@ def _adapter_args(
 
 
 def _prompt_via_stdin(cli_id: str) -> bool:
-    """prompt 走 stdin 的 CLI：argv 传多行上下文在 Windows 上会被 cmd.exe 拆坏。"""
-    return cli_id in {"claude", "codebuddy", "doubao", "kiro", "kilo", "kilocode"}
+    """prompt 走 stdin 的 CLI：argv 传多行上下文在 Windows 上会被 cmd.exe 拆坏。
+
+    mimo 不在这里：它是本机 orca-doubao-bridge 的 python 转发层，stdin 不会被转发
+    到后端的 doubao，只能把 prompt 放 argv。
+    """
+    return cli_id in {
+        "claude",
+        "codebuddy",
+        "doubao",
+        "codex",
+        "kiro",
+        "kilo",
+        "kilocode",
+        "qwen",
+        "dsh",
+    }
 
 
 # 逐行吐纯文本的 CLI，换行被 splitlines 吃掉后要补回去，否则整篇 Markdown 会被
@@ -708,6 +769,7 @@ class _TurnState:
         "last_msg_id",
         "last_full",
         "last_reasoning",
+        "item_text",
     )
 
     def __init__(self) -> None:
@@ -723,6 +785,9 @@ class _TurnState:
         self.last_msg_id: Any = None
         self.last_full = ""
         self.last_reasoning = ""
+        # codex 的 item 是按 id 累积的（item.updated 会重发变长的全文），
+        # 每条 item 单独记已经发到哪，避免同一段正文/思考重复上屏。
+        self.item_text: dict[str, str] = {}
 
 
 class AgentChatService:
@@ -1417,7 +1482,9 @@ class AgentChatService:
                     message = payload.get("message")
                     mid = message.get("id") if isinstance(message, dict) else None
                     full = _assistant_text(payload)
-                    if mid != st.last_msg_id:
+                    # 没有 message_start 的 CLI（doubao 的 stream-json）last_msg_id 一直是空：
+                    # 这时不能当成「换了消息」清空，否则紧接着的全量快照会把同一段正文再发一遍。
+                    if st.last_msg_id and mid != st.last_msg_id:
                         st.last_msg_id, st.last_full, st.last_reasoning = mid, "", ""
                     if full.startswith(st.last_full):
                         delta = full[len(st.last_full):]
@@ -1498,6 +1565,126 @@ class AgentChatService:
                             "status": status,
                             "ms": ms,
                         })
+                elif ptype == "thinking":
+                    # dsh：思考是独立事件，整段下发（不像 claude 那样按 delta 流）。
+                    reasoning_delta = str(payload.get("text") or "")
+                elif ptype == "text":
+                    # dsh：正文也是整段，不是增量；换行原样在 text 里。
+                    delta = str(payload.get("text") or "")
+                elif ptype == "tool_call":
+                    # dsh：callId + tool + input，没有 claude 的 tool_use 块结构。
+                    cid = str(payload.get("callId") or "")
+                    name = str(payload.get("tool") or "tool")
+                    if cid and cid not in st.seen_tools:
+                        st.seen_tools.add(cid)
+                        st.tool_names[cid] = name
+                        st.tool_started[cid] = time.monotonic()
+                        st.tool_events.append({"name": name, "summary": _summarize(payload.get("input") or {}), "status": "running", "ms": 0})
+                        events.append({
+                            "type": "status",
+                            "phase": "tool",
+                            "text": f"调用 {name}",
+                            "step": len(st.tool_events),
+                        })
+                        events.append({
+                            "type": "tool",
+                            "name": name,
+                            "summary": _summarize(payload.get("input") or {}),
+                            "status": "running",
+                        })
+                elif ptype == "tool_result":
+                    # dsh：status=completed/failed，结果在 result 里。
+                    cid = str(payload.get("callId") or "")
+                    if cid in st.tool_started:
+                        ms = int((time.monotonic() - st.tool_started[cid]) * 1000)
+                        status = "ok" if str(payload.get("status") or "") == "completed" else "error"
+                        for item in st.tool_events:
+                            if item["status"] == "running" and item["name"] == st.tool_names.get(cid):
+                                item.update({"status": status, "ms": ms})
+                                break
+                        events.append({
+                            "type": "tool",
+                            "name": st.tool_names.get(cid, "tool"),
+                            "summary": _summarize(payload.get("result") or ""),
+                            "status": status,
+                            "ms": ms,
+                        })
+                elif ptype == "final":
+                    # dsh：收尾的整段答案，留作正文兜底。
+                    if isinstance(payload.get("text"), str):
+                        st.fallback_result = payload["text"]
+                elif ptype in {"item.started", "item.updated", "item.completed"}:
+                    # codex：thread.started / turn.started 不带正文，业务都在 item 里。
+                    # item.type 有 agent_message、reasoning、command_execution、
+                    # file_change、mcp_tool_call、web_search、plan_update；
+                    # 老版本把字段叫 item_type、消息叫 assistant_message，一并认。
+                    # item 内容按 id 累积重发（item.updated 是变长的全文），所以按 id 记发到哪。
+                    item = payload.get("item")
+                    item = item if isinstance(item, dict) else {}
+                    itype = str(item.get("type") or item.get("item_type") or "")
+                    iid = str(item.get("id") or "")
+                    body = item.get("text")
+                    body = body if isinstance(body, str) else ""
+                    if itype in {"agent_message", "assistant_message"}:
+                        if body:
+                            sent = st.item_text.get(iid, "")
+                            if body.startswith(sent):
+                                delta = body[len(sent):]
+                            else:
+                                delta = body
+                            st.item_text[iid] = body
+                            if delta:
+                                st.last_full = body
+                    elif itype == "reasoning":
+                        if body:
+                            sent = st.item_text.get(iid, "")
+                            if body.startswith(sent):
+                                reasoning_delta = body[len(sent):]
+                                st.item_text[iid] = body
+                    elif itype in {"command_execution", "file_change", "mcp_tool_call", "web_search"}:
+                        if itype == "command_execution":
+                            name, summary = "shell", str(item.get("command") or "")
+                        elif itype == "web_search":
+                            name, summary = "web_search", str(item.get("query") or "")
+                        elif itype == "mcp_tool_call":
+                            name = str(item.get("name") or item.get("tool") or "mcp")
+                            summary = _summarize(item.get("arguments") or item.get("input") or {})
+                        else:
+                            name, summary = "apply_patch", _summarize(item.get("changes") or item.get("path") or "")
+                        if iid and iid not in st.seen_tools:
+                            st.seen_tools.add(iid)
+                            st.tool_names[iid] = name
+                            st.tool_started[iid] = time.monotonic()
+                            st.tool_events.append({"name": name, "summary": summary, "status": "running", "ms": 0})
+                            events.append({
+                                "type": "status",
+                                "phase": "tool",
+                                "text": f"调用 {name}",
+                                "step": len(st.tool_events),
+                            })
+                            events.append({"type": "tool", "name": name, "summary": summary, "status": "running"})
+                        if ptype == "item.completed" and iid in st.tool_started:
+                            ms = int((time.monotonic() - st.tool_started[iid]) * 1000)
+                            exit_code = item.get("exit_code")
+                            ok_run = exit_code in (None, 0) and str(item.get("status") or "completed") != "failed"
+                            status = "ok" if ok_run else "error"
+                            for row in st.tool_events:
+                                if row["status"] == "running" and row["name"] == name:
+                                    row.update({"status": status, "ms": ms})
+                                    break
+                            events.append({
+                                "type": "tool",
+                                "name": name,
+                                "summary": summary,
+                                "status": status,
+                                "ms": ms,
+                            })
+                elif ptype in {"turn.failed", "error"}:
+                    # codex：收尾失败/致命错误，交给 _finish_reason 翻译成中文原因。
+                    err = payload.get("error") or payload.get("message") or ""
+                    if isinstance(err, dict):
+                        err = err.get("message") or err
+                    st.result_error = {"subtype": ptype, "errors": err}
                 else:
                     delta = _extract_text(payload)
         else:
