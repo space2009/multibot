@@ -23,6 +23,14 @@
       "summary": "本地克隆音色并命名保存，之后用选定音色给短视频配音；默认按原声/字幕时间轴逐句对齐，转写默认 SenseVoiceSmall（funasr），模型和 Python 环境都在本机全盘自找，没装则自动退到 faster-whisper，支持批量。",
       "url": "voiceclone-0.1.2.zip",
       "sha256": "3d2b1f6fd22274dc15c37ea15c62f0b24374d1f87a95fcdb35228edb84d36cc8"
+    },
+    {
+      "id": "framekit",
+      "name": "网页出片",
+      "version": "0.1.0",
+      "summary": "把网页按精确时刻截帧成片：页面写 window.film.frame(t)，无头 Chromium 定位渲染、ffmpeg 编码，同一时刻永远同一张图；也能纯 ffmpeg 拼素材、烧字幕、混音轨，或用 edit.json 摆位合成。",
+      "url": "framekit-0.1.0.zip",
+      "sha256": "06a5430c00d863510695a0af78c02aa69945cf93cf040e089072c144fdb7bcec"
     }
   ]
 }
