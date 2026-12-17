@@ -19,10 +19,10 @@
     {
       "id": "voiceclone",
       "name": "声音克隆配音",
-      "version": "0.1.1",
-      "summary": "本地克隆音色并命名保存，之后用选定音色给短视频配音；默认按原声/字幕时间轴逐句对齐，ASR 质量优先选高规格本地模型，支持批量。",
-      "url": "voiceclone-0.1.1.zip",
-      "sha256": "0d393afc6d63c2b429bb828b086fbd3ff0d7e80c9c46803b6edc23392228be8e"
+      "version": "0.1.2",
+      "summary": "本地克隆音色并命名保存，之后用选定音色给短视频配音；默认按原声/字幕时间轴逐句对齐，转写默认 SenseVoiceSmall（funasr），模型和 Python 环境都在本机全盘自找，没装则自动退到 faster-whisper，支持批量。",
+      "url": "voiceclone-0.1.2.zip",
+      "sha256": "3d2b1f6fd22274dc15c37ea15c62f0b24374d1f87a95fcdb35228edb84d36cc8"
     }
   ]
 }
