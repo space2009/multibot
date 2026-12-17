@@ -3,10 +3,10 @@
     {
       "id": "live-clip",
       "name": "直播切片",
-      "version": "0.2.0",
-      "summary": "把一场直播录像切成竖屏带货短视频：本地转写、挑片段、烧字幕出片带封面；也能常驻盯 OBS 录像目录，录完自动转写待挑。",
-      "url": "live-clip-0.2.0.zip",
-      "sha256": "a7f3e78b172f85673c1ba839090813a67a9ee9f5d2891b60b0da8fb6a3c37e19"
+      "version": "0.2.1",
+      "summary": "把一场直播录像切成竖屏带货短视频：本地转写（默认 SenseVoiceSmall，模型和 Python 环境都在本机全盘自找）、挑片段、烧字幕出片带封面；也能常驻盯 OBS 录像目录，录完自动转写待挑。",
+      "url": "live-clip-0.2.1.zip",
+      "sha256": "231e523d563d83bde5339bcbaeb65de137e86a2c52fdde982fd40e78ed442c1b"
     },
     {
       "id": "ecomcut",
