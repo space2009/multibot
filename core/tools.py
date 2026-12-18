@@ -1,0 +1,667 @@
+# -*- coding: utf-8 -*-
+"""bot / worker 的工具面：一份定义，一个入口。
+
+为什么不再走 MCP：MCP 要 CLI 自己支持并被我们注入配置，实际只接得上 claude 和
+codebuddy 两家；codex、doubao、qwen、dsh、mimo 全都拿不到工具 —— 同一个功能，
+一半 bot 看得见，一半 bot 看不见，而看不见的那一半没有任何提示，只是静静地
+不能派活、不能回消息。
+
+现在收成一条本机命令：``multibot <子命令>``。身份不从参数来，只从环境来
+（每轮由 ``AgentChatService._env_for`` 注入，任何 CLI 子进程都继承）：
+
+    MULTIBOT_WORKER_API / TOKEN / BOT / CHAT / DEPTH
+
+所以能跑 shell 的 CLI 就一定能用工具，新接一家 CLI 零改动。
+
+这个进程不持有状态：所有动作都打到后端 ``/ai/workers`` / ``/ai/messages``，
+台账只有一份，GUI 看到的和 bot 看到的是同一份。
+
+工具清单只在 ``SPECS`` 里写一遍，命令行的参数表、``multibot help``、写进提示词
+的那段、以及按 depth 收权的规则，全部由它生成 —— 不再有第二份可以漂。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from typing import Any, Callable
+
+PROG = "multibot"
+
+_TIMEOUT_DEFAULT = 30.0
+
+
+class ToolError(RuntimeError):
+    """给模型看的一句话错误：不抛栈，只回原因。"""
+
+
+# ---------- 身份：只从环境来 ----------
+
+
+def _env(name: str) -> str:
+    return os.environ.get(name, "").strip()
+
+
+def api_base() -> str:
+    return _env("MULTIBOT_WORKER_API").rstrip("/")
+
+
+def token() -> str:
+    return _env("MULTIBOT_WORKER_TOKEN")
+
+
+def caller_bot() -> str:
+    return _env("MULTIBOT_WORKER_BOT")
+
+
+def caller_chat() -> str:
+    return _env("MULTIBOT_WORKER_CHAT")
+
+
+def depth() -> int:
+    try:
+        return int(_env("MULTIBOT_WORKER_DEPTH") or 0)
+    except ValueError:
+        return 0
+
+
+def self_worker() -> str:
+    """worker 自己的 id。
+
+    worker 拿的是合成 bot id（``<父bot>~<workerId>``），它自己没有 id 这个概念，
+    所以从环境里那个合成 id 的后半段取。
+    """
+    me = caller_bot()
+    if "~" in me:
+        return me.rsplit("~", 1)[-1].strip()
+    return _env("MULTIBOT_WORKER_ID")
+
+
+# ---------- 后端调用 ----------
+
+
+def _call(
+    method: str, path: str, payload: dict[str, Any] | None = None, *, timeout: float = _TIMEOUT_DEFAULT
+) -> Any:
+    api, tok = api_base(), token()
+    if not api or not tok:
+        raise ToolError(
+            "没有连上后端（缺 MULTIBOT_WORKER_API / MULTIBOT_WORKER_TOKEN）—— 我是被单独跑起来的，不在某轮对话里"
+        )
+    data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(f"{api}{path}", data=data, method=method)
+    request.add_header("X-Worker-Token", tok)
+    # 谁在调：后端按这个把 worker 列表收成「你自己的」。
+    request.add_header("X-Worker-Bot", caller_bot())
+    request.add_header("X-Worker-Depth", str(depth()))
+    request.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            detail = json.loads(body)
+        except ValueError:
+            detail = {"reason": body[:400]}
+        raise ToolError(
+            f"{detail.get('code') or 'http_' + str(exc.code)}：{detail.get('reason') or detail}"
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise ToolError(f"连不上后端（{api}）：{exc.reason}") from exc
+    try:
+        return json.loads(body)
+    except ValueError:
+        return {"raw": body[:2000]}
+
+
+def _row(result: Any, key: str = "worker") -> dict[str, Any]:
+    if isinstance(result, dict) and isinstance(result.get(key), dict):
+        return result[key]
+    return {}
+
+
+def _line(*parts: Any) -> str:
+    return "  ".join(str(p) for p in parts if str(p or "").strip())
+
+
+# ---------- 各子命令 ----------
+
+
+def _do_spawn(ns: argparse.Namespace) -> str:
+    payload = {
+        "parentBotId": caller_bot(),
+        "parentChatId": caller_chat(),
+        "depth": depth(),
+        "prompt": ns.prompt or "",
+        "label": ns.label or "",
+        "cli": ns.cli or "",
+        "model": ns.model or "",
+        "isolation": ns.isolation or "worktree",
+        "repo": ns.repo or "",
+    }
+    row = _row(_call("POST", "/ai/workers/spawn", payload))
+    wid = str(row.get("id") or "")
+    label = str(row.get("label") or "")
+    return _line(f"ok {wid}" if wid else "ok", f"（{label}）" if label else "",
+                 "已派出，接着说你的事就收尾；它收工会自己回到你下一轮。")
+
+
+def _do_respawn(ns: argparse.Namespace) -> str:
+    row = _row(_call("POST", f"/ai/workers/{ns.id}/respawn", {"depth": depth()}))
+    return _line(f"ok {row.get('id') or ns.id}", "旧的那个已停，新的一样的活")
+
+
+def _do_answer(ns: argparse.Namespace) -> str:
+    result = _call(
+        "POST",
+        f"/ai/workers/{ns.id}/asks/{ns.ask}/answer",
+        {"answer": ns.answer or ""},
+    )
+    if isinstance(result, dict) and result.get("ok") is False:
+        return _line(f"未生效 {result.get('status') or ''}", result.get("hint") or "")
+    return f"ok 已答 {ns.ask}，{ns.id} 接着干了"
+
+
+def _do_send(ns: argparse.Namespace) -> str:
+    to_ref = str(ns.to or "").strip()
+    body = str(ns.body or "")
+    if not to_ref or not body.strip():
+        raise ToolError("要给谁发、发什么？--to 和 --body 都要有")
+    result = _call(
+        "POST",
+        "/ai/messages/send",
+        {
+            "fromBotId": caller_bot(),
+            "toBotId": to_ref,
+            "type": ns.type or "handoff",
+            "subject": ns.subject or "",
+            "body": body,
+            "threadId": ns.thread or "",
+        },
+    )
+    row = _row(result, "message")
+    return _line(f"ok {row.get('id') or ''}", f"→ {result.get('to') or to_ref}" if isinstance(result, dict) else "")
+
+
+def _do_reply(ns: argparse.Namespace) -> str:
+    body = str(ns.body or "")
+    if not body.strip():
+        raise ToolError("回什么？--body 是空的")
+    result = _call("POST", f"/ai/messages/{ns.msg}/reply", {"fromBotId": caller_bot(), "body": body})
+    row = _row(result, "message")
+    return _line(f"ok {row.get('id') or ''}", f"回了 {ns.msg}")
+
+
+def _do_inbox(ns: argparse.Namespace) -> str:
+    me = caller_bot()
+    if not me:
+        raise ToolError("认不出自己是谁（缺 MULTIBOT_WORKER_BOT）")
+    result = _call("GET", f"/ai/messages/inbox?botId={me}")
+    rows = (result or {}).get("messages") if isinstance(result, dict) else None
+    if not rows:
+        return "没有未读消息。"
+    lines = []
+    for row in rows:
+        head = _line(
+            str(row.get("id") or ""),
+            f"来自 {row.get('from_name') or row.get('from_bot') or ''}",
+            f"[{row.get('type') or ''}]",
+            str(row.get("subject") or ""),
+        )
+        lines.append(head)
+        body = str(row.get("body") or "").strip()
+        if body:
+            lines.append("  " + body.replace("\n", "\n  "))
+    return "\n".join(lines)
+
+
+def _worker_lines(rows: list[dict[str, Any]]) -> str:
+    if not rows:
+        return "没有 worker。"
+    out = []
+    for row in rows:
+        out.append(
+            _line(
+                str(row.get("id") or ""),
+                f"[{row.get('state') or ''}]",
+                str(row.get("label") or ""),
+                f"({row.get('cli_id') or ''})" if row.get("cli_id") else "",
+            )
+        )
+    return "\n".join(out)
+
+
+def _do_list(ns: argparse.Namespace) -> str:
+    query = ""
+    states = [s for s in (ns.states or []) if str(s).strip()]
+    if states:
+        query = "?states=" + ",".join(states)
+    result = _call("GET", f"/ai/workers{query}")
+    return _worker_lines(list((result or {}).get("workers") or []))
+
+
+def _do_status(ns: argparse.Namespace) -> str:
+    row = _row(_call("GET", f"/ai/workers/{ns.id}"))
+    parts = [
+        _line(str(row.get("id") or ns.id), f"[{row.get('state') or ''}]", str(row.get("label") or "")),
+        f"任务：{str(row.get('prompt') or '')[:400]}",
+    ]
+    for key, title in (("reason", "原因"), ("excerpt", "结论")):
+        value = str(row.get(key) or "").strip()
+        if value:
+            parts.append(f"{title}：{value}")
+    return "\n".join(parts)
+
+
+def _do_output(ns: argparse.Namespace) -> str:
+    result = _call("GET", f"/ai/workers/{ns.id}/output?tail={int(ns.tail or 6000)}", timeout=60)
+    if not isinstance(result, dict):
+        return str(result)
+    text = str(result.get("assistant") or result.get("text") or "").strip()
+    tools = result.get("tools") or []
+    lines = [f"== {ns.id} 输出 =="]
+    if text:
+        lines.append(text)
+    if tools:
+        lines.append("-- 工具调用 --")
+        for item in tools[:40]:
+            if isinstance(item, dict):
+                lines.append(_line(str(item.get("name") or ""), str(item.get("summary") or "")))
+            else:
+                lines.append(str(item))
+    return "\n".join(lines) if len(lines) > 1 else "（还没有输出）"
+
+
+def _do_wait(ns: argparse.Namespace) -> str:
+    ids = [str(i) for i in (ns.ids or []) if str(i).strip()]
+    if not ids:
+        raise ToolError("要等哪些 worker？给 id")
+    timeout = int(ns.timeout or 60)
+    result = _call(
+        "POST",
+        "/ai/workers/wait",
+        {"ids": ids, "timeout": timeout},
+        timeout=min(timeout, 900) + 30,
+    )
+    if not isinstance(result, dict):
+        return str(result)
+    lines = ["超时，还没全部收工" if result.get("timedOut") else "全部收工"]
+    for row in result.get("workers") or []:
+        if isinstance(row, dict):
+            lines.append(
+                _line(str(row.get("id") or ""), f"[{row.get('state') or ''}]", str(row.get("excerpt") or ""))
+            )
+    return "\n".join(lines)
+
+
+def _do_stop(ns: argparse.Namespace) -> str:
+    _call("POST", f"/ai/workers/{ns.id}/stop", {"reason": ns.reason or ""})
+    return f"ok 已停 {ns.id}"
+
+
+def _do_diff(ns: argparse.Namespace) -> str:
+    result = _call("GET", f"/ai/workers/{ns.id}/diff", timeout=120)
+    if not isinstance(result, dict):
+        return str(result)
+    files = result.get("files") or []
+    lines = [f"== {ns.id} 改动（分支 {result.get('branch') or '-'}）=="]
+    if files:
+        lines.extend(f"  {name}" for name in files)
+    else:
+        lines.append("  （没改文件）")
+    patch = str(result.get("patch") or "").strip()
+    if patch:
+        lines.append(patch)
+    pending = result.get("pending") or []
+    if pending:
+        lines.append("未提交/未跟踪：" + "、".join(str(p) for p in pending))
+    return "\n".join(lines)
+
+
+def _do_merge(ns: argparse.Namespace) -> str:
+    result = _call(
+        "POST",
+        f"/ai/workers/{ns.id}/merge",
+        {"verify": ns.verify or "", "commit": bool(ns.commit)},
+        timeout=960,
+    )
+    if not isinstance(result, dict):
+        return str(result)
+    state = str(result.get("state") or "")
+    if state == "conflict":
+        conflicts = result.get("conflicts") or []
+        lines = [f"冲突：{ns.id} 没合上，主工作区里留着冲突标记，自己改完 git add + commit"]
+        for item in conflicts:
+            lines.append(str(item)[:2000] if not isinstance(item, str) else item[:2000])
+        return "\n".join(lines)
+    return _line(f"ok {state or 'merged'}", str(result.get("commit") or result.get("detail") or ""))
+
+
+def _do_merge_abort(ns: argparse.Namespace) -> str:
+    _call("POST", f"/ai/workers/{ns.id}/merge-abort", {})
+    return f"ok 已放弃合并 {ns.id}，退回合并前"
+
+
+def _do_prune(ns: argparse.Namespace) -> str:
+    result = _call("POST", "/ai/workers/prune", {"hours": float(ns.hours if ns.hours is not None else 24)}, timeout=120)
+    removed = result.get("removed") if isinstance(result, dict) else None
+    kept = result.get("kept") if isinstance(result, dict) else None
+    return _line("ok", f"清掉 {len(removed or [])} 个" if removed is not None else "",
+                 f"留下 {len(kept or [])} 个" if kept is not None else "")
+
+
+def _do_note(ns: argparse.Namespace) -> str:
+    wid = self_worker()
+    if not wid:
+        raise ToolError("认不出自己是哪个 worker（缺 MULTIBOT_WORKER_BOT）")
+    _call("POST", f"/ai/workers/{wid}/note", {"text": ns.text or ""})
+    return "ok 已记下，你继续干"
+
+
+def _do_ask(ns: argparse.Namespace) -> str:
+    wid = self_worker()
+    if not wid:
+        raise ToolError("认不出自己是哪个 worker（缺 MULTIBOT_WORKER_BOT）")
+    timeout = int(ns.timeout if ns.timeout is not None else 600)
+    timeout = max(5, min(timeout, 1800))
+    result = _call(
+        "POST",
+        f"/ai/workers/{wid}/ask",
+        {
+            "question": ns.question or "",
+            "options": [str(o) for o in (ns.option or [])][:6],
+            "timeout": timeout,
+        },
+        # 后端那头阻塞等，HTTP 超时必须比它大，否则客户端先断。
+        timeout=timeout + 30,
+    )
+    if not isinstance(result, dict):
+        return str(result)
+    status = str(result.get("status") or "")
+    if status == "answered":
+        return f"答：{result.get('answer') or ''}"
+    if status == "timeout":
+        return "没等到回答。按最稳妥的做法继续，并在结论里写明你按什么处理的。"
+    return json.dumps(result, ensure_ascii=False)[:2000]
+
+
+# ---------- 定义表：唯一的真相 ----------
+
+# scope: bot = 只有 bot（depth 0）；worker = 只有 worker（depth>=1）
+SPECS: list[dict[str, Any]] = [
+    {
+        "name": "spawn",
+        "scope": "bot",
+        "usage": 'spawn --prompt "<这一件事>" [--label 短标签] [--cli 名字] [--model 名字] [--isolation worktree|none] [--repo 路径]',
+        "summary": "派一个 worker 去干一件具体的事",
+        "args": [
+            ("--prompt", {"required": True, "help": "这一件事，写清交付物和验收标准"}),
+            ("--label", {"help": "短标签，方便在列表里认出来"}),
+            ("--cli", {"help": "用哪个 CLI 跑（默认跟父 bot 一样）"}),
+            ("--model", {"help": "模型名，可空"}),
+            ("--isolation", {"choices": ["worktree", "none"], "default": "worktree",
+                             "help": "worktree=独立工作树+分支（默认）；none=直接用父 bot 的工作目录"}),
+            ("--repo", {"help": "要改的仓库路径（默认当前项目根）"}),
+        ],
+        "run": _do_spawn,
+    },
+    {
+        "name": "respawn",
+        "scope": "bot",
+        "usage": "respawn --id <worker>",
+        "summary": "把一个 worker 的任务原样重派一个新的（先停掉旧的）",
+        "args": [("--id", {"required": True, "help": "哪个 worker"})],
+        "run": _do_respawn,
+    },
+    {
+        "name": "answer",
+        "scope": "bot",
+        "usage": 'answer --id <worker> --ask <ask-xxxx> --answer "<答复>"',
+        "summary": "回答某个 worker 中途的提问",
+        "args": [
+            ("--id", {"required": True, "help": "哪个 worker"}),
+            ("--ask", {"required": True, "help": "哪个问题（提问里写着 ask-xxxxxxxx）"}),
+            ("--answer", {"required": True, "help": "你的答复，一句「按 A 方案办」也算"}),
+        ],
+        "run": _do_answer,
+    },
+    {
+        "name": "send",
+        "scope": "bot",
+        "usage": 'send --to <名字或id> --body "<正文>" [--type handoff|question|status] [--subject 标题]',
+        "summary": "给另一个 bot 留一条消息（不打断它，它下一个回合看到）",
+        "args": [
+            ("--to", {"required": True, "help": "对方 bot 的名字或 id"}),
+            ("--body", {"required": True, "help": "正文：要他做什么、背景、验收标准"}),
+            ("--type", {"choices": ["handoff", "question", "status"], "default": "handoff",
+                        "help": "默认 handoff"}),
+            ("--subject", {"help": "一句话标题"}),
+            ("--thread", {"help": "接着哪条线（t-xxxxxxxx）；开新的留空"}),
+        ],
+        "run": _do_send,
+    },
+    {
+        "name": "reply",
+        "scope": "bot",
+        "usage": 'reply --msg <m-xxxxxxxx> --body "<要说什么>"',
+        "summary": "回一条别的 bot 发给你的消息（已接手 / 改范围 / 卡住 / 做完）",
+        "args": [
+            ("--msg", {"required": True, "help": "回哪条消息（m-xxxxxxxx）"}),
+            ("--body", {"required": True, "help": "要说什么"}),
+        ],
+        "run": _do_reply,
+    },
+    {
+        "name": "inbox",
+        "scope": "bot",
+        "usage": "inbox",
+        "summary": "看还有没有别的 bot 留给你、你还没看的消息",
+        "args": [],
+        "run": _do_inbox,
+    },
+    {
+        "name": "note",
+        "scope": "worker",
+        "usage": 'note --text "<一句话>"',
+        "summary": "报一句进展给派你活的 bot（说完立刻继续干，不等回应）",
+        "args": [("--text", {"required": True, "help": "一句话，说清进展或变化"})],
+        "run": _do_note,
+    },
+    {
+        "name": "ask",
+        "scope": "worker",
+        "usage": 'ask --question "<要问什么>" [--option 候选做法 ...] [--timeout 600]',
+        "summary": "停下来问派你活的 bot 一个问题，并原地等回答",
+        "args": [
+            ("--question", {"required": True, "help": "要问什么，说清背景和你倾向哪个"}),
+            ("--option", {"action": "append", "help": "可选：把候选做法列出来，最多 6 条"}),
+            ("--timeout", {"type": int, "help": "最多等多少秒，默认 600，上限 1800"}),
+        ],
+        "run": _do_ask,
+    },
+    {
+        "name": "list",
+        "scope": "bot",
+        "usage": "list [--states running,done,...]",
+        "summary": "列出你派出去的 worker 及状态",
+        "args": [("--states", {"action": "append", "help": "只看这些状态：running/done/failed/stopped/orphaned"})],
+        "run": _do_list,
+    },
+    {
+        "name": "status",
+        "scope": "bot",
+        "usage": "status --id <worker>",
+        "summary": "看一个 worker 的当前状态与结论摘要",
+        "args": [("--id", {"required": True, "help": "哪个 worker"})],
+        "run": _do_status,
+    },
+    {
+        "name": "output",
+        "scope": "bot",
+        "usage": "output --id <worker> [--tail 6000]",
+        "summary": "看一个 worker 的完整输出",
+        "args": [
+            ("--id", {"required": True, "help": "哪个 worker"}),
+            ("--tail", {"type": int, "help": "返回末尾多少字符，默认 6000"}),
+        ],
+        "run": _do_output,
+    },
+    {
+        "name": "wait",
+        "scope": "bot",
+        "usage": 'wait --ids <id> [<id> ...] [--timeout 60]',
+        "summary": "等这些 worker 全部收工（能不等就别等）",
+        "args": [
+            ("--ids", {"required": True, "nargs": "+", "help": "要等哪些 worker"}),
+            ("--timeout", {"type": int, "help": "秒，默认 60，上限 900"}),
+        ],
+        "run": _do_wait,
+    },
+    {
+        "name": "stop",
+        "scope": "bot",
+        "usage": "stop --id <worker> [--reason 原因]",
+        "summary": "停掉一个 worker（杀进程树并落终态）",
+        "args": [
+            ("--id", {"required": True, "help": "哪个 worker"}),
+            ("--reason", {"help": "为什么停"}),
+        ],
+        "run": _do_stop,
+    },
+    {
+        "name": "diff",
+        "scope": "bot",
+        "usage": "diff --id <worker>",
+        "summary": "看一个 worker 的工作树相对主分支改了什么（合并前先看）",
+        "args": [("--id", {"required": True, "help": "哪个 worker"})],
+        "run": _do_diff,
+    },
+    {
+        "name": "merge",
+        "scope": "bot",
+        "usage": 'merge --id <worker> [--verify "命令"] [--no-commit]',
+        "summary": "把这个 worker 的分支合回主工作区（有冲突会把冲突块交给你）",
+        "args": [
+            ("--id", {"required": True, "help": "哪个 worker"}),
+            ("--verify", {"help": "验证命令，跑不过自动回滚"}),
+            ("--no-commit", {"action": "store_false", "dest": "commit", "default": True,
+                             "help": "合并后不自动提交"}),
+        ],
+        "run": _do_merge,
+    },
+    {
+        "name": "merge-abort",
+        "scope": "bot",
+        "usage": "merge-abort --id <worker>",
+        "summary": "放弃一次进行中的合并，退回合并前",
+        "args": [("--id", {"required": True, "help": "哪个 worker"})],
+        "run": _do_merge_abort,
+    },
+    {
+        "name": "prune",
+        "scope": "bot",
+        "usage": "prune [--hours 24]",
+        "summary": "清理过期的工作区与终态 worker（分支保留）",
+        "args": [("--hours", {"type": float, "help": "多久之前算过期，默认 24 小时"})],
+        "run": _do_prune,
+    },
+]
+
+_BY_NAME = {spec["name"]: spec for spec in SPECS}
+
+
+def visible(at_depth: int) -> list[dict[str, Any]]:
+    """这一层能看见哪些子命令。
+
+    bot（depth 0）能派活、管工人、跟别的 bot 说话；worker 是一次性执行进程，只能
+    报进展和提问 —— 合并、停止、清理、看别人的输出都是派活方的权力，不给它。
+    这是闸的第一层，后端另有一道校验兜底。
+    """
+    if at_depth >= 1:
+        return [s for s in SPECS if s["scope"] == "worker"]
+    return [s for s in SPECS if s["scope"] == "bot"]
+
+
+def prompt_brief(at_depth: int) -> str:
+    """写进提示词的那段工具说明：由 SPECS 生成，跟命令行同源。"""
+    lines = [
+        "[工具]",
+        "本机有 " + PROG + " 命令（已在本轮 PATH 里，直接敲，不用装）。身份不用传：它自己知道你是谁、在哪一轮。",
+        "用 bash/sh 跑：`" + PROG + " <子命令> ...`；成功回 `ok ...`，失败回 `error: 原因`。",
+    ]
+    for spec in visible(at_depth):
+        lines.append(f"- {PROG} {spec['usage']}" + (f"：{spec['summary']}" if spec["summary"] else ""))
+    return "\n".join(lines)
+
+
+# ---------- 命令行 ----------
+
+
+class _Parser(argparse.ArgumentParser):
+    """参数错也要说得能被模型看懂，并且走 stdout（有的 CLI 只看 stdout）。"""
+
+    def error(self, message: str) -> Any:  # noqa: D401 - argparse 契约
+        raise ToolError(f"{message}（{PROG} help 看用法）")
+
+
+def build_parser(at_depth: int | None = None) -> argparse.ArgumentParser:
+    parser = _Parser(prog=PROG, description="bot / worker 的工具面：派活、回消息、管 worker")
+    sub = parser.add_subparsers(dest="cmd", metavar="<子命令>")
+    for spec in visible(depth() if at_depth is None else at_depth):
+        child = sub.add_parser(spec["name"], help=spec["summary"], description=spec["summary"])
+        for flag, opts in spec.get("args", []):
+            child.add_argument(flag, **opts)
+    return parser
+
+
+def help_text(at_depth: int | None = None) -> str:
+    level = depth() if at_depth is None else at_depth
+    lines = ["用法：" + PROG + " <子命令> [参数]", ""]
+    for spec in visible(level):
+        lines.append(f"  {PROG} {spec['usage']}")
+        if spec["summary"]:
+            lines.append(f"      {spec['summary']}")
+    return "\n".join(lines)
+
+
+def run(argv: list[str]) -> str:
+    if not argv or argv[0] in ("help", "-h", "--help"):
+        return help_text()
+    name = argv[0]
+    spec = _BY_NAME.get(name)
+    if spec is None:
+        near = [s["name"] for s in visible(depth())]
+        raise ToolError(f"没有这个子命令：{name}（能用的是 {'、'.join(near)}）")
+    if spec not in visible(depth()):
+        if spec["scope"] == "worker":
+            raise ToolError("这个子命令只有 worker 能用；你是 bot，派活/管工人用别的子命令。")
+        raise ToolError("你是 worker，不能再派活或跟别的 bot 发消息；有事先用 note/ask 报给派你活的那个 bot。")
+    parser = build_parser()
+    ns = parser.parse_args(argv)
+    if not ns.cmd:
+        return help_text()
+    return str(spec["run"](ns) or "ok")
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    try:
+        text = run(args)
+    except ToolError as exc:
+        print(f"error: {exc}")
+        return 1
+    except Exception as exc:  # noqa: BLE001 - 工具失败要回给模型看，不能抛栈
+        print(f"error: {type(exc).__name__}: {exc}")
+        return 1
+    if text:
+        print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

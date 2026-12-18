@@ -181,7 +181,7 @@ def build_prompt(*, requester: str, user_text: str, answer: str,
                 f"\n\n[这次交接的地址]\n"
                 f"- 消息 {msg_id}，线 {thread_id}\n"
                 f"- 中途有变化（改了范围、卡住了、要先确认）就用 "
-                f"bot_reply(msg=\"{msg_id}\", body=\"...\") 回「{requester}」，它那边会收到。\n"
+                f"`multibot reply --msg \"{msg_id}\" --body \"...\"` 回「{requester}」，它那边会收到。\n"
                 f"- 收工的结论直接写在回答里（它就在这条流里看），不用再 reply 一遍。"
             )
     return text

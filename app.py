@@ -126,9 +126,9 @@ def build_app() -> FastAPI:
     chat.inbox_provider = messages.inbox_text
     # 上一个后端留下的 worker 都是孤儿：先杀进程树再收账，别让它们继续改文件。
     workers.startup_reconcile()
-    # 把 MCP 配置写到状态目录，对话回合的 CLI 就靠它拿到 spawn_worker 这批工具。
+    # 把 multibot 命令写到状态目录，对话回合的 CLI 靠 PATH 找到它拿 spawn/reply 这批工具。
     try:
-        chat.mcp_config_path = workers.write_mcp_config()
+        chat.tools_bin = workers.write_tool_shims()
         chat.worker_api = workers.api_base()
         chat.worker_api_provider = workers.api_base
         chat.worker_token = workers.token
@@ -300,18 +300,26 @@ def build_app() -> FastAPI:
 
 
 app: FastAPI | None = None
-# MCP 子进程形态：同一个 exe / 同一份代码，换入口。绝不能在这里 build_app ——
+
+
+def _is_tool_call() -> bool:
+    """这次启动是不是 `multibot` 命令借道进来跑一次工具。"""
+    return sys.argv[1:2] == ["tools"]
+
+
+# 工具形态：同一个 exe / 同一份代码，换入口。绝不能在这里 build_app ——
 # 那会跑启动自愈，把正在跑的 worker 当孤儿全杀了。
-if "--worker-mcp" not in sys.argv:
+if not _is_tool_call():
     app = build_app()
 
 
 def main() -> None:
-    if "--worker-mcp" in sys.argv:
-        from core.workers.mcp_server import main as serve_worker_mcp
+    # `multibot` 命令进来：app.py 只是被当成一个稳定的可执行入口（打包后没有 python
+    # 解释器可用），这一支直接跑工具，不起服务、不构建 app、不动 worker 台账。
+    if _is_tool_call():
+        from core.tools import main as tools_main
 
-        serve_worker_mcp()
-        return
+        raise SystemExit(tools_main(sys.argv[2:]))
 
     global app
     if app is None:  # pragma: no cover - 只有异常路径会走到

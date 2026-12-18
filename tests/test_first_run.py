@@ -106,10 +106,9 @@ check(
 
 # ---------------- 提示词：首轮引导 ----------------
 print("提示词：首轮引导")
-brief = first_run_brief(False)
+brief = first_run_brief()
 check("含 ## 首轮", "## 首轮" in brief)
-check("没有 worker 工具就不提派活", "worker_*" not in brief)
-check("有 worker 工具才提派活", "worker_*" in first_run_brief(True))
+check("提派活用 multibot 命令", "multibot spawn" in brief)
 check("开场句是中文", FIRST_RUN_KICKOFF.startswith("（系统）"), FIRST_RUN_KICKOFF)
 
 with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -123,11 +122,18 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         "bot-x", "你好", with_history=False, level="act", persona="你是 worker", first_run=True
     )
     check("临时人格不给首轮", "## 首轮" not in pre)
-    # worker 那一轮也要拿 MCP 配置：它得用 worker_ask / worker_note。
-    # 「拿不到派活工具」这件事由 mcp_server.tools() 按 depth 收工具面来保证。
-    chat.mcp_config_path = "mcp.json"
-    check("depth=0 给 MCP 配置", chat._mcp_for(0) == "mcp.json")
-    check("depth=1 也给 MCP 配置（worker 要提问/报进展）", chat._mcp_for(1) == "mcp.json")
+    # 工具面按 depth 收：bot 看得见 spawn/reply，worker 只看得见 note/ask。
+    chat.tools_bin = str(Path(tmp) / "bin")
+    env0 = chat._env_for("bot-x", "chat-x", 0)
+    check("身份无条件注入（不再看有没有 MCP 配置）", env0.get("MULTIBOT_WORKER_BOT") == "bot-x")
+    check("PATH 里带上工具目录", env0.get("PATH", "").startswith(chat.tools_bin))
+    bot_prompt = chat._build_prompt("bot-x", "你好", with_history=False, level="act", depth=0)
+    worker_prompt = chat._build_prompt(
+        "bot-x~worker-ab12", "干活", with_history=False, level="act", persona="你是 worker", depth=1
+    )
+    check("bot 的工具清单里有 spawn", "multibot spawn" in bot_prompt)
+    check("worker 的工具清单里没有 spawn", "multibot spawn" not in worker_prompt)
+    check("worker 的工具清单里有 note/ask", "multibot note" in worker_prompt and "multibot ask" in worker_prompt)
 
 # ---------------- 路由：建 Bot 后回调一次 ----------------
 print("路由：建 Bot 后回调一次")

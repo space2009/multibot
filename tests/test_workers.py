@@ -275,14 +275,14 @@ with tempfile.TemporaryDirectory() as tmp:
     check("提问挂成 pending", len(asks) == 1, str(asks))
     check("提问会叫醒父 bot", runtime.pending("bot-1") == 1)
     text = runtime.notice_text("bot-1")
-    check("提问进到回合边界", "用 A 还是 B" in text and "worker_answer" in text, text[:300])
+    check("提问进到回合边界", "用 A 还是 B" in text and "multibot answer" in text, text[:300])
     check("提问带候选", "A 方案" in text)
-    check("提问没被清账（还 pending 就每轮再提醒）", "worker_answer" in runtime.notice_text("bot-1"))
+    check("提问没被清账（还 pending 就每轮再提醒）", "multibot answer" in runtime.notice_text("bot-1"))
     late = runtime.answer(wid, asks[0]["id"], "用 A 方案")
     worker_thread.join(10)
     check("答案回到 worker", box.get("r", {}).get("status") == "answered"
           and box["r"]["answer"] == "用 A 方案", str(box.get("r"))[:200])
-    check("答完就不再提醒", "worker_answer" not in runtime.notice_text("bot-1"))
+    check("答完就不再提醒", "multibot answer" not in runtime.notice_text("bot-1"))
     check("答过的不能被覆盖", late["ok"] is True
           and runtime.answer(wid, asks[0]["id"], "改成 B")["status"] == "already")
 
@@ -306,47 +306,78 @@ with tempfile.TemporaryDirectory() as tmp:
         check("收工后不许再提问", exc.code == "not_running", exc.code)
 
 
-# ---------------- MCP 工具面 ----------------
-print("MCP")
-from core.workers import mcp_server  # noqa: E402
+# ---------------- 工具命令（取代原来的 MCP） ----------------
+print("工具命令")
+from core import tools  # noqa: E402
 
-os.environ["MULTIBOT_WORKER_DEPTH"] = "0"
-names0 = {tool["name"] for tool in mcp_server.tools()}
+names0 = {spec["name"] for spec in tools.visible(0)}
+names1 = {spec["name"] for spec in tools.visible(1)}
+check("对话回合能派活", "spawn" in names0)
+check("worker 回合看不到派活", "spawn" not in names1)
+check("worker 只有提问与报进展", names1 == {"note", "ask"}, str(sorted(names1)))
+check("worker 不能停别人/合工作树", not ({"stop", "merge", "prune", "output"} & names1))
+check("bot 能回答 worker 的提问", "answer" in names0)
+check("worker 拿不到 answer", "answer" not in names1)
+check("bot 不需要提问命令（它是被问的一方）", "ask" not in names0)
+check("bot 能给别的 bot 发消息", {"send", "reply", "inbox"} <= names0)
+check("worker 拿不到 bot 之间的命令", not ({"send", "reply", "inbox"} & names1))
+check("提示词里的清单跟命令同源", "multibot spawn" in tools.prompt_brief(0))
+check("worker 的提示词里没有 spawn", "multibot spawn" not in tools.prompt_brief(1))
+
+# 硬调也挡：入口先按 depth 判，再进参数解析
+saved_depth = os.environ.get("MULTIBOT_WORKER_DEPTH")
 os.environ["MULTIBOT_WORKER_DEPTH"] = "1"
-names1 = {tool["name"] for tool in mcp_server.tools()}
-check("对话回合能派活", "spawn_worker" in names0)
-check("worker 回合看不到派活工具", "spawn_worker" not in names1)
-check("worker 回合只有提问与报进展", names1 == {"worker_ask", "worker_note"}, str(sorted(names1)))
-check("worker 不能停别人/合工作树", not ({"worker_stop", "worker_merge", "worker_prune"} & names1))
-check("bot 能回答 worker 的提问", "worker_answer" in names0)
-check("worker 拿不到 worker_answer", "worker_answer" not in names1)
-check("worker 能提问与报进展", {"worker_ask", "worker_note"} <= names1)
-check("bot 不需要提问工具（它是被问的一方）", "worker_ask" not in names0)
-check("bot 能给别的 bot 发消息", {"bot_send", "bot_reply", "bot_inbox"} <= names0)
-check("worker 拿不到 bot 之间的工具", not ({"bot_send", "bot_reply", "bot_inbox"} & names1))
-_os_depth = os.environ.get("MULTIBOT_WORKER_DEPTH")
-os.environ["MULTIBOT_WORKER_DEPTH"] = "1"
-_blocked = mcp_server.handle_tool("bot_send", {"to": "质检", "body": "偷偷发一条"})
-check("worker 硬调 bot_send 也被挡", _blocked.get("isError") is True, str(_blocked)[:160])
-os.environ["MULTIBOT_WORKER_DEPTH"] = _os_depth or "0"
+try:
+    tools.run(["send", "--to", "质检", "--body", "偷偷发一条"])
+    check("worker 硬调 send 也被挡", False)
+except tools.ToolError as exc:
+    check("worker 硬调 send 也被挡", "worker" in str(exc), str(exc)[:80])
 
 # worker 从合成 bot id 认出自己（它自己不知道 id）
-saved = mcp_server.PARENT_BOT
-mcp_server.PARENT_BOT = "bot-1~worker-abcd1234"
-check("worker 从合成 id 认出自己", mcp_server._self_worker({}) == "worker-abcd1234")
-check("显式给 id 优先", mcp_server._self_worker({"id": "worker-zzz"}) == "worker-zzz")
-mcp_server.PARENT_BOT = saved
+saved_bot = os.environ.get("MULTIBOT_WORKER_BOT")
+os.environ["MULTIBOT_WORKER_BOT"] = "bot-1~worker-abcd1234"
+check("worker 从合成 id 认出自己", tools.self_worker() == "worker-abcd1234")
+os.environ["MULTIBOT_WORKER_BOT"] = "bot-1"
+check("bot 没有自己的 worker id", tools.self_worker() == "")
 
-# 协议形状：initialize → tools/list
-reply = mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                           "params": {"protocolVersion": "2025-06-18"}})
-check("initialize 回协议版本", reply["result"]["protocolVersion"] == "2025-06-18")
-check("声明 tools 能力", "tools" in reply["result"]["capabilities"])
-listing = mcp_server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-check("tools/list 有 schema", all("inputSchema" in t for t in listing["result"]["tools"]))
+# 参数错也要是一句给人看的话
 os.environ["MULTIBOT_WORKER_DEPTH"] = "0"
-blocked = mcp_server.handle_tool("spawn_worker", {"prompt": "x"})
-check("没连后端时给可读错误", blocked.get("isError") is True, str(blocked)[:120])
+try:
+    tools.run(["reply", "--body", "没有 msg"])
+    check("缺必填参数报错", False)
+except tools.ToolError as exc:
+    check("缺必填参数报错", "msg" in str(exc), str(exc)[:80])
+
+# 没连后端：给可读错误并返回非零，不抛栈
+saved_api = os.environ.pop("MULTIBOT_WORKER_API", None)
+saved_token = os.environ.pop("MULTIBOT_WORKER_TOKEN", None)
+code = tools.main(["list"])
+check("没连后端返回非零", code == 1)
+
+# 回滚测试环境
+for key, value in (
+    ("MULTIBOT_WORKER_DEPTH", saved_depth),
+    ("MULTIBOT_WORKER_BOT", saved_bot),
+    ("MULTIBOT_WORKER_API", saved_api),
+    ("MULTIBOT_WORKER_TOKEN", saved_token),
+):
+    if value is None:
+        os.environ.pop(key, None)
+    else:
+        os.environ[key] = value
+
+# 命令是怎么被找到的：状态目录里写出来的 shim
+with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    shim_runtime = WorkerRuntime(
+        chat=FakeChat(), bot_store=FakeBots(), project_root=Path(tmp), state_dir=Path(tmp) / "state"
+    )
+    bin_dir = Path(shim_runtime.write_tool_shims())
+    cmd_bytes = (bin_dir / "multibot.cmd").read_bytes()
+    launcher_text = (bin_dir / "multibot_launcher.py").read_text(encoding="utf-8")
+    check("shim 只用 ASCII（中文路径不交给 cmd.exe 去读）", all(b < 128 for b in cmd_bytes), cmd_bytes[:120])
+    check("shim 把参数原样传下去", b"%*" in cmd_bytes)
+    check("launcher 指向 tools.py 且按 UTF-8 记路径",
+          "core" in launcher_text and "tools.py" in launcher_text and "runpy" in launcher_text)
 
 print()
 print("全部通过" if FAILS == 0 else f"{FAILS} 项失败")

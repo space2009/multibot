@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # 收件箱渲染：要带 from 名字、正文、可执行的回复命令
     text = store.inbox_text("b2")
     check("收件箱有来源与正文", "架构师" in text and "另一件事" in text, text[:200])
-    check("收件箱带回复命令", f'bot_reply(msg="{m2["id"]}' in text, text[:300])
+    check("收件箱带回复命令", f'multibot reply --msg "{m2["id"]}"' in text, text[:300])
     check("取过一次就不再给", store.inbox_text("b2") == "")
 
     # 抽掉没送出去的那条
@@ -153,7 +153,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
 
     prompt = svc._build_prompt("b1", "你说呢")
     check("回合边界注入未读", "我改了一个文件" in prompt, prompt[:400])
-    check("注入里带回复方式", "bot_reply" in prompt)
+    check("注入里带回复方式", "multibot reply" in prompt)
     check("只注入一次", "我改了一个文件" not in svc._build_prompt("b1", "再说一次"))
     check("worker 回合不注入 bot 消息",
           "我改了一个文件" not in svc._build_prompt("b1", "干活", persona="你是 worker"))

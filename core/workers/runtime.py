@@ -59,9 +59,9 @@ WORKER_PERSONA = """\
 
 - 没有人盯着你：能自己查就自己查、能自己跑就自己跑，**默认自己拿主意**。
 - 只有一种情况可以停下来问：这个选择一旦猜错，活儿就白干了，而且你自己查不出来
-  （比如要在两套互斥的方案里选一套、要动不属于这个任务的目录）。这时候用 worker_ask
+  （比如要在两套互斥的方案里选一套、要动不属于这个任务的目录）。这时候用 multibot ask
   问，把选项和你的倾向写清楚，然后原地等答案 —— 一次任务里最多问两次。
-- 干到一半有值得让人知道的进展（跑通了、换路线了、发现前提是错的），用 worker_note
+- 干到一半有值得让人知道的进展（跑通了、换路线了、发现前提是错的），用 multibot note
   说一句，说完继续干，不要等回应。
 - 结论要落得住：改了什么文件、跑了什么命令、结果是什么。拿不到就说拿不到，不要编。
   自己拍板过的决定，在结论里写明「我按 X 决定，因为……」，别让它悄悄过去。
@@ -121,7 +121,7 @@ class WorkerRuntime:
         self.max_depth = max(1, int(max_depth or 1))
         self.default_verify = str(default_verify or "")
         self.token = self._load_token()
-        self.mcp_config_path = self.state_dir / "workers-mcp.json"
+        self.tool_bin = self.state_dir / "bin"
         # 收尾互斥：sweep 同时被 3 秒轮询线程和同步路由的工作线程调。
         # 必须是线程锁 —— asyncio.Lock 在 to_thread / 线程池里用不了，也不该跨线程持有。
         self._sweep_mutex = threading.Lock()
@@ -161,38 +161,54 @@ class WorkerRuntime:
         port = port or int(os.environ.get("MULTIBOT_BACKEND_PORT") or 0) or 8790
         return f"http://127.0.0.1:{port}"
 
-    def write_mcp_config(self) -> str:
-        """写给 CLI 的 MCP 配置：一个 stdio server，命令就是本程序自己。
+    def write_tool_shims(self) -> str:
+        """写 ``multibot`` 命令：工具面的唯一入口，放在一个目录里由 PATH 带进子进程。
 
-        打包成 exe 后没有 python 解释器可用，所以走 ``<exe> --worker-mcp``；
-        源码直跑走**脚本绝对路径**（``python <项目根>/core/workers/mcp_server.py``）。
+        为什么绕一层 ``multibot_launcher.py`` 而不是把目标路径直接写进 ``.cmd``：
+        cmd.exe 按**当前代码页**读批处理文件，项目根一旦是中文路径（本机就是
+        ``E:\\myworkspace\\多bot协作系统``），在没开 UTF-8 的机器上那行会被读成乱码，
+        命令就静默失效。现在 ``.cmd`` 里只有 ASCII 的 ``%~dp0`` 和一个文件名，中文路径
+        写在 launcher 里 —— Python 读源文件固定按 UTF-8，跟代码页无关。
 
-        为什么不用 ``-m core.workers.mcp_server``：worker 的 cwd 是隔离工作树，
-        ``-m`` 会把 cwd 放进 sys.path 最前面，于是加载的是**工作树里那份 core**——
-        工作树是从某个提交 checkout 的，拿不到没提交的改动，工具表就是旧的
-        （实测过：worker 因此看不到 worker_ask）。用脚本绝对路径，sys.path[0] 变成
-        脚本自己所在的目录，跟 cwd 无关。这个模块只依赖标准库，可以直接跑。
+        为什么用脚本绝对路径而不是 ``-m core.tools``：worker 的 cwd 是隔离工作树，
+        ``-m`` 会把 cwd 放进 sys.path 最前面，于是加载的是**工作树里那份 core** ——
+        工作树是从某个提交 checkout 的，拿不到没提交的改动，工具表就是旧的。
+
+        打包成 exe 后没有 python 解释器，直接 ``<exe> tools``（app.py 在那里分发）。
         """
         frozen = bool(getattr(sys, "frozen", False))
+        self.tool_bin.mkdir(parents=True, exist_ok=True)
         if frozen:
-            command, args = sys.executable, ["--worker-mcp"]
+            cmd_target = f'"{sys.executable}" tools'
+            sh_target = f'"{sys.executable}" tools'
         else:
-            command = sys.executable
-            args = [str(self.project_root / "core" / "workers" / "mcp_server.py")]
-        payload = {
-            "mcpServers": {
-                "multibot-workers": {
-                    "type": "stdio",
-                    "command": command,
-                    "args": args,
-                    "env": {"PYTHONPATH": str(self.project_root)},
-                }
-            }
-        }
-        self.mcp_config_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        return str(self.mcp_config_path)
+            launcher = self.tool_bin / "multibot_launcher.py"
+            launcher.write_text(
+                "# -*- coding: utf-8 -*-\n"
+                '"""`multibot` 的启动器：把中文路径留在 Python 里，别让 cmd.exe 去读。"""\n'
+                "import runpy\n"
+                "import sys\n"
+                "\n"
+                f"TARGET = {str(self.project_root / 'core' / 'tools.py')!r}\n"
+                "\n"
+                "if __name__ == '__main__':\n"
+                "    sys.argv = [TARGET, *sys.argv[1:]]\n"
+                "    runpy.run_path(TARGET, run_name='__main__')\n",
+                encoding="utf-8",
+            )
+            cmd_target = f'"{sys.executable}" "%~dp0{launcher.name}"'
+            sh_target = f'"{sys.executable}" "$(dirname "$0")/{launcher.name}"'
+        try:
+            # 按字节写：文本模式会把 \n 再翻成 \r\n，批处理里就多出空行。
+            (self.tool_bin / "multibot.cmd").write_bytes(
+                f"@echo off\r\n{cmd_target} %*\r\n".encode("ascii", errors="replace")
+            )
+            shim = self.tool_bin / "multibot"
+            shim.write_bytes(f'#!/bin/sh\nexec {sh_target} "$@"\n'.encode("utf-8"))
+            shim.chmod(0o755)
+        except OSError:
+            logger.warning("写 multibot 命令失败", exc_info=True)
+        return str(self.tool_bin)
 
     def startup_reconcile(self) -> int:
         """后端刚起来：台账里还 running 的 worker 一律是孤儿。
@@ -283,7 +299,7 @@ class WorkerRuntime:
             raise WorkerError(
                 "busy",
                 f"同时在跑的 worker 已经到上限 {self.max_running} 个：{brief}。"
-                "先用 worker_stop 停掉不要的，或等它干完。",
+                "先用 multibot stop --id <worker> 停掉不要的，或等它干完。",
             )
 
         wid = self.store.new_id()
@@ -785,7 +801,8 @@ class WorkerRuntime:
             body = " ".join(str(row.get("excerpt") or "").split())
             lines.append(head + (f" —— {body}" if body else ""))
         lines.append(
-            "看全文用 worker_output；要合并工作树用 worker_diff 看改了什么，再 worker_merge 合。"
+            "看全文用 multibot output --id <worker>；要合并工作树用 multibot diff 看改了什么，"
+            "再 multibot merge 合。"
         )
         return "\n".join(lines)
 
@@ -805,7 +822,7 @@ class WorkerRuntime:
                 head += "\n  候选：" + " / ".join(f"{i + 1}. {o}" for i, o in enumerate(options))
             lines.append(head)
             lines.append(
-                f"  回答：worker_answer(worker_id=\"{wid}\", ask_id=\"{ask_id}\", answer=\"...\")"
+                f"  回答：multibot answer --id \"{wid}\" --ask \"{ask_id}\" --answer \"...\""
             )
         if len(lines) == 1:
             return ""

@@ -25,6 +25,7 @@ import threading
 import uuid
 
 from .agent_options import effort_args
+from .tools import prompt_brief as tools_brief
 
 CHAT_PATH = "/ai/chat"
 ABORT_PATH = "/ai/chat/abort"
@@ -94,9 +95,8 @@ ACT_HINT = """\
 """
 
 
-# 只有这两家 CLI 被注入了 worker MCP 配置（见 _adapter_args），没注入的 Bot 说这些
-# 等于教它去调不存在的工具。
-MCP_CLIS = frozenset({"claude", "codebuddy"})
+# 工具面走本机 `multibot` 命令（core/tools.py），不再是各家 CLI 的 MCP 配置。
+# 身份靠环境变量注入，任何能跑 shell 的 CLI 都拿得到 —— 这里没有「哪家能用」的名单。
 
 
 # 按 JSON 事件流输出的 CLI（而不是逐行纯文本）。这一个集合同时决定两件事：
@@ -128,12 +128,13 @@ WORKER_BRIEF = """\
 - bot 是界面上长期存在的角色：有名字、人格、会话历史，关掉窗口也还在。
 - 你派出去的 worker 是临时执行进程：独立进程 + 独立 git 工作树，只干你交代的那一件事，
   收工或被杀就没了，不出现在 bot 列表里，也不能再派 worker。
-- 要动手干活（改文件、跑长任务、几件互不相干的事并行）就用 worker_* 工具派 worker；
+- 要动手干活（改文件、跑长任务、几件互不相干的事并行）就用 `multibot spawn --prompt "..."` 派 worker；
   不要新建 bot、不要让用户自己去加 bot 或开窗口代劳。
-- 派完就收尾：worker 收工会自己回到你下一轮，回报已经在你眼前。别用 worker_wait 原地等，
+- 派完就收尾：worker 收工会自己回到你下一轮，回报已经在你眼前。别用 `multibot wait` 原地等，
   那会把这一轮挂住、界面上你就一直是「运行中」；真要结果才能往下走，timeout 给 60 秒以内。
-- worker 中途可能报一句进展（note，不用回），也可能停下来提问（worker_ask）：**提问要当场用
-  worker_answer 答**，一句「按 A 方案办」也算答案；不答它就干等到超时，然后自己拍板。
+- worker 中途可能报一句进展（note，不用回），也可能停下来提问（ask）：**提问要当场
+  用 `multibot answer --id <worker> --ask <ask-xxxxxxxx> --answer "..."` 答**，一句「按 A 方案办」
+  也算答案；不答它就干等到超时，然后自己拍板。
 - 对用户说话时说「我派的 worker（worker-xxxxxxxx）」，不要说成「新 bot / 我建了个 bot」。
 - bot 之间是长期分工（互相 @ 交接）；worker 是这一次的临时工，两者不要混着说。
 """
@@ -144,6 +145,8 @@ WORKER_ENV_HINT = """\
 [运行环境]
 - 你是临时 worker：只做派给你的这一件事，没有历史对话，做完就结束。
 - 你在独立的 git 工作树里干活（分支 mb/<workerId>），改完不用自己合并，也别去动别的目录。
+- 中途要让人知道：报进展 `multibot note --text "..."`（说完继续干，不等回应）；
+  真拿不准才 `multibot ask --question "..."`，它会原地等答案，最多问两次。
 - 交付说三样：做了什么、改了哪些文件、怎么验证的。拿不到就说拿不到，不要猜。
 """
 
@@ -167,7 +170,7 @@ _FIRST_RUN_HEAD = """\
 
 # 没注入 worker 工具的 Bot 不给这条：教它调不存在的工具比不教更糟。
 _FIRST_RUN_WORKER = """\
-- 只提这件事需要的下一步，一次一个。要动代码、跑长任务、几件互不相干的事并行的，用 worker_* 派 worker 去干。
+- 只提这件事需要的下一步，一次一个。要动代码、跑长任务、几件互不相干的事并行的，用 multibot spawn 派 worker 去干。
 """
 
 _FIRST_RUN_TAIL = """\
@@ -177,13 +180,9 @@ _FIRST_RUN_TAIL = """\
 """
 
 
-def first_run_brief(worker_tools: bool = False) -> str:
-    """首轮的引导块。有 worker 工具才给派活那条。"""
-    parts = [_FIRST_RUN_HEAD]
-    if worker_tools:
-        parts.append(_FIRST_RUN_WORKER)
-    parts.append(_FIRST_RUN_TAIL)
-    return "".join(parts)
+def first_run_brief() -> str:
+    """首轮的引导块。"""
+    return "".join([_FIRST_RUN_HEAD, _FIRST_RUN_WORKER, _FIRST_RUN_TAIL])
 
 
 def first_run_finishes(
@@ -422,7 +421,6 @@ def _adapter_args(
     *,
     model: str | None = None,
     effort: str | None = None,
-    mcp_config: str | None = None,
 ) -> list[str]:
     """各 CLI 的非交互调用形态。认不出的统一按「prompt 作为参数」处理。
 
@@ -460,10 +458,6 @@ def _adapter_args(
         ]
         if model:
             args += ["--model", model]
-        # worker 能力走 MCP 注入（--mcp-config 收文件路径）：工具列在 CLI 自己的工具表里，
-        # 由它调度和报错，不靠我们扫正文里的动作块。只给支持这个参数的 CLI，其余不拼。
-        if mcp_config:
-            args += ["--mcp-config", mcp_config]
         return args + effort_argv
     if cli_id == "codebuddy":
         # codebuddy 与 claude 同源：多行 prompt 走 argv 会被 Windows cmd.exe 二次分词
@@ -484,8 +478,6 @@ def _adapter_args(
             args += ["--output-format", "stream-json", "--include-partial-messages"]
         if model:
             args += ["--model", model]
-        if mcp_config:
-            args += ["--mcp-config", mcp_config]
         return args + effort_argv
     if cli_id == "doubao":
         # doubao 用法是 `doubao -p <提示词>` 或 `-p -` 从 stdin 读。不带 -p 时，
@@ -515,7 +507,7 @@ def _adapter_args(
         return args + effort_argv
     if cli_id == "qwen":
         # Qwen Code 是 claude 形的 headless CLI：认 --output-format stream-json /
-        # --include-partial-messages / --mcp-config，事件里也有 content_block_delta
+        # --include-partial-messages，事件里也有 content_block_delta
         # 与 thinking_delta，所以直接共用 _consume_line。
         # 免审批走 --approval-mode yolo（choices：plan/default/auto-edit/auto/yolo）；
         # 非交互下不给，工具调用会停在被拒。
@@ -530,8 +522,6 @@ def _adapter_args(
         ]
         if model:
             args += ["--model", model]
-        if mcp_config:
-            args += ["--mcp-config", mcp_config]
         return args + effort_argv
     if cli_id == "dsh":
         # DeepSeek Harness 的非交互形态是 `dsh headless`：task 用 `-` 从 stdin 读，
@@ -842,8 +832,8 @@ class AgentChatService:
         # 两个都由 app 装配时接到 Bot 台账上；不接就整个首轮机制不生效。
         self.first_run_provider = first_run_provider
         self.first_run_done = first_run_done
-        # worker 工具的注入点：给的是 MCP 配置文件路径 + 回连地址/令牌（app 装配时填）。
-        self.mcp_config_path: str = ""
+        # 工具面的注入点：`multibot` 命令所在目录 + 回连地址/令牌（app 装配时填）。
+        self.tools_bin: str = ""
         self.worker_api: str = ""
         # 回连地址要在**每轮开跑时**才取：端口是 main() 里 parse 出来的，
         # 装配阶段拿到的还是默认值（这里踩过一次：8899 的实例把工具指去了 8790）。
@@ -1132,7 +1122,7 @@ class AgentChatService:
         attachments: list[Mapping[str, Any]] | None = None,
         level: str | None = None,
         persona: str | None = None,
-        worker_tools: bool = False,
+        depth: int = 0,
         first_run: bool = False,
     ) -> str:
         turns = self.history(bot_id) if with_history else []
@@ -1169,11 +1159,16 @@ class AgentChatService:
             head += [role_text, ""]
         if context_text:
             head += [context_text, ""]
+        # 工具清单紧跟在身份后面：清单由 core/tools.py 的 SPECS 生成，跟命令行同源，
+        # 按 depth 收权。放在这里而不是散在各段文案里，是为了「说了什么」和「有什么」
+        # 永远是同一份东西 —— 以前一边教 codex 调 bot_reply，一边没给它工具。
+        head += [tools_brief(depth), ""]
         # 首轮引导排在人格之后、worker 边界之前：先定身份，再讲这一轮怎么走。
         if persona is None and first_run:
-            head += [first_run_brief(worker_tools), ""]
-        # 有 worker 工具才讲 worker 是什么；没有工具的 Bot 讲了只会去调不存在的工具。
-        if persona is None and worker_tools:
+            head += [first_run_brief(), ""]
+        # bot 回合讲一遍 worker 与 bot 的边界；worker 回合（persona 不是 None）走
+        # WORKER_ENV_HINT，它自己那份在下面单独拼。
+        if persona is None:
             head += [WORKER_BRIEF, ""]
         # 后台 worker 的回报只在**对话回合**的开头注入一次（worker 自己的回合不注入），
         # 这就是「干完回报 bot」：不打断当前会话，也不丢。
@@ -1721,34 +1716,30 @@ class AgentChatService:
 
     # ---------- worker 工具的注入 ----------
 
-    def _mcp_for(self, depth: int) -> str:
-        """每一层都给 MCP 配置，**能看见哪些工具由 MCP 那边按 depth 决定**。
-
-        以前这里 depth>0 直接返回 ""，本意是"worker 不许派活"。但这样一来 worker
-        连一个工具都没有，它就没法用 worker_ask 提问、worker_note 报进展 —— 工具面
-        的闸应该由 ``mcp_server.tools()`` 按 depth 收，而不是靠不给配置。
-        """
-        if not self.mcp_config_path:
-            return ""
-        return self.mcp_config_path
-
     def _env_for(self, bot_id: str, chat_id: str, depth: int) -> dict[str, str]:
-        """MCP 子进程靠这几个变量回连后端、认自己是谁。"""
-        if not self.mcp_config_path:
-            return {}
+        """每轮注入给 CLI 子进程的身份：``multibot`` 靠这几个变量认人。
+
+        这三件事以前挂在「有没有 MCP 配置」上，于是没被注入 MCP 的 CLI 连身份都
+        拿不到 —— 现在无条件给，跟 CLI 是谁、支不支持什么协议都无关。
+        """
         api = self.worker_api
         if self.worker_api_provider is not None:
             try:
                 api = str(self.worker_api_provider() or api)
             except Exception:  # noqa: BLE001 - 取不到就退回装配时的值
                 api = self.worker_api
-        return {
+        env = {
             "MULTIBOT_WORKER_API": api,
             "MULTIBOT_WORKER_TOKEN": self.worker_token,
             "MULTIBOT_WORKER_BOT": bot_id,
             "MULTIBOT_WORKER_CHAT": chat_id,
             "MULTIBOT_WORKER_DEPTH": str(int(depth or 0)),
         }
+        # 工具命令靠 PATH 找到：装到 PATH 最前面，子进程里直接敲 multibot。
+        if self.tools_bin:
+            current = os.environ.get("PATH") or ""
+            env["PATH"] = f"{self.tools_bin}{os.pathsep}{current}" if current else str(self.tools_bin)
+        return env
 
     async def _run_turn(
         self,
@@ -1851,9 +1842,7 @@ class AgentChatService:
             attachments=rows,
             level=level,
             persona=persona,
-            # 这一轮真的会带上 worker 工具时才讲边界，免得教它调不存在的工具。
-            # worker 回合（persona 不是 None）走的是 WORKER_PERSONA，不注入这一段。
-            worker_tools=bool(self._mcp_for(depth)) and cli_id in MCP_CLIS,
+            depth=depth,
             first_run=first_run,
         )
         # 这个 Bot 的家（cwd）。没有家时退化为仓库根，行为与改造前一致。
@@ -1872,7 +1861,6 @@ class AgentChatService:
             "" if use_stdin else prompt,
             model=model,
             effort=effort,
-            mcp_config=self._mcp_for(depth),
         )
         # cwd 换成家之后，仓库要显式补回去，否则 Bot 读不到 docs、代码和 git。
         # 任务带工作区时读的是那个仓库，不需要再补仓库根。

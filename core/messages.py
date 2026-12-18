@@ -108,7 +108,7 @@ class MessageStore:
             if kind == "handoff" and str(thread_id or "").strip() and hop >= 1:
                 raise MessageError(
                     "handoff_loop",
-                    "这条线里已经交接过一次了：除非对方明确要你接手，否则用 bot_reply 回它，别再开新交接。",
+                    "这条线里已经交接过一次了：除非对方明确要你接手，否则用 multibot reply 回它，别再开新交接。",
                 )
             row = {
                 "id": f"m-{uuid.uuid4().hex[:8]}",
@@ -225,13 +225,13 @@ class MessageStore:
             lines.append(head)
             body = str(row.get("body") or "").strip()
             if body:
-                body = body[:_BODY_CHARS] + ("…（已截断，全文用 bot_inbox 看不到，问它要）"
+                body = body[:_BODY_CHARS] + ("…（已截断，全文用 multibot inbox 看不到，问它要）"
                                             if len(body) > _BODY_CHARS else "")
                 lines.append("  " + body.replace("\n", "\n  "))
             lines.append(
-                f"  回它：bot_reply(msg=\"{row.get('id')}\", body=\"...\")"
-                f"；要它接着干就用 bot_send(to=\"{row.get('from_bot')}\", type=\"handoff\", "
-                f"thread=\"{row.get('thread_id')}\", body=\"...\")"
+                f"  回它：multibot reply --msg \"{row.get('id')}\" --body \"...\""
+                f"；要它接着干就用 multibot send --to \"{row.get('from_bot')}\" --type handoff "
+                f"--thread \"{row.get('thread_id')}\" --body \"...\""
             )
         return "\n".join(lines)
 
@@ -322,7 +322,8 @@ def attach_message_routes(app: Any, *, store: MessageStore, bots: Any, token: st
         try:
             row = store.add(
                 from_bot=from_bot,
-                from_name=str(payload.get("fromName") or ""),
+                from_name=str(payload.get("fromName") or "")
+                or str(_known(from_bot).get("name") or ""),
                 to_bot=to_bot,
                 type="reply",
                 subject=str(payload.get("subject") or ""),

@@ -24,23 +24,24 @@ py -3.12 app.py
 
 Bot 在对话里可以把一件具体的事派出去，让一个**临时会话**干完就收：
 
-- 派活走 MCP（`core/workers/mcp_server.py`）：工具直接列在 CLI 自己的工具表里，
-  只给支持 `--mcp-config` 的 CLI（claude / codebuddy 实测通），其余 CLI 拿不到这几个工具。
+- 派活走本机 `multibot` 命令（`core/tools.py`）：每轮把命令目录加进子进程 PATH，
+  任何能跑 shell 的 CLI 都拿得到，不挑 CLI（以前走 MCP，只有 claude / codebuddy 接得上）。
+  身份靠环境变量注入，命令自己知道是谁、在哪一轮、第几层。
 - worker 默认拿一个**独立 git 工作树**（`<repo>/../wt-<id>`，分支 `mb/<id>`），
   在里头改什么都不碰到主目录；收工时它的改动会被自动落成一个提交，
-  所以 `worker_diff` 看得见、`worker_merge` 合得动。
-- 合并归 bot：`worker_merge` 干净合上就直接提交；有冲突就把冲突块摆出来、
-  主目录里留标记，bot 自己改文件、`git add`、`git commit` 收尾，或者 `worker_merge_abort` 退回。
-  给 `verify` 命令的话会在提交前跑一遍，跑不过自动回滚。
-- **深度一层**：worker 拿不到派活工具，后端也拒 `depth>=1` 的派活请求。
+  所以 `multibot diff` 看得见、`multibot merge` 合得动。
+- 合并归 bot：`multibot merge` 干净合上就直接提交；有冲突就把冲突块摆出来、
+  主目录里留标记，bot 自己改文件、`git add`、`git commit` 收尾，或者 `merge-abort` 退回。
+  给 `--verify` 命令的话会在提交前跑一遍，跑不过自动回滚。
+- **深度一层**：worker 只拿得到 `note` / `ask` 两个子命令，后端也拒 `depth>=1` 的派活请求。
 - worker 收工**自己回到父 bot**：结论存成回报，3 秒轮询发现父 bot 空着就替它开一轮
   （回报正文当这一轮的输入，前端画成系统话）；父 bot 正在跑就不打断，等它下一轮开头注入。
-  所以「派完就收尾」是正常姿势，`worker_wait` 只留给「没有这个结果没法往下走」的场合（默认 60 秒）。
+  所以「派完就收尾」是正常姿势，`multibot wait` 只留给「没有这个结果没法往下走」的场合（默认 60 秒）。
 - **界面上看得见**：侧栏父 bot 行下面挂一排子行（状态点 + 名字 + 已跑多久，hover 出 ⏹），
   点在名字上就地展开这一截输出；父行右侧的箭头可以收起。数据走 `/ai/workers/gui/*`（本机同源，不要 token）。
 - 并行上限默认 100（`MULTIBOT_WORKERS_MAX`，所有 bot 共享这一个名额池），满了直接拒并列出在跑的；
   后端重启时台账里还 `running` 的一律当孤儿，先杀进程树再落账。
-- `worker_prune` 清过期工作区（**分支保留**）：只删目录，改动还在分支上。
+- `multibot prune` 清过期工作区（**分支保留**）：只删目录，改动还在分支上。
 
 ## 目录
 
@@ -55,7 +56,8 @@ core/               内核（与业务无关）
   chat_journal.py     一轮对话的日志（sqlite，刷新可续）
   capabilities.py     能力宿主：extras/ 与商店清单、装/卸、软链进 Bot 家
   handoff.py          对话里的 @ 接力
-  workers/            Bot 派 worker：台账、租约、工作树、合并、MCP server
+  tools.py            `multibot` 命令：bot / worker 的工具面（定义表 + 命令行）
+  workers/            Bot 派 worker：台账、租约、工作树、合并
 web/                前端（原生 HTML/CSS/JS，无构建步骤）
 data/               运行时：state/ 配置与日志、home/ Bot 家目录、capabilities/
 ```

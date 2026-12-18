@@ -108,7 +108,7 @@ async def main() -> int:
             and handoffs[0]["type"] == "handoff"
             and handoffs[0]["from_bot"] == "b1"
             and str(handoffs[0]["id"]) in fake.started["message"]
-            and "bot_reply" in fake.started["message"]
+            and "multibot reply" in fake.started["message"]
         )
         print(("  ok  " if ok else " FAIL ") + f"交接留地址 handoffs={len(handoffs)}")
         fails += 0 if ok else 1
