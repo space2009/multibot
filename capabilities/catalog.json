@@ -19,10 +19,10 @@
     {
       "id": "voiceclone",
       "name": "声音克隆配音",
-      "version": "0.1.3",
-      "summary": "本地克隆音色并命名保存，之后用选定音色给短视频配音；默认按原声/字幕时间轴逐句对齐，转写默认 SenseVoiceSmall（funasr），模型和 Python 环境都在本机全盘自找，没装则自动退到 faster-whisper，支持批量。参考切片自动吸静音谷并补尾静音，避免把参考结尾的语气带进合成；check 可按需查串音。",
-      "url": "voiceclone-0.1.3.zip",
-      "sha256": "e4239ded837c6faa304f6a83cfd37370d7c9e7633900d0b7f1f7b66dddbc4c65"
+      "version": "0.1.4",
+      "summary": "本地克隆音色并命名保存，之后用选定音色给短视频配音；克隆按「粗选→抽人声(demucs)→精选→克隆」四步，带背景音乐的素材更准，纯人声可 --no-separate 跳过。默认按原声/字幕时间轴逐句对齐，转写默认 SenseVoiceSmall（funasr），模型和 Python 环境本机全盘自找，没装则自动退到 faster-whisper，支持批量。参考切片自动吸静音谷并补尾静音，避免把参考结尾的语气带进合成；check 可按需查串音。",
+      "url": "voiceclone-0.1.4.zip",
+      "sha256": "07f1fdcbdf1d44f72abdd202f84b1cb8b14bb45f158a7a9ff5e2c368b8e74a9b"
     },
     {
       "id": "framekit",
