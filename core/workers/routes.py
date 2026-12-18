@@ -50,6 +50,8 @@ def attach_worker_routes(app: Any, *, runtime: WorkerRuntime) -> None:
             "git": 409,
             "empty": 400,
             "spawn": 500,
+            "not_running": 409,
+            "mismatch": 400,
         }.get(exc.code, 400)
         return HTTPException(status_code=status, detail={"code": exc.code, "reason": str(exc)})
 
@@ -135,6 +137,53 @@ def attach_worker_routes(app: Any, *, runtime: WorkerRuntime) -> None:
         _guard(x_worker_token)
         try:
             return {"ok": True, **runtime.output(worker_id, tail=tail)}
+        except WorkerError as exc:
+            raise _fail(exc) from exc
+
+    @app.post(f"{WORKERS_PATH}/{{worker_id}}/note", name="workers.note")
+    def workers_note(
+        worker_id: str, payload: dict[str, Any] | None = None, x_worker_token: str = Header(default="")
+    ) -> dict[str, Any]:
+        """worker 报一句进展：只落台账，不叫醒父 bot。"""
+        _guard(x_worker_token)
+        try:
+            return runtime.note(worker_id, str((payload or {}).get("text") or ""))
+        except WorkerError as exc:
+            raise _fail(exc) from exc
+
+    @app.post(f"{WORKERS_PATH}/{{worker_id}}/ask", name="workers.ask")
+    def workers_ask(
+        worker_id: str, payload: dict[str, Any] | None = None, x_worker_token: str = Header(default="")
+    ) -> dict[str, Any]:
+        """worker 提问并**阻塞等答案**。
+
+        故意是同步 def：FastAPI 会把它扔进线程池，等的时候不占事件循环
+        （跟 ``workers_wait`` 同一个道理）。等不到返回 status=timeout，不算失败。
+        """
+        _guard(x_worker_token)
+        body = payload or {}
+        raw = body.get("options")
+        options = [str(o) for o in raw] if isinstance(raw, list) else []
+        try:
+            return runtime.ask(
+                worker_id,
+                str(body.get("question") or ""),
+                options=options,
+                timeout=float(body.get("timeout") or 0),
+            )
+        except WorkerError as exc:
+            raise _fail(exc) from exc
+
+    @app.post(f"{WORKERS_PATH}/{{worker_id}}/asks/{{ask_id}}/answer", name="workers.answer")
+    def workers_answer(
+        worker_id: str,
+        ask_id: str,
+        payload: dict[str, Any] | None = None,
+        x_worker_token: str = Header(default=""),
+    ) -> dict[str, Any]:
+        _guard(x_worker_token)
+        try:
+            return runtime.answer(worker_id, ask_id, str((payload or {}).get("answer") or ""))
         except WorkerError as exc:
             raise _fail(exc) from exc
 

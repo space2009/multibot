@@ -132,6 +132,8 @@ WORKER_BRIEF = """\
   不要新建 bot、不要让用户自己去加 bot 或开窗口代劳。
 - 派完就收尾：worker 收工会自己回到你下一轮，回报已经在你眼前。别用 worker_wait 原地等，
   那会把这一轮挂住、界面上你就一直是「运行中」；真要结果才能往下走，timeout 给 60 秒以内。
+- worker 中途可能报一句进展（note，不用回），也可能停下来提问（worker_ask）：**提问要当场用
+  worker_answer 答**，一句「按 A 方案办」也算答案；不答它就干等到超时，然后自己拍板。
 - 对用户说话时说「我派的 worker（worker-xxxxxxxx）」，不要说成「新 bot / 我建了个 bot」。
 - bot 之间是长期分工（互相 @ 交接）；worker 是这一次的临时工，两者不要混着说。
 """
@@ -831,6 +833,11 @@ class AgentChatService:
         # 后台 worker 的回报：只在对话回合的边界取一次，取完清账。
         # 不在 worker 收工时打断当前会话 —— 那会把用户正在说的话顶掉。
         self.notice_provider = notice_provider
+        # bot 之间留的话（``core/messages.py``）：跟 worker 回报同一个注入点，
+        # 但数据分开存 —— 一个是自己派出去的临时工，一个是平级的另一个 bot。
+        self.inbox_provider: Callable[[str], str] | None = None
+        # bot 之间的消息台账（``core/messages.py``）。@ 接力靠它留回信地址。
+        self.messages: Any = None
         # 首轮：provider 取「这个 Bot 还在不在首轮」，done 在主人第一条真消息被答完时落标记。
         # 两个都由 app 装配时接到 Bot 台账上；不接就整个首轮机制不生效。
         self.first_run_provider = first_run_provider
@@ -1177,6 +1184,15 @@ class AgentChatService:
                 notice = ""
             if notice:
                 head += [notice, ""]
+        # 别的 bot 留的话跟在 worker 回报后面：都是"这一轮开始前先知道的事"，
+        # 但一个是你派的临时工，一个是平级角色，分开讲免得混成同一件事。
+        if persona is None and self.inbox_provider is not None:
+            try:
+                inbox = str(self.inbox_provider(bot_id) or "").strip()
+            except Exception:  # noqa: BLE001 - 取不到就当没有
+                inbox = ""
+            if inbox:
+                head += [inbox, ""]
 
         # 档位：任务回合显式给了就按给的（派活本来就要动手，一律 act）；聊天回合
         # 沿用 Bot 设置，取不到/取错都退回 act（不限制），只有 read 才用受限文案。
@@ -1706,12 +1722,13 @@ class AgentChatService:
     # ---------- worker 工具的注入 ----------
 
     def _mcp_for(self, depth: int) -> str:
-        """只有对话回合（depth=0）拿得到派活工具。
+        """每一层都给 MCP 配置，**能看见哪些工具由 MCP 那边按 depth 决定**。
 
-        深度到顶的回合（worker 自己）**连 MCP 配置都不给**：工具表里根本没有那几个
-        工具，模型也就无从来试。后端另有一道 depth 校验兜底。
+        以前这里 depth>0 直接返回 ""，本意是"worker 不许派活"。但这样一来 worker
+        连一个工具都没有，它就没法用 worker_ask 提问、worker_note 报进展 —— 工具面
+        的闸应该由 ``mcp_server.tools()`` 按 depth 收，而不是靠不给配置。
         """
-        if int(depth or 0) > 0 or not self.mcp_config_path:
+        if not self.mcp_config_path:
             return ""
         return self.mcp_config_path
 
@@ -1814,7 +1831,7 @@ class AgentChatService:
                     "at": datetime.now().isoformat(timespec="seconds"),
                     # 系统代发的句子要标出来，前端才能画成系统话而不是「我」的气泡：
                     # kickoff 是新建 Bot 的开场，worker 是收工回报叫醒的那一轮。
-                    **({"synthetic": True} if origin in ("kickoff", "worker") else {}),
+                    **({"synthetic": True} if origin in ("kickoff", "worker", "inbox") else {}),
                     **(
                         {
                             "attachments": [
@@ -1835,6 +1852,7 @@ class AgentChatService:
             level=level,
             persona=persona,
             # 这一轮真的会带上 worker 工具时才讲边界，免得教它调不存在的工具。
+            # worker 回合（persona 不是 None）走的是 WORKER_PERSONA，不注入这一段。
             worker_tools=bool(self._mcp_for(depth)) and cli_id in MCP_CLIS,
             first_run=first_run,
         )
@@ -2121,11 +2139,38 @@ class AgentChatService:
             except Exception:  # noqa: BLE001 - 家目录取不到就用进程默认
                 cwd = None
 
+        # 先落一条交接消息：这是「回信地址」。B 中途要改范围、要问一句，就回这条；
+        # 它收工的结论还是走回答（A 这边边跑边看），不用再回一遍。
+        msg: dict[str, Any] = {}
+        if self.messages is not None:
+            try:
+                msg = self.messages.add(
+                    from_bot=bot_id,
+                    from_name=me,
+                    to_bot=target.bot_id,
+                    type="handoff",
+                    subject=str(user_text or "").strip().splitlines()[0][:80] if user_text else "",
+                    body=str(user_text or ""),
+                )
+            except Exception:  # noqa: BLE001 - 记不下地址也不能把接力挡住
+                logger.warning("写交接消息失败 bot=%s -> %s", bot_id, target.bot_id, exc_info=True)
+                msg = {}
+
+        prompt = build_prompt(
+            requester=me,
+            user_text=user_text,
+            answer=answer,
+            relay=(
+                {"msg_id": str(msg.get("id") or ""), "thread_id": str(msg.get("thread_id") or "")}
+                if msg
+                else None
+            ),
+        )
         try:
             chat_id = self.start(
                 bot_id=target.bot_id,
                 cli_id=str(row.get("cliId") or ""),
-                message=build_prompt(requester=me, user_text=user_text, answer=answer),
+                message=prompt,
                 # 接力轮不带你私聊的历史，也不写进它的历史：它只是被叫来看一眼。
                 with_history=False,
                 record=False,
@@ -2133,6 +2178,12 @@ class AgentChatService:
             )
         except BotBusy:
             # 上面查过一次，这里只是补上"查完到开跑之间"那点空隙。
+            # 交接消息没送出去：抽掉，别留在 B 的收件箱里假装有人交给它活。
+            if self.messages is not None and msg:
+                try:
+                    self.messages.discard(str(msg.get("id") or ""))
+                except Exception:  # noqa: BLE001
+                    logger.warning("撤回交接消息失败", exc_info=True)
             yield {
                 "type": "handoff",
                 "botId": target.bot_id,
@@ -2167,6 +2218,23 @@ class AgentChatService:
         except asyncio.CancelledError:
             # 外层（主人点了中断 / 断了）被取消，接力那一轮不能留在后台偷偷跑。
             self.abort(target.bot_id)
+            # 答出来的东西没人接了：留一条未读在消息台账里，A 下次进来能看到
+            # "B 干到这儿被中断了"，而不是什么都没有。
+            if self.messages is not None and msg:
+                try:
+                    self.messages.add(
+                        from_bot=target.bot_id,
+                        from_name=target.name,
+                        to_bot=bot_id,
+                        type="status",
+                        subject="交接被中断",
+                        body="你交给我的这件事，跑到一半被中断了（你那一轮被取消）。"
+                        + (f"中断前最后一段：{final[:500]}" if final else ""),
+                        thread_id=str(msg.get("thread_id") or ""),
+                        reply_to=str(msg.get("id") or ""),
+                    )
+                except Exception:  # noqa: BLE001 - 记录失败不能盖住原来的取消
+                    logger.warning("记录中断回执失败", exc_info=True)
             raise
 
         if not final:
@@ -2184,8 +2252,27 @@ class AgentChatService:
                 "text": final,
                 "at": datetime.now().isoformat(timespec="seconds"),
                 "ok": True,
+                # 挂上这次交接的地址：以后要查"这句回答对应哪次派活"能查得到。
+                **({"msgId": str(msg.get("id") or "")} if msg else {}),
             },
         )
+        # 结论已经在流里给 A 看过了，台账里补一条已读的回执：不叫醒 A，
+        # 但留痕（谁接了、什么时候、结果在哪）。
+        if self.messages is not None and msg:
+            try:
+                receipt = self.messages.add(
+                    from_bot=target.bot_id,
+                    from_name=target.name,
+                    to_bot=bot_id,
+                    type="reply",
+                    subject="收工",
+                    body=final,
+                    thread_id=str(msg.get("thread_id") or ""),
+                    reply_to=str(msg.get("id") or ""),
+                )
+                self.messages.mark_read(str(receipt.get("id") or ""))
+            except Exception:  # noqa: BLE001 - 回执写不进不影响这一轮
+                logger.warning("写收工回执失败", exc_info=True)
 
     def abort(self, bot_id: str) -> bool:
         """中断该 Bot 正在跑的一轮。

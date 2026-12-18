@@ -561,6 +561,18 @@ body::after {
   font-size: 13px;
 }
 
+/* 后台 worker 回报：默认收起 —— 标题一行 + 每个 worker 一行摘要，全文藏在按钮后 */
+.notice-head { color: var(--ink-2, var(--ink-3)); font-weight: 500; margin-bottom: 4px; }
+.notice-list { display: flex; flex-direction: column; gap: 1px; }
+.notice-row { color: var(--ink-3); }
+.notice-full { white-space: pre-wrap; color: var(--ink-3); }
+.notice-toggle {
+  margin-top: 5px; padding: 0; border: 0; background: none;
+  color: var(--ink-3); font: inherit; font-size: 12px; cursor: pointer;
+  text-decoration: underline; text-underline-offset: 2px; opacity: .8;
+}
+.notice-toggle:hover { opacity: 1; color: var(--ink); }
+
 .msg.ai .av { margin-top: 1px; }
 .msg-body { min-width: 0; flex: 1; padding-top: 1px; }
 .msg-name { font-size: 13px; color: var(--ink-3); margin-bottom: 5px; font-weight: 500; }

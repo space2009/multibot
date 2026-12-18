@@ -153,21 +153,38 @@ def pick_target(
 
 
 def build_prompt(*, requester: str, user_text: str, answer: str,
-                 max_answer: int = 8000, max_ask: int = 2000) -> str:
-    """交给接手那个 Bot 的一轮 prompt：原任务 + 交付物 + 该干什么。"""
+                 max_answer: int = 8000, max_ask: int = 2000,
+                 relay: Mapping[str, str] | None = None) -> str:
+    """交给接手那个 Bot 的一轮 prompt：原任务 + 交付物 + 该干什么。
+
+    ``relay`` 给了就附上这次交接的回信地址（msg / thread）：接手的人中途要改范围、
+    要问一句、或者发现前提错了，可以回一条，而不是闷头干到底。
+    """
     body = answer.strip()
     if len(body) > max_answer:
         body = body[:max_answer] + "\n…（后面还有，已截断）"
     asked = user_text.strip()
     if len(asked) > max_ask:
         asked = asked[:max_ask] + "…"
-    return (
+    text = (
         f"「{requester}」刚做完一件事，把结果交给你看。\n\n"
         f"主人对它说的是：\n{asked}\n\n"
         f"它的回复是：\n{body}\n\n"
         f"你是接手的人：按你自己的职责审一遍——指出问题、给出能直接照做的修改意见；"
         f"确实没问题就明确说通过。不要复述原文，不要整篇重写。"
     )
+    if relay:
+        msg_id = str(relay.get("msg_id") or "")
+        thread_id = str(relay.get("thread_id") or "")
+        if msg_id:
+            text += (
+                f"\n\n[这次交接的地址]\n"
+                f"- 消息 {msg_id}，线 {thread_id}\n"
+                f"- 中途有变化（改了范围、卡住了、要先确认）就用 "
+                f"bot_reply(msg=\"{msg_id}\", body=\"...\") 回「{requester}」，它那边会收到。\n"
+                f"- 收工的结论直接写在回答里（它就在这条流里看），不用再 reply 一遍。"
+            )
+    return text
 
 
 __all__ = ["Target", "build_prompt", "find_target", "find_targets", "mask", "pick_target"]

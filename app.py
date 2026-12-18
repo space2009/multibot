@@ -45,6 +45,7 @@ from core.agent_groups import (  # noqa: E402
 from core.agent_options import attach_agent_options_routes  # noqa: E402
 from core.capabilities import CapabilityStore, attach_capability_routes  # noqa: E402
 from core.cli_install import InstallManager, attach_cli_install_routes  # noqa: E402
+from core.messages import MessageStore, attach_message_routes  # noqa: E402
 from core.workers import WorkerRuntime  # noqa: E402
 from core.workers.routes import attach_worker_routes  # noqa: E402
 
@@ -119,6 +120,10 @@ def build_app() -> FastAPI:
         default_verify=os.environ.get("MULTIBOT_WORKER_VERIFY") or "",
     )
     holder["workers"] = workers
+    # bot 之间的消息台账（@ 接力的回信地址）。chat 靠它留地址、注入未读。
+    messages = MessageStore(state / "messages.json")
+    chat.messages = messages
+    chat.inbox_provider = messages.inbox_text
     # 上一个后端留下的 worker 都是孤儿：先杀进程树再收账，别让它们继续改文件。
     workers.startup_reconcile()
     # 把 MCP 配置写到状态目录，对话回合的 CLI 就靠它拿到 spawn_worker 这批工具。
@@ -141,13 +146,17 @@ def build_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         def _wake_idle_parents() -> None:
-            """worker 收工了就把空着的父 bot 叫醒接着干 —— 「干完回来」。
+            """有货就把空着的 bot 叫醒接着干：worker 的回报/提问、别的 bot 留的话。
+
+            两条通道共用这一次唤醒（一次一轮，别为了两段话把它叫起来两次）。
 
             三条边界：
-            - 父 bot 正在跑就不叫：那一轮开头本来就会把回报注入进 prompt，插进去只会打架；
-            - 叫醒用的正是那条回报正文，所以 notice 在这里已经被取走，``_build_prompt``
-              再取是空的，同一个回报不会说两遍；
-            - 停用 / 没绑 CLI / BotBusy 一律跳过，不能因为叫不醒就把回报丢了再叫一遍。
+            - 正在跑就不叫：那一轮开头本来就会把它们注入进 prompt，插进去只会打架；
+            - 叫醒用的正是那段正文，所以在这里已经被取走，``_build_prompt``
+              再取是空的，同一段不会说两遍；
+            - 停用 / 没绑 CLI / BotBusy 一律跳过，不能因为叫不醒就把内容丢了再叫一遍。
+            - 进展（worker 的 note）不叫醒：``pending`` 只数完工回报和待答提问，
+              一条"我还在干"不值得起一轮。
             """
             for bot in bot_store.list():
                 bot_id = str(bot.get("id") or "")
@@ -156,18 +165,29 @@ def build_app() -> FastAPI:
                 if not bot.get("cliId"):
                     continue
                 try:
-                    if workers.pending(bot_id) <= 0:
-                        continue
                     if chat.is_running(bot_id):
                         continue
-                    text = workers.notice_text(bot_id)
+                    has_notice = workers.pending(bot_id) > 0
+                    has_inbox = messages.count_unread(bot_id) > 0
+                    if not has_notice and not has_inbox:
+                        continue
+                    parts = []
+                    if has_notice:
+                        notice = workers.notice_text(bot_id)
+                        if notice:
+                            parts.append(notice)
+                    if has_inbox:
+                        inbox = messages.inbox_text(bot_id)
+                        if inbox:
+                            parts.append(inbox)
+                    text = "\n\n".join(parts)
                     if not text:
                         continue
                     chat.start(
                         bot_id=bot_id,
                         cli_id=str(bot.get("cliId") or ""),
                         message=text,
-                        origin="worker",
+                        origin="inbox" if has_inbox else "worker",
                     )
                 except BotBusy:
                     continue
@@ -234,6 +254,10 @@ def build_app() -> FastAPI:
     attach_capability_routes(app, store=capabilities, bot_store=bot_store)
     attach_worker_routes(app, runtime=workers)
     app.state.workers = workers
+    # bot 之间的消息台账：@ 接力的回信地址。跟 sessions.json 分开存 ——
+    # 会话历史是给模型看的话，消息是给调度看的台账。
+    attach_message_routes(app, store=messages, bots=bot_store.list, token=workers.token)
+    app.state.messages = messages
 
     @app.get("/healthz", name="healthz")
     def healthz() -> dict[str, object]:

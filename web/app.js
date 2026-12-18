@@ -28,6 +28,9 @@ const state = {
   // 是否黏底跟随：用户往上翻阅读就暂停，期间新消息不抢滚动位置，
   // 底部浮出圆形 ↓ 按钮，点回最新再恢复跟随。
   followLatest: true,
+  // 整包重建历史期间置真：这时的滚动是逐条 DOM 插入的副产物，没有意义，
+  // 攒到最后一次性落位（pinToBottom），否则会变成一路滑到底的动画。
+  batching: false,
   editingId: null,
   menuBotId: null,
   history: [],
@@ -132,9 +135,32 @@ function messageBox() {
 
 function scrollBottom() {
   // 翻上去阅读期间，新消息 / 流式增量都不抢滚动位置。
-  if (!state.followLatest) return;
+  if (state.batching || !state.followLatest) return;
   const box = messageBox();
   box.scrollTop = box.scrollHeight;
+}
+
+function pinToBottom() {
+  // 进会话的一次性落位：.messages 上是 scroll-behavior:smooth，直接赋 scrollTop
+  // 会被渲染成一段从顶部滑下来的动画，中途的 scroll 事件还会把 followLatest 判成
+  // false、永久停在半路。落位这一下必须瞬时，所以临时压掉平滑。
+  const box = messageBox();
+  const apply = () => {
+    const prev = box.style.scrollBehavior;
+    box.style.scrollBehavior = "auto";
+    box.scrollTop = box.scrollHeight;
+    if (prev) box.style.scrollBehavior = prev;
+    else box.style.removeProperty("scroll-behavior");
+  };
+  apply();
+  // 代码块高亮、工具行这些会在本帧之后才撑开高度，差出一行的距离。
+  // 下一帧再校一次，仍然瞬时；这期间人要真往上翻了就不再拽回来。
+  requestAnimationFrame(() => {
+    if (state.followLatest) apply();
+  });
+  // 落位已经到底，跟随状态直接归位；别等异步 scroll 事件再算一遍。
+  state.followLatest = true;
+  updateJumpLatest();
 }
 
 function atBottom() {
@@ -804,18 +830,22 @@ async function loadGroupMessages() {
       return;
     }
     $("#messages").innerHTML = "";
-    for (const row of rows) {
-      if (row.role === "user") {
-        addMessage("user", row.text || "");
-        continue;
+    state.batching = true;
+    try {
+      for (const row of rows) {
+        if (row.role === "user") {
+          addMessage("user", row.text || "");
+          continue;
+        }
+        const who =
+          botByName(row.author) ||
+          (row.author ? { id: row.botId || "", name: row.author } : null);
+        addMessage("assistant", row.text || "", null, who);
       }
-      const who =
-        botByName(row.author) ||
-        (row.author ? { id: row.botId || "", name: row.author } : null);
-      addMessage("assistant", row.text || "", null, who);
+    } finally {
+      state.batching = false;
     }
-    scrollBottom();
-    updateJumpLatest();
+    pinToBottom();
   } catch (err) {
     if (state.currentGroupId !== gid) return;
     $("#messages").innerHTML = `<div class="err">读取群记录失败：${err.message}</div>`;
@@ -1851,6 +1881,61 @@ function streamMd(el, chunk) {
 
 /* ---------------- 会话 ---------------- */
 
+/* 后台 worker 回报：整块是一段很长的收工摘要。默认收起成「标题 + 每个 worker
+   一行」，要看全文自己点开，不让它一进来就糊满一屏。 */
+const WORKER_NOTICE = /^\s*\[后台\s*worker\s*回报/;
+
+function clipText(text, n) {
+  const s = String(text || "");
+  return s.length > n ? s.slice(0, n).trimEnd() + "…" : s;
+}
+
+function renderWorkerNotice(bubble, text) {
+  const lines = String(text || "").split("\n");
+  const head = (lines.shift() || "").trim();
+  const rows = [];
+  const rest = [];
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    rest.push(line);
+    if (/^[-·]\s*worker-/.test(line)) rows.push(line.replace(/^[-·]\s*/, ""));
+  }
+
+  const headEl = document.createElement("div");
+  headEl.className = "notice-head";
+  headEl.textContent = head;
+
+  const list = document.createElement("div");
+  list.className = "notice-list";
+  for (const row of rows) {
+    const el = document.createElement("div");
+    el.className = "notice-row";
+    el.textContent = clipText(row, 68);
+    list.append(el);
+  }
+  if (!rows.length) list.hidden = true;
+
+  const full = document.createElement("div");
+  full.className = "notice-full";
+  full.textContent = rest.join("\n");
+  full.hidden = true;
+
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "notice-toggle";
+  btn.textContent = "展开全文";
+  btn.addEventListener("click", () => {
+    const open = !full.hidden;
+    full.hidden = open;
+    list.hidden = !open || !rows.length;
+    btn.textContent = open ? "展开全文" : "收起";
+    if (!open) scrollBottom();
+  });
+
+  bubble.append(headEl, list, full, btn);
+}
+
 function addMessage(role, text, atts, who, synthetic) {
   const wrap = document.createElement("div");
   wrap.className = role === "user" ? "msg me" : "msg ai";
@@ -1860,8 +1945,14 @@ function addMessage(role, text, atts, who, synthetic) {
     const bubble = document.createElement("div");
     // synthetic：系统代发的那句（新建 Bot 的首轮开场），画灰，不能看着像主人说的。
     bubble.className = synthetic ? "bubble sys" : "bubble";
-    bubble.textContent = text || "";
-    if (atts && atts.length) bubble.append(buildAttachmentPreview(atts));
+    if (synthetic && WORKER_NOTICE.test(text || "")) {
+      // 后台 worker 的回报是一整段收工摘要，铺开会糊满一屏：默认只留标题 +
+      // 每个 worker 一行，要看全文自己点开。
+      renderWorkerNotice(bubble, text || "");
+    } else {
+      bubble.textContent = text || "";
+      if (atts && atts.length) bubble.append(buildAttachmentPreview(atts));
+    }
     wrap.append(bubble);
   } else {
     // who：接力过来发言的另一个 Bot。不给就是当前这个会话的 Bot。
@@ -1910,17 +2001,21 @@ async function loadHistory() {
       return;
     }
     $("#messages").innerHTML = "";
-    for (const row of rows) {
-      // author 是接力过来发言的另一个 Bot；按名字找回它的身份拿头像配色。
-      const who = row.author
-        ? state.bots.find((b) => b.name === row.author) || { id: "", name: row.author }
-        : null;
-      const el = addMessage(row.role === "user" ? "user" : "assistant", row.text || "", row.attachments || [], who, row.synthetic);
-      // 这一轮的过程：气泡顶部一行，默认收起，点开才去拉工具调用和思考。
-      if (row.role !== "user" && row.chatId) attachHistoryWork(el, row.chatId, row.toolCount || 0);
+    state.batching = true;
+    try {
+      for (const row of rows) {
+        // author 是接力过来发言的另一个 Bot；按名字找回它的身份拿头像配色。
+        const who = row.author
+          ? state.bots.find((b) => b.name === row.author) || { id: "", name: row.author }
+          : null;
+        const el = addMessage(row.role === "user" ? "user" : "assistant", row.text || "", row.attachments || [], who, row.synthetic);
+        // 这一轮的过程：气泡顶部一行，默认收起，点开才去拉工具调用和思考。
+        if (row.role !== "user" && row.chatId) attachHistoryWork(el, row.chatId, row.toolCount || 0);
+      }
+    } finally {
+      state.batching = false;
     }
-    scrollBottom();
-    updateJumpLatest();
+    pinToBottom();
   } catch (err) {
     if (state.currentId !== botId) return;
     $("#messages").innerHTML = `<div class="err">读取会话失败：${err.message}</div>`;

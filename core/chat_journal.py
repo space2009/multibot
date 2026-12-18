@@ -433,11 +433,19 @@ class ChatJournal:
         return len(ids)
 
     def _prune(self, bot_id: str) -> None:
-        """每个 Bot 只留最近 200 轮：清的是旧记录，不是「容量上限」。"""
+        """每个 Bot 只留最近 200 轮：清的是旧记录，不是「容量上限」。
+
+        额度按**父 Bot** 算，不是按 bot_id 字面值算：worker 的 bot_id 是
+        ``父id~worker-xxxx``，每派一次活就是一个新 id、只有一轮，按 id 精确
+        匹配的话它永远掉不进保留窗口，日志就无界长下去。所以父 Bot 和它派
+        出去的所有 worker 共用同一份额度，谁更老谁先被顶掉。
+        """
+        root = str(bot_id).split("~", 1)[0]
         with self._lock:
             rows = self._conn.execute(
-                "select chat_id from journal_state where bot_id=? order by started_at desc",
-                (bot_id,),
+                "select chat_id from journal_state where bot_id=? or bot_id like ?"
+                " order by started_at desc",
+                (root, f"{root}~worker-%"),
             ).fetchall()
             stale = [str(row["chat_id"]) for row in rows[_KEEP_CHATS_PER_BOT:]]
             for chat_id in stale:

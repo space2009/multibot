@@ -77,7 +77,11 @@ def _call(method: str, path: str, payload: dict[str, Any] | None = None, *, time
         return {"raw": body[:2000]}
 
 
-def _spawn_tools() -> list[dict[str, Any]]:
+def _bot_tools() -> list[dict[str, Any]]:
+    """只有 bot（depth=0）拿得到的工具：派 worker + 给别的 bot 留话。
+
+    worker 看不到这一组：它是一次性的，既不能再派活，也没有"另一个 bot"这个概念。
+    """
     return [
         {
             "name": "spawn_worker",
@@ -116,9 +120,123 @@ def _spawn_tools() -> list[dict[str, Any]]:
                 "required": ["id"],
             },
         },
+        {
+            "name": "worker_answer",
+            "description": (
+                "回答你某个 worker 中途的提问（它用 worker_ask 问的，正卡在那一句上等）。"
+                "答案一落，它立刻接着干。答不上就直说「按你说的办 / 先按 A 方案」，"
+                "一句话也是答案 —— 不答它就干等到超时，然后自己拍板。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "worker_id": {"type": "string", "description": "哪个 worker（提问里写着 id）"},
+                    "ask_id": {"type": "string", "description": "哪个问题（提问里写着 ask-xxxxxxxx）"},
+                    "answer": {"type": "string", "description": "你的答复"},
+                },
+                "required": ["worker_id", "ask_id", "answer"],
+            },
+        },
+        {
+            "name": "bot_send",
+            "description": (
+                "给另一个 bot 留一条消息（不是派 worker：worker 是你自己的一次性执行进程，"
+                "bot 是界面上那个长期角色）。type：handoff=把活交给他、question=问他一句、"
+                "status=只报一句不指望回。他会在下一个回合看到，忙的话不会被打断。"
+                "**只在真的需要另一个角色接手/确认时才用**；主人 @ 出来的交接已经自动带上地址，"
+                "那种情况直接在他给你的消息上 bot_reply，不要另开一条。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "to": {"type": "string", "description": "对方 bot 的名字或 id"},
+                    "type": {
+                        "type": "string",
+                        "enum": ["handoff", "question", "status"],
+                        "description": "默认 handoff",
+                    },
+                    "subject": {"type": "string", "description": "一句话标题，对方列表里能看到"},
+                    "body": {"type": "string", "description": "正文：要他做什么、背景、验收标准"},
+                    "thread": {
+                        "type": "string",
+                        "description": "接着哪条线（t-xxxxxxxx）；开新的就留空",
+                    },
+                },
+                "required": ["to", "body"],
+            },
+        },
+        {
+            "name": "bot_reply",
+            "description": (
+                "回一条别的 bot 发给你的消息。用于中途反馈：已接手、改了范围、卡住了、"
+                "做完了。他那边会收到这条（空闲会被叫醒，忙就等他下一个回合）。"
+                "收工的结论照常写在回答里，别只 reply 不说话。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "msg": {"type": "string", "description": "回哪条消息（m-xxxxxxxx）"},
+                    "body": {"type": "string", "description": "要说什么"},
+                },
+                "required": ["msg", "body"],
+            },
+        },
+        {
+            "name": "bot_inbox",
+            "description": "看还有没有别的 bot 留给你、你还没看的消息。一般不用主动调：每个回合开头会自动给你。",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
     ]
 
 
+def _worker_tools() -> list[dict[str, Any]]:
+    """worker 自己能用的就这两件：报进展、提问等答案。
+
+    其余工具（合并、停止、清理、看别人输出）都是派活方的权力，不给 worker ——
+    它是一次性执行进程，越权去停别人或合工作树只会把事搞乱。
+    """
+    return [
+        {
+            "name": "worker_ask",
+            "description": (
+                "停下来问派你活的那个 bot 一个问题，并原地等回答。"
+                "只在「猜错就白干、而且你自己查不出来」时用（选哪套互斥方案、要不要动任务外的目录），"
+                "一次任务最多问两次。问题和你的倾向一起写清楚，给 options 更好答。"
+                "等不到回答（超时）不算失败：按最稳妥的做法继续，并在结论里写明你按什么处理的。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "要问什么，说清背景和你倾向哪个"},
+                    "options": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：把候选做法列出来，最多 6 条",
+                    },
+                    "timeout": {
+                        "type": "integer",
+                        "description": "最多等多少秒，默认 600，上限 1800",
+                    },
+                },
+                "required": ["question"],
+            },
+        },
+        {
+            "name": "worker_note",
+            "description": (
+                "报一句进展给派你活的 bot（跑通了、换路线了、发现前提错了）。"
+                "说完立刻继续干，不要等回应 —— 它会在下一个回合看到，不会打断你。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"text": {"type": "string", "description": "一句话，说清进展或变化"}},
+                "required": ["text"],
+            },
+        },
+    ]
+
+
+# 派活方（bot）才该有的工具：看、等、停、合、清。worker 看不到这一组。
 COMMON_TOOLS: list[dict[str, Any]] = [
     {
         "name": "worker_list",
@@ -232,8 +350,17 @@ COMMON_TOOLS: list[dict[str, Any]] = [
 
 
 def tools() -> list[dict[str, Any]]:
-    """深度到顶的会话（worker 自己）看不到派活工具：这是闸的第一层。"""
-    return ([] if _depth() >= 1 else _spawn_tools()) + COMMON_TOOLS
+    """工具面按 depth 分：
+
+    - bot（depth=0）：派活 + 管工人 + 回答提问 + 跟别的 bot 说话；
+    - worker（depth>=1）：只有 worker_ask / worker_note。合并、停止、清理这些
+      是派活方的权力，不往下发。
+
+    这是闸的第一层（工具表里就没有），后端另有一道校验兜底。
+    """
+    if _depth() >= 1:
+        return _worker_tools()
+    return _bot_tools() + COMMON_TOOLS
 
 
 def _text(payload: Any) -> dict[str, Any]:
@@ -252,7 +379,37 @@ def _require_id(args: dict[str, Any]) -> str:
     return value
 
 
+def _self_worker(args: dict[str, Any] | None = None) -> str:
+    """worker 自己的 id。
+
+    worker 是拿合成 bot id 跑的（``<父bot>~<workerId>``），它自己根本没有 id 这个概念，
+    所以默认从环境里那个合成 id 的后半段取；显式传了就用传的（GUI/调试用）。
+    """
+    explicit = str((args or {}).get("id") or (args or {}).get("worker_id") or "").strip()
+    if explicit:
+        return explicit
+    if "~" in PARENT_BOT:
+        return PARENT_BOT.rsplit("~", 1)[-1].strip()
+    return os.environ.get("MULTIBOT_WORKER_ID", "").strip()
+
+
+def _bot_only() -> dict[str, Any] | None:
+    """bot 间那三个工具的第二道闸：工具表里已经不给 worker，直接点名调用也拦住。"""
+    if _depth() >= 1:
+        return _error("你是 worker，不能跟别的 bot 发消息；有事先报给派你活的那个 bot。")
+    return None
+
+
+# worker 这一层唯一允许的工具。工具表里只列这两个，这里再兜一道：
+# 模型有时会照着别处见过的名字硬调，硬调也不能成。
+_WORKER_TOOL_NAMES = frozenset({"worker_ask", "worker_note"})
+
+
 def handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if _depth() >= 1 and name not in _WORKER_TOOL_NAMES:
+        return _error(
+            f"你这一层只有 worker_ask（提问）和 worker_note（报进展）两个工具，没有 {name}。"
+        )
     try:
         if name == "spawn_worker":
             if _depth() >= 1:
@@ -300,6 +457,91 @@ def handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     timeout=min(timeout, 900) + 30,
                 )
             )
+        if name == "worker_note":
+            wid = _self_worker(args)
+            if not wid:
+                return _error("认不出自己是哪个 worker（缺 MULTIBOT_WORKER_BOT）")
+            return _text(_call("POST", f"/ai/workers/{wid}/note", {"text": str(args.get("text") or "")}))
+        if name == "worker_ask":
+            wid = _self_worker(args)
+            if not wid:
+                return _error("认不出自己是哪个 worker（缺 MULTIBOT_WORKER_BOT）")
+            raw = args.get("timeout")
+            timeout = 600 if raw in (None, "") else int(raw)
+            timeout = max(5, min(timeout, 1800))
+            options = args.get("options")
+            if isinstance(options, str):
+                options = [options]
+            return _text(
+                _call(
+                    "POST",
+                    f"/ai/workers/{wid}/ask",
+                    {
+                        "question": str(args.get("question") or ""),
+                        "options": [str(o) for o in (options or [])][:6],
+                        "timeout": timeout,
+                    },
+                    # 后端那一头要阻塞等，HTTP 超时必须比它大，否则客户端先断。
+                    timeout=timeout + 30,
+                )
+            )
+        if name == "worker_answer":
+            wid = _require_id(args)
+            ask_id = str(args.get("ask_id") or "").strip()
+            if not ask_id:
+                return _error("缺 ask_id：要回答哪个问题？（提问那段里写着 ask-xxxxxxxx）")
+            return _text(
+                _call(
+                    "POST",
+                    f"/ai/workers/{wid}/asks/{ask_id}/answer",
+                    {"answer": str(args.get("answer") or "")},
+                )
+            )
+        if name == "bot_send":
+            if (blocked := _bot_only()) is not None:
+                return blocked
+            if not PARENT_BOT:
+                return _error("认不出自己是谁（缺 MULTIBOT_WORKER_BOT），不能发消息")
+            to_ref = str(args.get("to") or "").strip()
+            body = str(args.get("body") or "")
+            if not to_ref or not body.strip():
+                return _error("要给谁发、发什么？to 和 body 都要有")
+            return _text(
+                _call(
+                    "POST",
+                    "/ai/messages/send",
+                    {
+                        "fromBotId": PARENT_BOT,
+                        "toBotId": to_ref,
+                        "type": str(args.get("type") or "handoff"),
+                        "subject": str(args.get("subject") or ""),
+                        "body": body,
+                        "threadId": str(args.get("thread") or args.get("thread_id") or ""),
+                    },
+                )
+            )
+        if name == "bot_reply":
+            if (blocked := _bot_only()) is not None:
+                return blocked
+            msg_id = str(args.get("msg") or args.get("msg_id") or args.get("id") or "").strip()
+            body = str(args.get("body") or "")
+            if not msg_id:
+                return _error("缺 msg：要回哪一条？（列表里写着 m-xxxxxxxx）")
+            if not body.strip():
+                return _error("回什么？body 是空的")
+            return _text(
+                _call(
+                    "POST",
+                    f"/ai/messages/{msg_id}/reply",
+                    {"fromBotId": PARENT_BOT, "body": body},
+                )
+            )
+        if name == "bot_inbox":
+            if (blocked := _bot_only()) is not None:
+                return blocked
+            if not PARENT_BOT:
+                return _error("认不出自己是谁（缺 MULTIBOT_WORKER_BOT）")
+            return _text(_call("GET", f"/ai/messages/inbox?botId={PARENT_BOT}"))
         if name == "worker_stop":
             wid = _require_id(args)
             return _text(_call("POST", f"/ai/workers/{wid}/stop", {"reason": str(args.get("reason") or "")}))

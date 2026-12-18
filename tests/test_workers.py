@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -241,6 +242,70 @@ with tempfile.TemporaryDirectory() as tmp:
     check("分支留着", f"mb/{row['id']}" in git(["branch", "--list", f"mb/{row['id']}"], repo))
     check("台账标 pruned", runtime.store.get(row["id"])["state"] == "pruned")
 
+# ---------------- 中途通道：进展 / 提问 / 回答 ----------------
+print("中途通道")
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    repo = make_repo(root)
+    chat = FakeChat()
+    runtime = WorkerRuntime(
+        chat=chat, bot_store=FakeBots(), project_root=repo, state_dir=root / "state"
+    )
+    row = asyncio.run(runtime.spawn(parent_bot_id="bot-1", prompt="干一件事", repo=str(repo)))
+    wid = row["id"]
+
+    # 进展：落台账，但不叫醒父 bot
+    runtime.note(wid, "第一步  跑通了")
+    check("进展落进台账", runtime.store.pending_notices("bot-1", kinds=("note",)) == 1)
+    check("进展不叫醒父 bot", runtime.pending("bot-1") == 0)
+
+    # 提问：worker 那边阻塞，父 bot 这边答
+    box: dict = {}
+
+    def _ask() -> None:
+        box["r"] = runtime.ask(wid, "用 A 还是 B？", options=["A 方案", "B 方案"], timeout=60)
+
+    worker_thread = threading.Thread(target=_ask, daemon=True)
+    worker_thread.start()
+    for _ in range(100):
+        if runtime.store.asks_of(wid, pending_only=True):
+            break
+        time.sleep(0.05)
+    asks = runtime.store.asks_of(wid, pending_only=True)
+    check("提问挂成 pending", len(asks) == 1, str(asks))
+    check("提问会叫醒父 bot", runtime.pending("bot-1") == 1)
+    text = runtime.notice_text("bot-1")
+    check("提问进到回合边界", "用 A 还是 B" in text and "worker_answer" in text, text[:300])
+    check("提问带候选", "A 方案" in text)
+    check("提问没被清账（还 pending 就每轮再提醒）", "worker_answer" in runtime.notice_text("bot-1"))
+    late = runtime.answer(wid, asks[0]["id"], "用 A 方案")
+    worker_thread.join(10)
+    check("答案回到 worker", box.get("r", {}).get("status") == "answered"
+          and box["r"]["answer"] == "用 A 方案", str(box.get("r"))[:200])
+    check("答完就不再提醒", "worker_answer" not in runtime.notice_text("bot-1"))
+    check("答过的不能被覆盖", late["ok"] is True
+          and runtime.answer(wid, asks[0]["id"], "改成 B")["status"] == "already")
+
+    # 超时：不算失败，留一句给父 bot
+    started = time.time()
+    out = runtime.ask(wid, "没人会答我", timeout=5)
+    check("超时不算失败", out.get("status") == "timeout", str(out)[:200])
+    check("超时等满了才返回", time.time() - started >= 4)
+    check("超时留话给父 bot", "没等到回答" in runtime.notice_text("bot-1"))
+    check("超时后不能再答", runtime.answer(wid, out["id"], "补一句")["status"] == "expired")
+
+    # 收工：走原来的回报通道
+    chat.journal.states[row["chat_id"]]["status"] = "done"
+    chat.journal.texts[row["chat_id"]] = "做完了"
+    runtime.sweep_once()
+    check("收工回报还正常", "已收工" in runtime.notice_text("bot-1"))
+    try:
+        runtime.ask(wid, "收工之后还能问吗")
+        check("收工后不许再提问", False)
+    except WorkerError as exc:
+        check("收工后不许再提问", exc.code == "not_running", exc.code)
+
+
 # ---------------- MCP 工具面 ----------------
 print("MCP")
 from core.workers import mcp_server  # noqa: E402
@@ -251,7 +316,26 @@ os.environ["MULTIBOT_WORKER_DEPTH"] = "1"
 names1 = {tool["name"] for tool in mcp_server.tools()}
 check("对话回合能派活", "spawn_worker" in names0)
 check("worker 回合看不到派活工具", "spawn_worker" not in names1)
-check("worker 回合仍能查状态", "worker_status" in names1)
+check("worker 回合只有提问与报进展", names1 == {"worker_ask", "worker_note"}, str(sorted(names1)))
+check("worker 不能停别人/合工作树", not ({"worker_stop", "worker_merge", "worker_prune"} & names1))
+check("bot 能回答 worker 的提问", "worker_answer" in names0)
+check("worker 拿不到 worker_answer", "worker_answer" not in names1)
+check("worker 能提问与报进展", {"worker_ask", "worker_note"} <= names1)
+check("bot 不需要提问工具（它是被问的一方）", "worker_ask" not in names0)
+check("bot 能给别的 bot 发消息", {"bot_send", "bot_reply", "bot_inbox"} <= names0)
+check("worker 拿不到 bot 之间的工具", not ({"bot_send", "bot_reply", "bot_inbox"} & names1))
+_os_depth = os.environ.get("MULTIBOT_WORKER_DEPTH")
+os.environ["MULTIBOT_WORKER_DEPTH"] = "1"
+_blocked = mcp_server.handle_tool("bot_send", {"to": "质检", "body": "偷偷发一条"})
+check("worker 硬调 bot_send 也被挡", _blocked.get("isError") is True, str(_blocked)[:160])
+os.environ["MULTIBOT_WORKER_DEPTH"] = _os_depth or "0"
+
+# worker 从合成 bot id 认出自己（它自己不知道 id）
+saved = mcp_server.PARENT_BOT
+mcp_server.PARENT_BOT = "bot-1~worker-abcd1234"
+check("worker 从合成 id 认出自己", mcp_server._self_worker({}) == "worker-abcd1234")
+check("显式给 id 优先", mcp_server._self_worker({"id": "worker-zzz"}) == "worker-zzz")
+mcp_server.PARENT_BOT = saved
 
 # 协议形状：initialize → tools/list
 reply = mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",

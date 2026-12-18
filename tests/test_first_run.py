@@ -123,10 +123,11 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         "bot-x", "你好", with_history=False, level="act", persona="你是 worker", first_run=True
     )
     check("临时人格不给首轮", "## 首轮" not in pre)
-    # worker 那一轮必须拿不到 MCP 配置：工具表里没有派活工具，才谈得上深度闸。
+    # worker 那一轮也要拿 MCP 配置：它得用 worker_ask / worker_note。
+    # 「拿不到派活工具」这件事由 mcp_server.tools() 按 depth 收工具面来保证。
     chat.mcp_config_path = "mcp.json"
     check("depth=0 给 MCP 配置", chat._mcp_for(0) == "mcp.json")
-    check("depth=1 不给 MCP 配置", chat._mcp_for(1) == "")
+    check("depth=1 也给 MCP 配置（worker 要提问/报进展）", chat._mcp_for(1) == "mcp.json")
 
 # ---------------- 路由：建 Bot 后回调一次 ----------------
 print("路由：建 Bot 后回调一次")

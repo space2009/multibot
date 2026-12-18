@@ -31,7 +31,15 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import worktree
-from .store import RUNNING_STATES, TERMINAL_STATES, WorkerStore
+from .store import (
+    ASK_ANSWERED,
+    ASK_EXPIRED,
+    ASK_PENDING,
+    RUNNING_STATES,
+    TERMINAL_STATES,
+    WAKE_KINDS,
+    WorkerStore,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,13 +48,23 @@ __all__ = ["WorkerError", "WorkerRuntime", "WORKER_PERSONA"]
 _RESULT_CHARS = 20_000
 _NOTICE_CHARS = 600
 _MAX_WAIT_SEC = 900
+# 提问等答案的上限。CLI 侧对单次工具调用也有自己的超时，给太长等于让 worker
+# 干等着被掐断；默认 10 分钟，够父 bot 被叫醒后答一句。
+_ASK_DEFAULT_SEC = 600
+_ASK_MAX_SEC = 1800
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
 WORKER_PERSONA = """\
 你是 worker：一个临时会话，只做下面这一件事，做完就结束。
 
-- 没有人盯着你，**不要提问、不要等确认**，能自己查就自己查、能自己跑就自己跑。
+- 没有人盯着你：能自己查就自己查、能自己跑就自己跑，**默认自己拿主意**。
+- 只有一种情况可以停下来问：这个选择一旦猜错，活儿就白干了，而且你自己查不出来
+  （比如要在两套互斥的方案里选一套、要动不属于这个任务的目录）。这时候用 worker_ask
+  问，把选项和你的倾向写清楚，然后原地等答案 —— 一次任务里最多问两次。
+- 干到一半有值得让人知道的进展（跑通了、换路线了、发现前提是错的），用 worker_note
+  说一句，说完继续干，不要等回应。
 - 结论要落得住：改了什么文件、跑了什么命令、结果是什么。拿不到就说拿不到，不要编。
+  自己拍板过的决定，在结论里写明「我按 X 决定，因为……」，别让它悄悄过去。
 - 你不能再派 worker（没有这个能力）；需要拆活儿就直接说清怎么拆。
 - 这一轮结束即终止，不保留记忆，所以结论必须写在回答里，别指望"下次再说"。
 """
@@ -147,14 +165,20 @@ class WorkerRuntime:
         """写给 CLI 的 MCP 配置：一个 stdio server，命令就是本程序自己。
 
         打包成 exe 后没有 python 解释器可用，所以走 ``<exe> --worker-mcp``；
-        源码直跑走 ``python -m core.workers.mcp_server`` 并把项目根塞进 PYTHONPATH。
+        源码直跑走**脚本绝对路径**（``python <项目根>/core/workers/mcp_server.py``）。
+
+        为什么不用 ``-m core.workers.mcp_server``：worker 的 cwd 是隔离工作树，
+        ``-m`` 会把 cwd 放进 sys.path 最前面，于是加载的是**工作树里那份 core**——
+        工作树是从某个提交 checkout 的，拿不到没提交的改动，工具表就是旧的
+        （实测过：worker 因此看不到 worker_ask）。用脚本绝对路径，sys.path[0] 变成
+        脚本自己所在的目录，跟 cwd 无关。这个模块只依赖标准库，可以直接跑。
         """
         frozen = bool(getattr(sys, "frozen", False))
         if frozen:
             command, args = sys.executable, ["--worker-mcp"]
         else:
             command = sys.executable
-            args = ["-m", "core.workers.mcp_server"]
+            args = [str(self.project_root / "core" / "workers" / "mcp_server.py")]
         payload = {
             "mcpServers": {
                 "multibot-workers": {
@@ -499,6 +523,7 @@ class WorkerRuntime:
             parent_bot_id=str(row.get("parent_bot_id") or ""),
             state=str(row.get("state") or ""),
             excerpt=excerpt[:_NOTICE_CHARS],
+            kind="done",
         )
 
     def get(self, worker_id: str) -> dict[str, Any]:
@@ -708,22 +733,50 @@ class WorkerRuntime:
     # ---------- 回合边界回报 ----------
 
     def pending(self, bot_id: str) -> int:
-        """这个 bot 手上还有几条没送出去的 worker 回报。
+        """这个 bot 手上还有几件事值得叫醒它。
 
-        叫醒空闲父 bot 前先用它问一句：有货才叫，别让空轮把会话刷满。
+        两类：没收的完工回报、还没人答的提问。进展（note）不算 —— 一条"我还在这儿干"
+        就让空闲 bot 白起一轮，等于用进展刷它会话。
         """
-        return self.store.pending_notices(bot_id)
+        return self.store.pending_notices(bot_id, kinds=WAKE_KINDS) + len(
+            self.store.pending_asks_of_bot(bot_id)
+        )
 
     def notice_text(self, bot_id: str) -> str:
-        """父 bot 下一个回合开始时调用：把没收到的回报拼成一段，并清账。"""
+        """父 bot 下一个回合开始时调用：把该说的拼成一段，并清掉完工回报。
+
+        三段固定顺序：完工 → 提问 → 进展。完工那段必须留在最前面，前端按首行的
+        ``[后台 worker 回报`` 认这个气泡并把它折叠起来（``web/app.js`` 的 WORKER_NOTICE）。
+
+        提问不在这里清账：只要 ``asks`` 里还 pending，每轮都会再提醒一次，直到有人答
+        或它超时作废。不然父 bot 那一轮没答、notice 又已经算"送达"，worker 就干等到超时。
+        """
         rows = self.store.take_notices(bot_id)
-        if not rows:
+        pending_asks = self.store.pending_asks_of_bot(bot_id)
+        if not rows and not pending_asks:
             return ""
+        done = [r for r in rows if str(r.get("kind") or "done") == "done"]
+        notes = [r for r in rows if str(r.get("kind") or "") == "note"]
+        blocks: list[str] = []
+        if done:
+            blocks.append(self._done_block(done))
+        if pending_asks:
+            ask_text = self._ask_block(pending_asks)
+            if ask_text:
+                blocks.append(ask_text)
+        if notes:
+            blocks.append(self._note_block(notes))
+        return "\n\n".join(b for b in blocks if b)
+
+    def _meta_of(self, row: dict[str, Any]) -> tuple[str, str]:
+        wid = str(row.get("worker_id") or "")
+        meta = self.store.get(wid) or {}
+        return wid, str(meta.get("label") or "")
+
+    def _done_block(self, rows: list[dict[str, Any]]) -> str:
         lines = ["[后台 worker 回报 · 你派出去的活儿，已收工]"]
         for row in rows:
-            wid = row.get("worker_id")
-            meta = self.store.get(str(wid)) or {}
-            label = str(meta.get("label") or "")
+            wid, label = self._meta_of(row)
             state = str(row.get("state") or "")
             mark = {"done": "完成", "failed": "失败", "stopped": "被停", "orphaned": "失去执行者"}.get(
                 state, state
@@ -735,3 +788,146 @@ class WorkerRuntime:
             "看全文用 worker_output；要合并工作树用 worker_diff 看改了什么，再 worker_merge 合。"
         )
         return "\n".join(lines)
+
+    def _ask_block(self, asks: list[dict[str, Any]]) -> str:
+        lines = ["[后台 worker 提问 · 它停下来等你回答，不答就一直等到超时]"]
+        for ask in asks:
+            wid = str(ask.get("worker_id") or "")
+            meta = self.store.get(wid) or {}
+            label = str(meta.get("label") or "")
+            ask_id = str(ask.get("id") or "")
+            question = " ".join(str(ask.get("question") or "").split())
+            if not ask_id or not question:
+                continue
+            head = f"- {wid}" + (f"（{label}）" if label else "") + f"：{question}"
+            options = ask.get("options") or []
+            if options:
+                head += "\n  候选：" + " / ".join(f"{i + 1}. {o}" for i, o in enumerate(options))
+            lines.append(head)
+            lines.append(
+                f"  回答：worker_answer(worker_id=\"{wid}\", ask_id=\"{ask_id}\", answer=\"...\")"
+            )
+        if len(lines) == 1:
+            return ""
+        lines.append(
+            "答不上就直说「按 X 办」，一句话也是答案；worker 拿到答案会继续干，收工再回报你。"
+        )
+        return "\n".join(lines)
+
+    def _note_block(self, rows: list[dict[str, Any]]) -> str:
+        lines = ["[后台 worker 进展 · 还在干，中途报了一句]"]
+        for row in rows:
+            wid, label = self._meta_of(row)
+            body = " ".join(str(row.get("excerpt") or "").split())
+            lines.append(f"- {wid}" + (f"（{label}）" if label else "") + (f"：{body}" if body else ""))
+        return "\n".join(lines)
+
+    # ---------- worker 的中途通道 ----------
+
+    def note(self, worker_id: str, text: str) -> dict[str, Any]:
+        """worker 报一句进展：只落台账，不叫醒父 bot。"""
+        row = self.store.get(worker_id)
+        if row is None:
+            raise WorkerError("not_found", f"没有这个 worker：{worker_id}")
+        body = " ".join(str(text or "").split())
+        if not body:
+            raise WorkerError("empty", "note 是空的：要报什么进展？")
+        notice_id = self.store.add_notice(
+            worker_id=worker_id,
+            parent_bot_id=str(row.get("parent_bot_id") or ""),
+            state=str(row.get("state") or ""),
+            excerpt=body,
+            kind="note",
+        )
+        return {"ok": True, "id": notice_id, "hint": "已记下，父 bot 下一个回合会看到；你继续干。"}
+
+    def ask(
+        self,
+        worker_id: str,
+        question: str,
+        *,
+        options: list[str] | None = None,
+        timeout: float = 0.0,
+    ) -> dict[str, Any]:
+        """worker 停下来提问，并**阻塞等答案**。
+
+        这是同步函数，路由放在线程池里跑（跟 ``wait`` 一样），不能占事件循环。
+        等不到就返回 ``status=timeout``：不算失败，worker 自己决定怎么继续 ——
+        它是一次性轮次，没有 resume 的地方，只能就地拍板。
+        """
+        row = self.store.get(worker_id)
+        if row is None:
+            raise WorkerError("not_found", f"没有这个 worker：{worker_id}")
+        if str(row.get("state") or "") not in RUNNING_STATES:
+            raise WorkerError(
+                "not_running", f"{worker_id} 已经收工（{row.get('state')}），没办法再等答案"
+            )
+        body = " ".join(str(question or "").split())
+        if not body:
+            raise WorkerError("empty", "要问什么？把问题和你的倾向写清楚")
+        parent = str(row.get("parent_bot_id") or "")
+        limit = float(timeout or _ASK_DEFAULT_SEC)
+        limit = max(5.0, min(limit, float(_ASK_MAX_SEC)))
+        ask = self.store.add_ask(
+            worker_id=worker_id,
+            parent_bot_id=parent,
+            question=body,
+            options=list(options or []),
+            timeout=limit,
+        )
+        # 提问不落 notice：notice 一旦"送达"就不会再提醒，父 bot 那一轮没答，
+        # worker 只能干等到超时。改成 notice_text 每轮从 asks 表现算 pending。
+        deadline = time.monotonic() + limit
+        while True:
+            cur = self.store.get_ask(str(ask["id"])) or {}
+            status = str(cur.get("status") or "")
+            if status == ASK_ANSWERED:
+                return {
+                    "id": ask["id"],
+                    "status": "answered",
+                    "answer": str(cur.get("answer") or ""),
+                    "hint": "拿到答案了，按它继续干。",
+                }
+            if time.monotonic() >= deadline:
+                self.store.expire_ask(str(ask["id"]), f"{int(limit)} 秒内没有回答")
+                # 超时要留一句给父 bot：它没答，worker 自己拍了板，别让它以为还能答。
+                self.store.add_notice(
+                    worker_id=worker_id,
+                    parent_bot_id=parent,
+                    state=str(row.get("state") or ""),
+                    excerpt=f"问「{body[:80]}」没等到回答，我按最可能的做法继续了，结论里会写明。",
+                    kind="note",
+                )
+                return {
+                    "id": ask["id"],
+                    "status": "timeout",
+                    "answer": "",
+                    "hint": (
+                        "没人回答。别再问了：按你自己判断最稳妥的做法继续，并在最终结论里"
+                        "写明「这一点没等到确认，我按 X 处理」。不要空等、不要重复提问。"
+                    ),
+                }
+            time.sleep(1.0)
+
+    def answer(self, worker_id: str, ask_id: str, answer: str) -> dict[str, Any]:
+        """bot 回答 worker 的提问。答案一落，worker 那边下一拍就能取到。"""
+        row = self.store.get(worker_id)
+        if row is None:
+            raise WorkerError("not_found", f"没有这个 worker：{worker_id}")
+        body = str(answer or "").strip()
+        if not body:
+            raise WorkerError("empty", "答什么？哪怕一句「按你说的办」也算")
+        ask = self.store.get_ask(ask_id)
+        if ask is None:
+            raise WorkerError("not_found", f"没有这个问题：{ask_id}")
+        if str(ask.get("worker_id") or "") != worker_id:
+            raise WorkerError("mismatch", f"{ask_id} 不是 {worker_id} 问的")
+        current = str(ask.get("status") or "")
+        if current == ASK_ANSWERED:
+            return {"ok": False, "status": "already", "answer": str(ask.get("answer") or ""),
+                    "hint": "这个问题已经答过了，答案不会被覆盖。"}
+        if current == ASK_EXPIRED:
+            return {"ok": False, "status": "expired",
+                    "hint": "这个问题已经超时作废了，worker 按自己的判断继续了，别再答。"}
+        self.store.answer_ask(ask_id, body)
+        return {"ok": True, "status": "answered", "id": ask_id, "answer": body}
