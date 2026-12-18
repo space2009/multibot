@@ -133,7 +133,7 @@ def build_app() -> FastAPI:
         chat.worker_api_provider = workers.api_base
         chat.worker_token = workers.token
     except OSError:
-        logger.warning("写 worker 的 MCP 配置失败，本版没有派活工具", exc_info=True)
+        logger.warning("写 multibot 命令失败，本版没有派活工具", exc_info=True)
 
     # 群聊：几个 Bot + 一段共用对话。发言顺序、上下文裁剪都在 GroupChatService 里。
     groups = GroupChatService(
