@@ -3,26 +3,34 @@
     {
       "id": "live-clip",
       "name": "直播切片",
-      "version": "0.2.0",
-      "summary": "把一场直播录像切成竖屏带货短视频：本地转写、挑片段、烧字幕出片带封面；也能常驻盯 OBS 录像目录，录完自动转写待挑。",
-      "url": "live-clip-0.2.0.zip",
-      "sha256": "a7f3e78b172f85673c1ba839090813a67a9ee9f5d2891b60b0da8fb6a3c37e19"
+      "version": "0.2.1",
+      "summary": "把一场直播录像切成竖屏带货短视频：本地转写（默认 SenseVoiceSmall，模型和 Python 环境都在本机全盘自找）、挑片段、烧字幕出片带封面；也能常驻盯 OBS 录像目录，录完自动转写待挑。",
+      "url": "live-clip-0.2.1.zip",
+      "sha256": "231e523d563d83bde5339bcbaeb65de137e86a2c52fdde982fd40e78ed442c1b"
     },
     {
       "id": "ecomcut",
       "name": "爆款拆解",
-      "version": "0.1.2",
-      "summary": "采集竞品账号里挂小黄车的带货视频、按赞排序入库；再配合对话逐条拆镜头、拆话术、出复刻清单，攒成编导经验库。",
-      "url": "ecomcut-0.1.2.zip",
-      "sha256": "1af47ebf2f6555a85de723d45f393cece5efb307c1803a7dd5f4b004973569fa"
+      "version": "0.1.3",
+      "summary": "采集竞品账号里挂小黄车的带货视频、按赞排序入库；再配合对话逐条拆镜头、拆话术、出复刻清单，攒成编导经验库。转写默认 SenseVoiceSmall（funasr），模型和 Python 环境都在本机全盘自找。",
+      "url": "ecomcut-0.1.3.zip",
+      "sha256": "d014953354a37f7f61fb630d98ad91bfdd0d80cd4c03673d9976030cdf8c8662"
     },
     {
       "id": "voiceclone",
       "name": "声音克隆配音",
-      "version": "0.1.1",
-      "summary": "本地克隆音色并命名保存，之后用选定音色给短视频配音；默认按原声/字幕时间轴逐句对齐，ASR 质量优先选高规格本地模型，支持批量。",
-      "url": "voiceclone-0.1.1.zip",
-      "sha256": "0d393afc6d63c2b429bb828b086fbd3ff0d7e80c9c46803b6edc23392228be8e"
+      "version": "0.1.2",
+      "summary": "本地克隆音色并命名保存，之后用选定音色给短视频配音；默认按原声/字幕时间轴逐句对齐，转写默认 SenseVoiceSmall（funasr），模型和 Python 环境都在本机全盘自找，没装则自动退到 faster-whisper，支持批量。",
+      "url": "voiceclone-0.1.2.zip",
+      "sha256": "3d2b1f6fd22274dc15c37ea15c62f0b24374d1f87a95fcdb35228edb84d36cc8"
+    },
+    {
+      "id": "framekit",
+      "name": "网页出片",
+      "version": "0.1.0",
+      "summary": "把网页按精确时刻截帧成片：页面写 window.film.frame(t)，无头 Chromium 定位渲染、ffmpeg 编码，同一时刻永远同一张图；也能纯 ffmpeg 拼素材、烧字幕、混音轨，或用 edit.json 摆位合成。",
+      "url": "framekit-0.1.0.zip",
+      "sha256": "06a5430c00d863510695a0af78c02aa69945cf93cf040e089072c144fdb7bcec"
     }
   ]
 }
