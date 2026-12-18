@@ -1881,27 +1881,19 @@ function streamMd(el, chunk) {
 
 /* ---------------- 会话 ---------------- */
 
-/* 后台 worker 回报：整块是一段很长的收工摘要。默认收起成「标题 + 每个 worker
-   一行」，要看全文自己点开，不让它一进来就糊满一屏。 */
+/* 系统代发的长块有两类：后台 worker 的收工摘要、别的 bot 留话（带整段正文和
+   回信写法）。两类都可能很长，默认都收起成「标题 + 每条一行」，要看全文自己
+   点开，不让它一进来就糊满一屏。 */
 const WORKER_NOTICE = /^\s*\[后台\s*worker\s*回报/;
+const INBOX_NOTICE = /^\s*\[别的\s*bot\s*给你留了话/;
 
 function clipText(text, n) {
   const s = String(text || "");
   return s.length > n ? s.slice(0, n).trimEnd() + "…" : s;
 }
 
-function renderWorkerNotice(bubble, text) {
-  const lines = String(text || "").split("\n");
-  const head = (lines.shift() || "").trim();
-  const rows = [];
-  const rest = [];
-  for (const raw of lines) {
-    const line = raw.trim();
-    if (!line) continue;
-    rest.push(line);
-    if (/^[-·]\s*worker-/.test(line)) rows.push(line.replace(/^[-·]\s*/, ""));
-  }
-
+/* 收起形态：标题一行 + 每条一行摘要 + 「展开全文」。worker 回报和 inbox 共用。 */
+function renderCollapsedNotice(bubble, head, rows, fullText) {
   const headEl = document.createElement("div");
   headEl.className = "notice-head";
   headEl.textContent = head;
@@ -1918,7 +1910,7 @@ function renderWorkerNotice(bubble, text) {
 
   const full = document.createElement("div");
   full.className = "notice-full";
-  full.textContent = rest.join("\n");
+  full.textContent = fullText;
   full.hidden = true;
 
   const btn = document.createElement("button");
@@ -1936,6 +1928,32 @@ function renderWorkerNotice(bubble, text) {
   bubble.append(headEl, list, full, btn);
 }
 
+function renderWorkerNotice(bubble, text) {
+  const lines = String(text || "").split("\n");
+  const head = (lines.shift() || "").trim();
+  const rows = [];
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (/^[-·]\s*worker-/.test(line)) rows.push(line.replace(/^[-·]\s*/, ""));
+  }
+  renderCollapsedNotice(bubble, head, rows, lines.join("\n").trim());
+}
+
+/* 别的 bot 留话：每条以「- 谁 干了什么（msg=…，线=…）：主题」开头，下面跟着
+   正文和回信写法。收起时每条只留一行，顺手把 msg/线 那截噪音去掉。 */
+function renderInboxNotice(bubble, text) {
+  const lines = String(text || "").split("\n");
+  const head = (lines.shift() || "").trim();
+  const rows = [];
+  for (const raw of lines) {
+    const m = /^-\s+(.*)$/.exec(raw);
+    if (!m) continue;
+    rows.push(m[1].replace(/（msg=[^）]*）/, "").trim());
+  }
+  renderCollapsedNotice(bubble, head, rows, lines.join("\n").trim());
+}
+
 function addMessage(role, text, atts, who, synthetic) {
   const wrap = document.createElement("div");
   wrap.className = role === "user" ? "msg me" : "msg ai";
@@ -1949,6 +1967,9 @@ function addMessage(role, text, atts, who, synthetic) {
       // 后台 worker 的回报是一整段收工摘要，铺开会糊满一屏：默认只留标题 +
       // 每个 worker 一行，要看全文自己点开。
       renderWorkerNotice(bubble, text || "");
+    } else if (synthetic && INBOX_NOTICE.test(text || "")) {
+      // 别的 bot 留的话同样带整段正文和回信写法：默认只留标题 + 每条一行。
+      renderInboxNotice(bubble, text || "");
     } else {
       bubble.textContent = text || "";
       if (atts && atts.length) bubble.append(buildAttachmentPreview(atts));
