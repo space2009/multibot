@@ -19,10 +19,10 @@
     {
       "id": "voiceclone",
       "name": "声音克隆配音",
-      "version": "0.1.6",
+      "version": "0.1.7",
       "summary": "本地克隆音色并命名保存（音色库落在 agent 家的 .voiceclone/，每家一份，首跑自动接管用户级旧库），之后用选定音色给短视频配音；克隆按「粗选→抽人声(demucs)→精选→克隆」四步，带背景音乐的素材更准，纯人声可 --no-separate 跳过。默认按原声/字幕时间轴逐句对齐，转写默认 SenseVoiceSmall（funasr），模型和 Python 环境本机全盘自找，没装则自动退到 faster-whisper，支持批量。参考切片自动吸静音谷并补尾静音，避免把参考结尾的语气带进合成；句间响度自动拉平到同一水平；check 可按需查串音。",
-      "url": "voiceclone-0.1.6.zip",
-      "sha256": "d4bb185ac2b3b08f03fd4a07d5921db77a3c026683ea697462ac3cf53d9b3f85"
+      "url": "voiceclone-0.1.7.zip",
+      "sha256": "7f2fdf8754ffb3294a9721e1438654277709bf591b2a9f8a189cea26eb7884cb"
     },
     {
       "id": "framekit",
