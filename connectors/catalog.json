@@ -1,5 +1,5 @@
 {
-  "version": "1.0.2",
+  "version": "1.0.3",
   "connectors": [
     {
       "id": "jimeng",
@@ -175,16 +175,16 @@
     {
       "id": "bailian",
       "name": "阿里百炼",
-      "version": "1.0.0",
-      "summary": "通义万相 / 千问图像，异步任务制，按张计费",
+      "version": "1.1.0",
+      "summary": "通义万相 / 千问图像 / 图生视频（可带口播音频驱动口型），异步任务制",
       "kind": "http",
       "manifest": {
         "schemaVersion": 1,
         "id": "bailian",
         "name": "阿里百炼",
         "vendor": "阿里云",
-        "version": "1.0.0",
-        "summary": "通义万相 / 千问图像，异步任务制，按张计费",
+        "version": "1.1.0",
+        "summary": "通义万相 / 千问图像 / 图生视频（可带口播音频驱动口型），异步任务制",
         "kind": "http",
         "auth": {
           "type": "apikey",
@@ -240,11 +240,33 @@
           },
           {
             "id": "task",
-            "title": "查任务（拿图 URL）",
+            "title": "查任务（拿图/片 URL）",
             "readonly": true,
             "method": "GET",
             "path": "/tasks/{task_id}",
             "timeout": 60
+          },
+          {
+            "id": "i2v",
+            "title": "图生视频（可带口播音频驱动口型）",
+            "readonly": false,
+            "method": "POST",
+            "path": "/services/aigc/video-generation/video-synthesis",
+            "headers": {
+              "X-DashScope-Async": "enable",
+              "X-DashScope-OssResourceResolve": "enable"
+            },
+            "timeout": 120
+          },
+          {
+            "id": "upload",
+            "title": "上传本机文件换 48 小时临时 URL",
+            "readonly": false,
+            "uploadStyle": "dashscope",
+            "policyUrl": "https://dashscope.aliyuncs.com/api/v1/uploads",
+            "model": "wan2.6-i2v-flash",
+            "expiresIn": 172800,
+            "timeout": 300
           }
         ],
         "errors": {

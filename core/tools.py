@@ -452,8 +452,8 @@ def _do_conn(ns: argparse.Namespace) -> str:
         ]
         return "\n".join(lines)
 
-    if verb != "call":
-        raise ToolError(f"不认识的用法：{verb}（能用的：list / show / call）")
+    if verb not in ("call", "upload"):
+        raise ToolError(f"不认识的用法：{verb}（能用的：list / show / call / upload）")
 
     action = str(ns.action or "").strip()
     if not action:
@@ -472,6 +472,8 @@ def _do_conn(ns: argparse.Namespace) -> str:
             raise ToolError(f"--args 不是合法 JSON：{exc}") from exc
         if not isinstance(payload, dict):
             raise ToolError("--args 必须是一个 JSON 对象，例如 '{\"model\":\"...\"}'")
+    if ns.file:
+        payload["file"] = str(Path(str(ns.file)).resolve())
 
     result = _call(
         "POST", "/ai/connectors/call", {"id": cid, "action": action, "args": payload}, timeout=900
@@ -671,16 +673,18 @@ SPECS: list[dict[str, Any]] = [
         "scope": "bot",
         "also": "worker",
         "usage": "conn list | conn show --id <连接器> | conn call --id <连接器> --action <动作> "
-                 "[--args '<JSON>' | --args-file <路径>]",
-        "summary": "用外部通道干活（即梦/方舟/百炼等）：先 list 看哪条就绪，再 call 真跑一个动作。"
-                   "凭证在后端，不用也不许传 key",
+                 "[--args '<JSON>' | --args-file <路径>] [--file <本机文件>] | "
+                 "conn upload --id <连接器> --action <上传动作> --file <本机文件>",
+        "summary": "用外部通道干活（即梦/方舟/百炼等）：先 list 看哪条就绪，再 call 真跑一个动作；"
+                   "upload 把本机文件换成云端 URL（模型只认 URL）。凭证在后端，不用也不许传 key",
         "args": [
-            ("verb", {"nargs": "?", "default": "list", "choices": ["list", "show", "call"],
+            ("verb", {"nargs": "?", "default": "list", "choices": ["list", "show", "call", "upload"],
                       "help": "默认 list"}),
             ("--id", {"help": "连接器 id，例如 ark / bailian / jimeng"}),
             ("--action", {"help": "动作名，list 里能看到"}),
             ("--args", {"help": "动作参数，一段 JSON 对象"}),
             ("--args-file", {"help": "参数放在文件里；prompt 很长时用这个，别跟 shell 引号较劲"}),
+            ("--file", {"help": "本机文件绝对路径：upload 用，或补进 --args 的 file 字段"}),
         ],
         "run": _do_conn,
     },

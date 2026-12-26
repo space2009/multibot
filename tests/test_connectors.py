@@ -527,7 +527,8 @@ srv.shutdown()
 store9 = make_store(base / "ninth")
 rows9 = {r["id"]: r for r in store9.catalog()["connectors"]}
 check("内置清单含即梦/方舟/百炼", {"jimeng", "ark", "bailian"}.issubset(set(rows9)), str(list(rows9)))
-check("百炼是异步四动作", rows9.get("bailian", {}).get("actions") == ["wanx", "wanx26", "qwen", "task"], str(rows9.get("bailian", {}).get("actions")))
+check("百炼是异步动作集（含图生视频与上传）", rows9.get("bailian", {}).get("actions") ==
+      ["wanx", "wanx26", "qwen", "task", "i2v", "upload"], str(rows9.get("bailian", {}).get("actions")))
 check("百炼要 key", rows9.get("bailian", {}).get("authType") == "apikey", str(rows9.get("bailian", {}).get("authType")))
 ding = rows9.get("dingtalk", {})
 check("钉钉走 oauth2（不是点一下已授权）", ding.get("authType") == "oauth2", str(ding.get("authType")))
@@ -750,6 +751,119 @@ check("抖店签名算法按官方拼法（secret+kv 升序+secret 的 md5）",
 check("sign 自己不参与签名", dd_sign({**sec_case, "sign": "whatever"}, "dd-sec") == dd_sign(sec_case, "dd-sec"), "")
 
 cred_srv.shutdown()
+
+# ---------- 十一、上传换 URL（百炼临时存储）+ 图生视频带音频驱动 ----------
+# 两步：GET getPolicy 领凭证 → 表单直传 OSS → URL 是 oss://<key>。
+# 再拿这个 URL 提交 i2v，必须带 X-DashScope-OssResourceResolve: enable 并把 audio_url 传进 body。
+
+UP: dict[str, str] = {}
+
+
+class _UploadStub(_hs.BaseHTTPRequestHandler):
+    def _json(self, blob: dict, code: int = 200) -> None:
+        raw = json.dumps(blob, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = _up.urlparse(self.path)
+        query = _up.parse_qs(parsed.query)
+        if parsed.path == "/uploads":
+            UP["policyAuth"] = str(self.headers.get("Authorization") or "")
+            UP["policyAction"] = (query.get("action") or [""])[0]
+            UP["policyModel"] = (query.get("model") or [""])[0]
+            if UP["policyModel"] != "wan2.6-i2v-flash":
+                return self._json({"code": "InvalidParameter", "message": "model 不对"}, 400)
+            return self._json({"data": {
+                "upload_dir": "dashscope-instant/x/2026-12-26/y",
+                "upload_host": f"http://127.0.0.1:{self.server.server_address[1]}/oss_put",
+                "oss_access_key_id": "AK-fake",
+                "signature": "sig-fake",
+                "policy": "policy-fake",
+                "x_oss_object_acl": "private",
+                "x_oss_forbid_overwrite": "true",
+            }})
+        self._json({"msg": "no route"}, 404)
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = _up.urlparse(self.path)
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if parsed.path == "/oss_put":
+            UP["ossCtype"] = str(self.headers.get("Content-Type") or "")
+            UP["ossBody"] = body.decode("utf-8", "replace")
+            self.send_response(200)
+            self.end_headers()
+            return
+        if parsed.path.endswith("/video-synthesis"):
+            UP["i2vAsync"] = str(self.headers.get("X-DashScope-Async") or "")
+            UP["i2vOss"] = str(self.headers.get("X-DashScope-OssResourceResolve") or "")
+            UP["i2vAuth"] = str(self.headers.get("Authorization") or "")
+            UP["i2vBody"] = body.decode("utf-8")
+            return self._json({"output": {"task_id": "vt-1", "task_status": "PENDING"}})
+        self._json({"msg": "no route"}, 404)
+
+    def log_message(self, *_a) -> None:
+        return
+
+
+up_srv = _hs.ThreadingHTTPServer(("127.0.0.1", 0), _UploadStub)
+_th.Thread(target=up_srv.serve_forever, daemon=True).start()
+upp = up_srv.server_address[1]
+
+storeU = make_store(base / "upload")
+serve(storeU, [{
+    "id": "bailian", "name": "阿里百炼", "version": "1.1.0", "summary": "桩", "kind": "http",
+    "manifest": {
+        "schemaVersion": 1, "id": "bailian", "name": "阿里百炼", "version": "1.1.0", "summary": "桩",
+        "kind": "http",
+        "auth": {"type": "apikey", "header": "Authorization", "prefix": "Bearer ",
+                 "fields": [{"key": "api_key", "label": "Key", "secret": True}]},
+        "entry": {"baseUrl": f"http://127.0.0.1:{upp}/api/v1"},
+        "actions": [
+            {"id": "upload", "title": "传文件", "readonly": False, "uploadStyle": "dashscope",
+             "policyUrl": f"http://127.0.0.1:{upp}/uploads", "model": "wan2.6-i2v-flash", "timeout": 60},
+            {"id": "i2v", "title": "图生视频", "readonly": False, "method": "POST",
+             "path": "/services/aigc/video-generation/video-synthesis",
+             "headers": {"X-DashScope-Async": "enable", "X-DashScope-OssResourceResolve": "enable"},
+             "timeout": 60},
+        ],
+    },
+}])
+storeU.install("bailian")
+storeU.auth_submit("bailian", {"api_key": "sk-test"})
+
+wav = base / "S01.wav"
+wav.write_bytes(b"RIFF-fake-wav-bytes")
+up = storeU.call("bailian", "upload", {"file": str(wav)})
+url = (up.get("data") or {}).get("url") or ""
+check("上传拿回 oss:// 的 URL", up.get("ok") is True and url.startswith("oss://dashscope-instant/"), str(up)[:200])
+check("上传前先领了凭证（getPolicy + model 绑定）",
+      UP.get("policyAction") == "getPolicy" and UP.get("policyModel") == "wan2.6-i2v-flash",
+      f"{UP.get('policyAction')}/{UP.get('policyModel')}")
+check("领凭证带了 Bearer key", UP.get("policyAuth") == "Bearer sk-test", str(UP.get("policyAuth")))
+check("直传是 multipart 且有文件字段", "multipart/form-data" in UP.get("ossCtype", "")
+      and 'name="file"' in UP.get("ossBody", ""), UP.get("ossCtype", ""))
+check("直传带上了 policy / signature / key", all(t in UP.get("ossBody", "") for t in
+                                          ('name="policy"', 'name="Signature"', 'name="key"')), "")
+check("URL 里的文件名跟原文件一致", url.endswith("/S01.wav"), url)
+
+sub2 = storeU.call("bailian", "i2v", {
+    "model": "wan2.6-i2v-flash",
+    "input": {"img_url": "https://x/first.png", "audio_url": url, "prompt": "主播说话"},
+    "parameters": {"resolution": "1080P", "duration": 8},
+})
+check("i2v 提交走得通", sub2.get("ok") is True and (sub2.get("data") or {}).get("output", {}).get("task_id") == "vt-1", str(sub2)[:200])
+check("i2v 带异步头", UP.get("i2vAsync") == "enable", str(UP.get("i2vAsync")))
+check("i2v 带 OSS 解析头（少了 oss:// 喂不进去）", UP.get("i2vOss") == "enable", str(UP.get("i2vOss")))
+check("audio_url 进了 body", '"audio_url"' in UP.get("i2vBody", "") and "oss://" in UP.get("i2vBody", ""), UP.get("i2vBody", "")[:200])
+
+miss = storeU.call("bailian", "upload", {"file": str(base / "nope.wav")})
+check("文件不在要拒绝而不是瞎传", miss.get("ok") is False and miss.get("error", {}).get("code") == "UPSTREAM", str(miss))
+
+up_srv.shutdown()
 
 print()
 if FAILS:

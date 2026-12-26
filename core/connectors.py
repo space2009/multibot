@@ -31,6 +31,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import http.server
+import io
 import json
 import os
 import queue
@@ -1150,7 +1151,11 @@ class ConnectorStore:
             if kind == "cli":
                 result = self._call_cli(handle, manifest, spec, args or {})
             elif kind == "http":
-                result = self._call_http(handle, manifest, spec, args or {})
+                if str(spec.get("uploadStyle") or ""):
+                    # 上传本机文件换 URL：模型只认 URL，本地路径喂不进去
+                    result = self._call_upload(handle, manifest, spec, args or {})
+                else:
+                    result = self._call_http(handle, manifest, spec, args or {})
             else:
                 result = _fail("UPSTREAM", f"P0 还不支持 {kind} 型连接器的调用")
         except (OSError, ValueError) as exc:
@@ -1289,6 +1294,106 @@ class ConnectorStore:
             return {"ok": True, "data": json.loads(raw)}
         except json.JSONDecodeError:
             return {"ok": True, "data": {"text": raw}}
+
+    # ------------------------------------------- 上传：本机文件 → 云端可用 URL
+
+    def _call_upload(
+        self,
+        cid: str,
+        manifest: Mapping[str, Any],
+        spec: Mapping[str, Any],
+        args: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """按官方两步走：先领上传凭证，再表单直传，换回一个能喂给模型的 URL。
+
+        百炼的临时存储（48 小时）就是这么用的：文件跟模型绑定、跟主账号绑定，
+        URL 只在该模型调用里有效，不能当公网地址乱发。
+        """
+        style = str(spec.get("uploadStyle") or "")
+        if style != "dashscope":
+            return _fail("UPSTREAM", f"引擎还不支持 uploadStyle={style}")
+        raw_path = str(args.get("file") or args.get("path") or "").strip()
+        if not raw_path:
+            return _fail("UPSTREAM", "要传 file：本地文件绝对路径")
+        path = Path(raw_path).expanduser()
+        if not path.is_file():
+            return _fail("UPSTREAM", f"找不到要上传的文件：{path}")
+        auth = manifest.get("auth") or {}
+        if str(auth.get("type") or "") != "apikey":
+            return _fail("AUTH_NOT_READY", "上传动作只支持 Key 型连接器")
+        fields = auth.get("fields") or [{}]
+        key_name = str((fields[0] or {}).get("key") or "api_key")
+        api_key = str(self.secrets(cid).get(key_name) or "")
+        if not api_key:
+            return _fail("AUTH_NOT_READY", "没拿到 API Key，重新授权一次")
+        model = str(args.get("model") or spec.get("model") or "")
+        if not model:
+            return _fail("UPSTREAM", "上传必须绑定模型：清单或参数里给 model")
+        policy_url = str(spec.get("policyUrl") or "")
+        if not policy_url:
+            return _fail("UPSTREAM", "清单缺 policyUrl")
+
+        timeout = float(spec.get("timeout") or 300)
+        url = policy_url + ("&" if "?" in policy_url else "?") + urllib.parse.urlencode(
+            {"action": "getPolicy", "model": model}
+        )
+        req = urllib.request.Request(
+            url,
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - 官方源
+                raw = resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            blob = exc.read().decode("utf-8", "replace")
+            return _fail(_map_error(manifest, exc.code, blob), _tail(blob) or f"领上传凭证 HTTP {exc.code}")
+        except urllib.error.URLError as exc:
+            return _fail("UPSTREAM", f"连不上：{exc.reason}")
+        try:
+            policy = (json.loads(raw) or {}).get("data") or {}
+        except json.JSONDecodeError:
+            return _fail("UPSTREAM", f"领上传凭证回了非 JSON：{_tail(raw)}")
+        need = ["upload_dir", "upload_host", "oss_access_key_id", "signature", "policy"]
+        missing = [k for k in need if not policy.get(k)]
+        if missing:
+            return _fail("UPSTREAM", f"上传凭证缺字段：{', '.join(missing)}（{_tail(raw)}）")
+
+        oss_key = f"{policy['upload_dir']}/{path.name}"
+        form = {
+            "OSSAccessKeyId": policy["oss_access_key_id"],
+            "Signature": policy["signature"],
+            "policy": policy["policy"],
+            "key": oss_key,
+            "success_action_status": "200",
+        }
+        for extra in ("x_oss_object_acl", "x_oss_forbid_overwrite"):
+            if policy.get(extra):
+                form["x-oss-" + extra.split("x_oss_", 1)[-1]] = policy[extra]
+        body, content_type = _multipart(form, "file", path.name, path.read_bytes())
+        req2 = urllib.request.Request(
+            str(policy["upload_host"]),
+            data=body,
+            headers={"Content-Type": content_type},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req2, timeout=timeout) as resp:  # noqa: S310
+                resp.read()
+        except urllib.error.HTTPError as exc:
+            blob = exc.read().decode("utf-8", "replace")
+            return _fail(_map_error(manifest, exc.code, blob), _tail(blob) or f"上传 HTTP {exc.code}")
+        except urllib.error.URLError as exc:
+            return _fail("UPSTREAM", f"上传连不上：{exc.reason}")
+        return {
+            "ok": True,
+            "data": {
+                "url": f"oss://{oss_key}",
+                "model": model,
+                "expiresIn": int(spec.get("expiresIn") or 48 * 3600),
+                "note": "用它调模型时必须带请求头 X-DashScope-OssResourceResolve: enable；48 小时后失效",
+            },
+        }
 
     # ------------------------------------------- app_cred：两段凭证换 token
 
@@ -1597,6 +1702,22 @@ def _jget(data: Any, path: Any) -> str:
 
 def _md5(text: str) -> str:
     return hashlib.md5(text.encode("utf-8")).hexdigest()
+
+
+def _multipart(fields: Mapping[str, Any], file_field: str, filename: str, content: bytes) -> tuple[bytes, str]:
+    """手搓 multipart/form-data：OSS 表单直传要按字段名逐个塞，标准库没有现成的。"""
+    boundary = "----multibot" + secrets.token_hex(12)
+    out = io.BytesIO()
+    for key, value in fields.items():
+        out.write(f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode("utf-8"))
+    out.write(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
+        "Content-Type: application/octet-stream\r\n\r\n".encode("utf-8")
+    )
+    out.write(content)
+    out.write(b"\r\n")
+    out.write(f"--{boundary}--\r\n".encode("utf-8"))
+    return out.getvalue(), f"multipart/form-data; boundary={boundary}"
 
 
 def _fail(code: str, message: str) -> dict[str, Any]:
