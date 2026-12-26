@@ -17,3 +17,7 @@ src-tauri/.keys/
 /*.md
 !/README.md
 文档归档/
+
+# 验证用的截图/成片也只留本地
+/*.png
+/*.mp4

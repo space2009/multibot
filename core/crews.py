@@ -1,0 +1,684 @@
+# -*- coding: utf-8 -*-
+"""生产小组：把一个编好的工位组合，一次性铺成一组 Bot。
+
+形态照能力商店那套，三件事一一对应：
+
+    能力商店                     生产小组
+    ------------------------------------------------
+    清单 catalog.json            crew-catalog.json
+    zip 包 + sha256              crew-<id>-<ver>.zip（里面只有一个 preset.json）
+    extras/<id>/                 extras/crews/<id>/preset.json
+    装/卸                        建组 / 整组删
+
+两条硬规矩：
+
+1. **成员只由预设决定**。``POST /ai/crews`` 只收 presetId，不收 members，
+   手调接口也塞不进第七个工位——界面上锁不住的东西，后端锁死才算数。
+2. **预设包只认 preset.json**。包里出现别的文件一律拒。允许带脚本，小组预设
+   就变成第二套能力商店，两套混在一起往后没法管；要脚本走能力商店。
+
+清单来源：远程优先，本地兜底。远程那份是发布源（推 GitHub 后各机器一起更新），
+本地 ``capabilities/crew-catalog.json`` 随包发——断网也建得了组。
+能力包断网装不了是合理的（要下 zip），预设只是几 KB 编排定义，不该被连坐。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import secrets
+import shutil
+import urllib.request
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+logger = logging.getLogger(__name__)
+
+# 远程清单：和能力商店同一个仓库，同一个发布习惯。
+DEFAULT_CREW_CATALOG = (
+    "https://raw.githubusercontent.com/space2009/multibot/main/capabilities/crew-catalog.json"
+)
+
+CREW_LIST_PATH = "/ai/crews"
+CREW_CATALOG_PATH = "/ai/crews/catalog"
+CREW_CREATE_PATH = "/ai/crews"
+CREW_DELETE_PATH = "/ai/crews/delete"
+CREW_PRESET_PATH = "/ai/crews/preset"
+
+# 组名进 Bot 名字：``<组名>·<工位短名>``，前缀太长会把左侧列表挤爆。
+CREW_NAME_MAX = 20
+BOT_NAME_MAX = 40
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _crew_id(text: str) -> str:
+    """预设 id 会拼进目录名：只放字母数字和 -_. ，且不许跳出 extras。"""
+    keep = [ch for ch in str(text or "") if ch.isalnum() or ch in "-_."]
+    cid = "".join(keep)[:64]
+    if not cid or cid.startswith(".") or ".." in cid:
+        raise ValueError(f"预设 id 不合法：{text!r}")
+    return cid
+
+
+def _ver_tuple(text: str) -> tuple[int, ...]:
+    parts: list[int] = []
+    for piece in str(text or "").replace("-", ".").split("."):
+        digits = "".join(ch for ch in piece if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts or [0])
+
+
+def _newer(a: str, b: str) -> bool:
+    return _ver_tuple(a) > _ver_tuple(b)
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _safe_extract(archive: Path, dest: Path) -> Path:
+    """解出 preset.json；包里只要出现第二个文件就整包拒。
+
+    返回 preset.json 所在目录。
+    """
+    dest.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive) as zf:
+        for info in zf.infolist():
+            name = info.filename.replace("\\", "/")
+            if name.endswith("/"):
+                continue
+            # 绝对路径 / 上跳 / 盘符：一律拒，别让 zip 写到 dest 外面
+            if name.startswith("/") or ".." in name.split("/") or ":" in name:
+                raise ValueError(f"预设包里有不安全的路径：{name}")
+            if name.rsplit("/", 1)[-1] != "preset.json":
+                raise ValueError(
+                    f"预设包只允许一个 preset.json，发现多余文件：{name}"
+                )
+        zf.extractall(dest)
+    found = list(dest.rglob("preset.json"))
+    if not found:
+        raise ValueError("预设包里没有 preset.json")
+    return found[0].parent
+
+
+class CrewStore:
+    """预设的装、小组的建与删。宿主不认识具体工位。"""
+
+    def __init__(
+        self,
+        data_dir: str | Path,
+        *,
+        bots: Any = None,
+        caps: Any = None,
+        project_root: str | Path | None = None,
+        catalog_url: str = "",
+    ) -> None:
+        data = Path(data_dir)
+        self.base = data / "extras" / "crews"
+        self.base.mkdir(parents=True, exist_ok=True)
+        self.tmp = data / "capabilities" / "tmp"
+        self.tmp.mkdir(parents=True, exist_ok=True)
+        self.state_path = data / "state" / "crews.json"
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.bots = bots
+        self.caps = caps
+        self.root = Path(project_root) if project_root else Path(__file__).resolve().parent.parent
+        self.local_catalog = self.root / "capabilities" / "crew-catalog.json"
+        self.catalog_url = str(catalog_url or DEFAULT_CREW_CATALOG)
+
+    # ---------------------------------------------------------------- 状态
+
+    def _state(self) -> dict[str, Any]:
+        data = _read_json(self.state_path)
+        if not isinstance(data, dict):
+            return {"installed": {}, "crews": {}}
+        data.setdefault("installed", {})
+        data.setdefault("crews", {})
+        return data
+
+    def _save(self, data: Mapping[str, Any]) -> None:
+        tmp = self.state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self.state_path)
+
+    # ---------------------------------------------------------------- 预设
+
+    def preset_dir(self, preset_id: str) -> Path:
+        return self.base / _crew_id(preset_id)
+
+    def preset(self, preset_id: str) -> dict[str, Any] | None:
+        """装好的预设：读 preset.json，顺手把工位补齐默认值。"""
+        pid = _crew_id(preset_id)
+        raw = _read_json(self.preset_dir(pid) / "preset.json")
+        if not isinstance(raw, dict):
+            return None
+        slots = []
+        for item in raw.get("slots") or []:
+            if not isinstance(item, dict) or not item.get("key"):
+                continue
+            slots.append(
+                {
+                    "key": str(item.get("key") or "").strip(),
+                    "short": str(item.get("short") or item.get("key") or "").strip(),
+                    "task": str(item.get("task") or "").strip(),
+                    "level": str(item.get("level") or "act").strip(),
+                    "defaultModel": str(item.get("defaultModel") or ""),
+                    "defaultEffort": str(item.get("defaultEffort") or ""),
+                    # 这一棒本职要用的能力：建组时自动从能力商店装上并只给这只 Bot 开链接
+                    "caps": [str(c).strip() for c in (item.get("caps") or []) if str(c).strip()],
+                }
+            )
+        if not slots:
+            return None
+        return {
+            "id": pid,
+            "name": str(raw.get("name") or pid),
+            "version": str(raw.get("version") or "0.0.0"),
+            "summary": str(raw.get("summary") or ""),
+            "flow": [str(x) for x in (raw.get("flow") or [])] or [s["short"] for s in slots],
+            "slots": slots,
+        }
+
+    def installed(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for pid, meta in (self._state().get("installed") or {}).items():
+            preset = self.preset(pid)
+            if preset is None:
+                # 目录被删了：清单里还写着已装，就当没装，让它能重装
+                continue
+            rows.append({**preset, "installedAt": str((meta or {}).get("installedAt") or "")})
+        rows.sort(key=lambda row: str(row.get("name") or ""))
+        return rows
+
+    # ---------------------------------------------------------------- 清单
+
+    def _read_catalog(self) -> tuple[list[dict[str, Any]], str]:
+        """远程优先，本地兜底。返回 (清单, 来源说明)。"""
+        raw, error = "", ""
+        try:
+            with urllib.request.urlopen(self.catalog_url, timeout=8) as resp:  # noqa: S310 - 发布源
+                raw = resp.read().decode("utf-8")
+        except Exception as exc:  # noqa: BLE001 - 断网 / DNS / 证书，全都退本地
+            error = f"远程清单读不到（{exc}），用本地那份"
+
+        data = None
+        if raw:
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                error = "远程清单不是合法 JSON，用本地那份"
+        origin = ""
+        if isinstance(data, dict):
+            origin = self.catalog_url.rsplit("/", 1)[0]
+        else:
+            local = _read_json(self.local_catalog)
+            if local is None:
+                return [], error or f"本地清单也不在：{self.local_catalog}"
+            data = local
+            origin = ""  # 本地清单的 url 按 capabilities/ 目录解析
+
+        items = data.get("crews") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return [], "清单里没有 crews 列表"
+        rows: list[dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            row = dict(item)
+            row["id"] = _crew_id(str(item["id"]))
+            row["origin"] = origin
+            rows.append(row)
+        return rows, error
+
+    def catalog(self) -> dict[str, Any]:
+        entries, error = self._read_catalog()
+        installed = {row["id"]: row for row in self.installed()}
+        uses: dict[str, int] = {}
+        for crew in (self._state().get("crews") or {}).values():
+            pid = str((crew or {}).get("presetId") or "")
+            uses[pid] = uses.get(pid, 0) + 1
+
+        rows: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for entry in entries:
+            pid = entry["id"]
+            seen.add(pid)
+            local = installed.get(pid)
+            version = str(entry.get("version") or "0.0.0")
+            rows.append(
+                {
+                    "id": pid,
+                    "name": str(entry.get("name") or pid),
+                    "summary": str(entry.get("summary") or ""),
+                    "version": version,
+                    "flow": [str(x) for x in (entry.get("flow") or [])],
+                    "url": str(entry.get("url") or ""),
+                    "sha256": str(entry.get("sha256") or ""),
+                    "origin": str(entry.get("origin") or ""),
+                    "installed": local is not None,
+                    "installedVersion": local["version"] if local else "",
+                    "update": bool(local and _newer(version, local["version"])),
+                    "crewCount": uses.get(pid, 0),
+                }
+            )
+        # 官方下架了、本地还装着的：列出来，否则老组没了来源说明
+        for pid, local in installed.items():
+            if pid in seen:
+                continue
+            rows.append(
+                {
+                    "id": pid,
+                    "name": local["name"],
+                    "summary": local["summary"],
+                    "version": local["version"],
+                    "flow": local["flow"],
+                    "url": "",
+                    "sha256": "",
+                    "origin": "",
+                    "installed": True,
+                    "installedVersion": local["version"],
+                    "update": False,
+                    "crewCount": uses.get(pid, 0),
+                    "orphan": True,
+                }
+            )
+        return {"error": error, "crews": rows}
+
+    def _entry(self, preset_id: str) -> dict[str, Any] | None:
+        pid = _crew_id(preset_id)
+        for row in self.catalog()["crews"]:
+            if row["id"] == pid:
+                return row
+        return None
+
+    def _fetch_zip(self, entry: Mapping[str, Any], dest: Path) -> Path:
+        """下载预设包；清单里写的是裸文件名时，先看本地 capabilities/ 有没有。"""
+        url = str(entry.get("url") or "")
+        origin = str(entry.get("origin") or "")
+        name = url.rsplit("/", 1)[-1]
+        if name and not url.startswith(("http://", "https://")):
+            local = self.root / "capabilities" / name
+            if local.is_file():
+                shutil.copyfile(local, dest)
+                return dest
+        if url and not url.startswith(("http://", "https://")):
+            if not origin:
+                raise ValueError(f"预设包不在本地：capabilities/{name}")
+            url = f"{origin.rstrip('/')}/{url.lstrip('/')}"
+        if not url.startswith(("http://", "https://")):
+            raise ValueError("清单里这一项没有可用的下载地址")
+        with urllib.request.urlopen(url, timeout=120) as resp, dest.open("wb") as fh:  # noqa: S310
+            shutil.copyfileobj(resp, fh)
+        return dest
+
+    def install(self, preset_id: str) -> dict[str, Any]:
+        """下载 → 校验 → 解到临时目录 → 换上去。失败不动现有目录。"""
+        pid = _crew_id(preset_id)
+        entry = self._entry(pid)
+        if not entry:
+            raise ValueError(f"商店里没有这个预设：{pid}")
+
+        staging = self.tmp / f"crew-{pid}-{int(datetime.now().timestamp() * 1000)}"
+        staging.mkdir(parents=True, exist_ok=True)
+        archive = self.tmp / f"crew-{pid}.zip"
+        try:
+            self._fetch_zip(entry, archive)
+            want = str(entry.get("sha256") or "").lower()
+            if want and _sha256(archive) != want:
+                raise ValueError("预设包校验失败（sha256 不匹配）")
+            unpack = staging / "unpack"
+            payload = _safe_extract(archive, unpack)
+            preset = _read_json(payload / "preset.json")
+            if not isinstance(preset, dict):
+                raise ValueError("预设包里的 preset.json 读不出来")
+            if str(preset.get("id") or "") != pid:
+                raise ValueError(f"预设包型号不符：包内 id 是 {preset.get('id')}")
+
+            target = self.preset_dir(pid)
+            backup = self.tmp / f"crew-{pid}.old"
+            if target.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+                target.replace(backup)
+            try:
+                shutil.copytree(payload, target)
+            except OSError:
+                if backup.exists() and not target.exists():
+                    backup.replace(target)
+                raise
+            shutil.rmtree(backup, ignore_errors=True)
+
+            data = self._state()
+            data["installed"][pid] = {
+                "version": str(preset.get("version") or "0.0.0"),
+                "installedAt": _now(),
+            }
+            self._save(data)
+            return self.preset(pid) or {}
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+            archive.unlink(missing_ok=True)
+
+    # ---------------------------------------------------------------- 小组
+
+    def ensure_preset(self, preset_id: str) -> dict[str, Any]:
+        """取预设详情；没装就装一次。建组弹窗拿工位表用这个。"""
+        pid = _crew_id(preset_id)
+        preset = self.preset(pid)
+        if preset is None:
+            self.install(pid)
+            preset = self.preset(pid)
+        if preset is None:
+            raise ValueError(f"商店里没有这个预设：{pid}")
+        return preset
+
+    def _name_taken(self, wanted: str) -> str:
+        """同名 Bot 会让 @ 认不准人，建组前先挡一道。"""
+        if self.bots is None:
+            return ""
+        for row in self.bots.list():
+            if str(row.get("name") or "") == wanted:
+                return wanted
+        return ""
+
+    def create(
+        self, preset_id: str, name: str, overrides: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """按预设铺出全部成员。成员列表不接受外部传入。"""
+        if self.bots is None:
+            raise ValueError("没有 Bot 仓库，建不了组")
+        group_name = str(name or "").strip()
+        if not group_name:
+            raise ValueError("小组名必填")
+        if len(group_name) > CREW_NAME_MAX:
+            raise ValueError(f"小组名最长 {CREW_NAME_MAX} 个字")
+        pid = _crew_id(preset_id)
+        if self.preset(pid) is None:
+            self.install(pid)  # 顺手装：不让用户先装再建
+        preset = self.preset(pid)
+        if preset is None:
+            raise ValueError(f"预设装不上：{pid}")
+
+        ov = overrides if isinstance(overrides, Mapping) else {}
+        made: list[tuple[str, str, str]] = []
+        cap_ok: dict[str, list[str]] = {}
+        cap_bad: dict[str, list[str]] = {}
+        crew_id = f"crew-{secrets.token_hex(4)}"
+        try:
+            for slot in preset["slots"]:
+                key = slot["key"]
+                row_ov = ov.get(key) if isinstance(ov.get(key), Mapping) else {}
+                title = f"{group_name}·{slot['short']}"[:BOT_NAME_MAX]
+                if self._name_taken(title):
+                    raise ValueError(f"已经有同名 Bot「{title}」，换个小组名")
+                created = self.bots.upsert(
+                    {
+                        "name": title,
+                        "task": slot["task"],
+                        "cliId": str(row_ov.get("cliId") or "") or None,
+                        "level": str(row_ov.get("level") or slot["level"] or "act"),
+                        "defaultModel": str(
+                            row_ov.get("model")
+                            or row_ov.get("defaultModel")
+                            or slot["defaultModel"]
+                            or ""
+                        ),
+                        "defaultEffort": str(
+                            row_ov.get("effort")
+                            or row_ov.get("defaultEffort")
+                            or slot["defaultEffort"]
+                            or ""
+                        ),
+                        "enabled": bool(row_ov.get("enabled", True)),
+                    }
+                )
+                made.append((key, str(created["id"]), title))
+            # Bot 铺齐了再装能力：装失败不算建组失败，记下来交给编导降级
+            for slot, (key, bot_id, _title) in zip(preset["slots"], made):
+                ok, bad = self._grant_caps(bot_id, [str(c) for c in (slot.get("caps") or [])])
+                if ok:
+                    cap_ok[key] = ok
+                if bad:
+                    cap_bad[key] = bad
+        except Exception:
+            # 铺到一半失败：把已经建出来的收掉，别留半个组
+            for _key, bot_id, _title in made:
+                try:
+                    self.bots.remove(bot_id)
+                except Exception:  # noqa: BLE001
+                    logger.warning("建组回滚删 Bot 失败 %s", bot_id, exc_info=True)
+            raise
+
+        crew = {
+            "id": crew_id,
+            "name": group_name,
+            "presetId": pid,
+            "presetVersion": preset["version"],
+            "createdAt": _now(),
+            # 快照：以后改预设，已在跑的老组语义不漂移
+            "snapshot": {
+                "name": preset["name"],
+                "summary": preset["summary"],
+                "flow": preset["flow"],
+                "slots": preset["slots"],
+            },
+            "slots": {key: bot_id for key, bot_id, _title in made},
+            "caps": cap_ok,
+            "missingCaps": cap_bad,
+        }
+        data = self._state()
+        data["crews"][crew_id] = crew
+        self._save(data)
+        self._write_crew_md(crew, made)
+        return self.get(crew_id) or crew
+
+    def _grant_caps(self, bot_id: str, wanted: list[str]) -> tuple[list[str], list[str]]:
+        """给工位装上它本职要用的能力（从能力商店装 + 只给这只 Bot 开链接）。
+
+        装不上不算建组失败：工位照样在，缺件记进 missingCaps，编导按 degrade 收口。
+        """
+        if self.caps is None or not wanted:
+            return [], []
+        ok: list[str] = []
+        bad: list[str] = []
+        for cid in wanted:
+            try:
+                if self.caps.manifest(cid) is None:
+                    self.caps.install(cid)
+                self.caps.set_bot_cap(bot_id, cid, enabled=True)
+                ok.append(cid)
+            except Exception as exc:  # noqa: BLE001 - 单个能力装不上不该拖垮建组
+                logger.warning("装能力失败 bot=%s cap=%s", bot_id, cid, exc_info=True)
+                bad.append(f"{cid}（{exc}）")
+        return ok, bad
+
+    def _write_crew_md(self, crew: Mapping[str, Any], made: list[tuple[str, str, str]]) -> None:
+        """编导得知道手上这台机器上，每个工位对应哪个 bot id —— send 要的是 id。
+
+        ``multibot send --to`` 认 bot id 不认名字，写一份 CREW.md 放在编导家里，
+        persona 里让它开工前读一次。
+        """
+        if self.bots is None:
+            return
+        slots = {s["key"]: s for s in (crew.get("snapshot") or {}).get("slots") or []}
+        lines = [
+            f"# {crew['name']}",
+            "",
+            f"预设 {crew.get('presetId')} v{crew.get('presetVersion')}，建于 {crew.get('createdAt')}。",
+            "",
+            "## 成员（派活用这里的 id，不要用名字）",
+            "",
+        ]
+        for key, bot_id, title in made:
+            short = (slots.get(key) or {}).get("short") or key
+            lines.append(f"- {short}：`{bot_id}`（{title}）")
+        caps_ok = crew.get("caps") or {}
+        caps_bad = crew.get("missingCaps") or {}
+        if caps_ok or caps_bad:
+            lines += ["", "## 每棒装了什么能力", ""]
+            for key, _bot_id, _title in made:
+                short = (slots.get(key) or {}).get("short") or key
+                has = "、".join(caps_ok.get(key) or []) or "（无）"
+                line = f"- {short}：{has}"
+                if caps_bad.get(key):
+                    line += "；**缺** " + "、".join(caps_bad[key]) + " —— 这一棒按降级做，别等它"
+                lines.append(line)
+        lines += [
+            "",
+            "## 产物目录",
+            "",
+            f"`artifacts/{crew['name']}/<日期>/`：script.json、vo/、media/、sub/、final.mp4",
+            "",
+            "## 顺序",
+            "",
+            " → ".join((crew.get("snapshot") or {}).get("flow") or []),
+            "",
+        ]
+        # 编导 = 第一个工位：CREW.md 写它家里
+        first_key = ((crew.get("snapshot") or {}).get("slots") or [{}])[0].get("key")
+        director = crew.get("slots", {}).get(str(first_key or ""))
+        if not director:
+            return
+        home = self.bots.home_of(director)
+        if home is None:
+            return
+        try:
+            (home / "CREW.md").write_text("\n".join(lines), encoding="utf-8")
+        except OSError:
+            logger.warning("写 CREW.md 失败 crew=%s", crew.get("id"), exc_info=True)
+
+    def get(self, crew_id: str) -> dict[str, Any] | None:
+        data = self._state()
+        crew = data["crews"].get(str(crew_id or ""))
+        return self._public(dict(crew)) if isinstance(crew, dict) else None
+
+    def list(self) -> list[dict[str, Any]]:
+        rows = [
+            self._public(dict(row))
+            for row in (self._state().get("crews") or {}).values()
+            if isinstance(row, dict)
+        ]
+        rows.sort(key=lambda row: str(row.get("createdAt") or ""))
+        return rows
+
+    def _public(self, crew: dict[str, Any]) -> dict[str, Any]:
+        """把 slots 里的 bot id 展开成成员行；bot 被单独删掉就标 missing。"""
+        available = {}
+        if self.bots is not None:
+            available = {str(row.get("id")): row for row in self.bots.list()}
+        snapshot = crew.get("snapshot") or {}
+        slots_meta = {str(s.get("key")): s for s in snapshot.get("slots") or []}
+        caps_ok = crew.get("caps") or {}
+        caps_bad = crew.get("missingCaps") or {}
+        members = []
+        for key, bot_id in (crew.get("slots") or {}).items():
+            bot = available.get(str(bot_id))
+            meta = slots_meta.get(str(key)) or {}
+            members.append(
+                {
+                    "key": key,
+                    "short": str(meta.get("short") or key),
+                    "botId": str(bot_id),
+                    "name": str((bot or {}).get("name") or ""),
+                    "cliId": str((bot or {}).get("cliId") or ""),
+                    "level": str((bot or {}).get("level") or ""),
+                    "enabled": bool((bot or {}).get("enabled", False)),
+                    "missing": bot is None,
+                    "caps": list(caps_ok.get(key) or meta.get("caps") or []),
+                    "missingCaps": list(caps_bad.get(key) or []),
+                }
+            )
+        crew["members"] = members
+        crew.pop("slots", None)
+        return crew
+
+    def remove(self, crew_id: str) -> dict[str, Any]:
+        """整组删：成员一个个删（连带家目录），删不掉的如实回报，不拦这一步。"""
+        if self.bots is None:
+            raise ValueError("没有 Bot 仓库，删不了组")
+        cid = str(crew_id or "").strip()
+        data = self._state()
+        crew = data["crews"].get(cid)
+        if not isinstance(crew, dict):
+            raise KeyError(f"没有这个小组：{cid}")
+        removed = 0
+        problems: list[str] = []
+        for bot_id in list((crew.get("slots") or {}).values()):
+            try:
+                out = self.bots.remove(str(bot_id))
+                removed += 1
+                if out.get("homeError"):
+                    problems.append(f"{bot_id}：家目录没删掉（{out['homeError']}）")
+            except ValueError:
+                # 早就被单独删了：不算失败
+                pass
+            except OSError as exc:
+                problems.append(f"{bot_id}：{exc}")
+        data["crews"].pop(cid, None)
+        self._save(data)
+        return {"ok": True, "id": cid, "removed": removed, "problems": problems}
+
+
+# -------------------------------------------------------------------- 路由
+
+
+def attach_crew_routes(app: Any, *, store: CrewStore) -> None:
+    from fastapi.responses import JSONResponse
+
+    @app.get(CREW_LIST_PATH, name="crews.list")
+    def crews_list() -> dict[str, Any]:
+        return {"ok": True, "crews": store.list()}
+
+    @app.get(CREW_CATALOG_PATH, name="crews.catalog")
+    def crews_catalog() -> dict[str, Any]:
+        return {"ok": True, **store.catalog()}
+
+    @app.get(CREW_PRESET_PATH, name="crews.preset")
+    def crews_preset(id: str = "") -> Any:
+        """建组弹窗要工位表：清单行里只有概览，细节得进预设包。没装就顺手装。"""
+        try:
+            preset = store.ensure_preset(str(id or ""))
+        except (ValueError, KeyError, OSError) as exc:
+            return JSONResponse(status_code=400, content={"ok": False, "reason": str(exc)})
+        return {"ok": True, "preset": preset}
+
+    @app.post(CREW_CREATE_PATH, name="crews.create")
+    def crews_create(payload: dict[str, Any]) -> Any:
+        # 只认 presetId / name / overrides。members 传进来直接无视——成员由预设定。
+        try:
+            crew = store.create(
+                str(payload.get("presetId") or ""),
+                str(payload.get("name") or ""),
+                payload.get("overrides") if isinstance(payload.get("overrides"), dict) else {},
+            )
+        except (ValueError, KeyError, OSError) as exc:
+            return JSONResponse(status_code=400, content={"ok": False, "reason": str(exc)})
+        return {"ok": True, "crew": crew}
+
+    @app.post(CREW_DELETE_PATH, name="crews.delete")
+    def crews_delete(payload: dict[str, Any]) -> Any:
+        try:
+            return {"ok": True, **store.remove(str(payload.get("crewId") or ""))}
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"ok": False, "reason": str(exc)})
+        except (ValueError, OSError) as exc:
+            return JSONResponse(status_code=400, content={"ok": False, "reason": str(exc)})
+
+
+__all__ = ["CrewStore", "attach_crew_routes"]

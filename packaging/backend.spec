@@ -48,6 +48,8 @@ a = Analysis(
         # 宿主版本从 package.json 读（能力商店的 minHost 校验要用）。
         # 不带上，_host_version() 永远是 0.0.0，什么能力都装不上。
         (str(ROOT / "package.json"), "."),
+        # 预设清单与预设包：远程清单读不到时靠这份兜底（小组商店不掉线）。
+        (str(ROOT / "capabilities"), "capabilities"),
     ],
     hiddenimports=HIDDEN,
     hookspath=[],

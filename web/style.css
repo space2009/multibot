@@ -1441,6 +1441,50 @@ select {
 .cap-store-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
 .cap-ins { font-size: 12.5px; color: var(--ink-3); }
 
+/* ---------------- 生产小组 ---------------- */
+
+/* 小组行：跟群聊行同构，头像用描边方块区分「这是一组」 */
+.av.crew-av { background: var(--raised); color: var(--ink-2); box-shadow: inset 0 0 0 1px var(--line-2); }
+
+/* 成员子行：缩进挂在小组下面，比正常 Bot 行矮一档 */
+.bot.crew-kid { padding-left: 22px; }
+.bot.crew-kid .av { width: 22px; height: 22px; flex: 0 0 22px; border-radius: 6px; font-size: 11px; }
+.bot.crew-kid .bot-n { font-size: 13px; }
+.bot.crew-kid .bot-s { font-size: 10.5px; }
+/* 工位缺能力：这一棒会降级，得在人眼前亮一下 */
+.bot.crew-kid .bot-s.warn { color: var(--warn, #d08000); }
+/* 竖线把「组 → 成员」的从属关系画出来 */
+.bot.crew-kid::before {
+  content: ""; position: absolute; left: 12px; top: 2px; bottom: 2px;
+  width: 1px; background: var(--line-2);
+}
+
+/* 预设卡片里的工位链条：编导 → 配音 → … */
+.crew-flow {
+  margin: 5px 0 0; font-size: 12px; color: var(--ink-3);
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
+}
+.crew-flow span { padding: 1px 6px; border-radius: 5px; background: var(--raised); color: var(--ink-2); }
+.crew-flow i { font-style: normal; opacity: .55; }
+
+/* 建组弹窗里的工位表：短名 / CLI / 模型 / 档位 */
+.crew-slots {
+  display: flex; flex-direction: column; gap: 1px;
+  max-height: 288px; overflow-y: auto;
+  padding: 4px; border: 1px solid var(--line-2); border-radius: 9px;
+  background: var(--surface);
+}
+.crew-slot {
+  display: grid; grid-template-columns: 56px minmax(0, 1fr) minmax(0, 1fr) 74px;
+  gap: 8px; align-items: center;
+  padding: 6px 7px; border-radius: 7px;
+  transition: background-color 160ms var(--e-io);
+}
+.crew-slot:hover { background: rgba(28, 26, 22, .04); }
+[data-theme="dark"] .crew-slot:hover { background: rgba(255, 255, 255, .05); }
+.crew-slot-n { font-size: 13px; color: var(--ink); white-space: nowrap; }
+.crew-slot select, .crew-slot input { width: 100%; font-size: 12.5px; min-width: 0; }
+
 @media (max-width: 720px) {
   .shell { grid-template-columns: 1fr; grid-template-rows: 40vh 60vh; }
   .sidebar { border-right: none; border-bottom: 1px solid var(--line); }

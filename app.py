@@ -44,6 +44,7 @@ from core.agent_groups import (  # noqa: E402
 )
 from core.agent_options import attach_agent_options_routes  # noqa: E402
 from core.capabilities import CapabilityStore, attach_capability_routes  # noqa: E402
+from core.crews import CrewStore, attach_crew_routes  # noqa: E402
 from core.cli_install import InstallManager, attach_cli_install_routes  # noqa: E402
 from core.messages import MessageStore, attach_message_routes  # noqa: E402
 from core.workers import WorkerRuntime  # noqa: E402
@@ -67,6 +68,9 @@ def build_app() -> FastAPI:
     capabilities = CapabilityStore(DATA, home_of=bot_store.home_of, bot_of=bot_store.get)
     for row in bot_store.list():
         capabilities._sync_links(str(row.get("id") or ""))
+
+    # 生产小组：预设包 + 一次铺出全部成员。宿主只认 preset.json，不认具体工位。
+    crews = CrewStore(DATA, bots=bot_store, caps=capabilities, project_root=ROOT)
 
     def _role_of(bot_id: str) -> str:
         """角色只有一份真相：家目录里的 SOUL.md；家还没建时退回配置里的 task。"""
@@ -251,6 +255,7 @@ def build_app() -> FastAPI:
     attach_agent_options_routes(app, bot_store=bot_store)
     attach_agent_chat_routes(app, service=chat, bot_store=bot_store)
     attach_group_routes(app, service=groups, bot_store=bot_store)
+    attach_crew_routes(app, store=crews)
     attach_capability_routes(app, store=capabilities, bot_store=bot_store)
     attach_worker_routes(app, runtime=workers)
     app.state.workers = workers

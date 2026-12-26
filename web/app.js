@@ -8,6 +8,10 @@ const $$ = (sel) => Array.prototype.slice.call(document.querySelectorAll(sel));
 const state = {
   bots: [],
   groups: [],
+  // 生产小组：一个组 = 预设铺出来的一排成员 Bot。成员仍是普通 Bot，只是归组显示。
+  crews: [],
+  editingCrewPreset: null,
+  menuCrewId: null,
   clis: [],
   missing: [],
   hasNpm: true,
@@ -402,6 +406,7 @@ async function loadBots() {
   // /ai/bots 本来就回了 running，以前只取 bots、运行态全靠本地猜，切走就丢。
   state.runningBots = new Set(data.running || []);
   renderBots();
+  renderCrews();
 
   if (!state.bots.length) {
     state.currentId = null;
@@ -442,6 +447,7 @@ async function loadWorkers() {
   state.workers = rows;
   state.workerMax = data.max || 0;
   renderBots();
+  renderCrews();
 }
 
 function flashWorker(botId) {
@@ -566,9 +572,12 @@ async function toggleWorkerOutput(row) {
 function renderBots() {
   const list = $("#botList");
   list.innerHTML = "";
-  $("#botCount").textContent = state.bots.length;
+  // 已归组的成员在小组下面显示，Bots 里不再来一遍（否则同一个 bot 两处出现）
+  const inCrew = crewMemberIds();
+  const loose = state.bots.filter((bot) => !inCrew.has(bot.id));
+  $("#botCount").textContent = loose.length;
 
-  for (const bot of state.bots) {
+  for (const bot of loose) {
     const li = document.createElement("li");
     li.className = "bot" + (bot.id === state.currentId ? " active" : "") + (bot.enabled ? "" : " off");
     li.dataset.id = bot.id;
@@ -3491,6 +3500,392 @@ $("#input").addEventListener("keydown", (e) => {
 
 $("#btnRescan").addEventListener("click", () => loadClis(true));
 
+/* ---------------- 生产小组 ---------------- */
+
+/* 一个组 = 预设铺出来的一排成员。左侧一行组 + 折叠的子行；点组行直接进编导。 */
+
+function crewMemberIds() {
+  const set = new Set();
+  for (const crew of state.crews) {
+    for (const m of crew.members || []) set.add(m.botId);
+  }
+  return set;
+}
+
+function crewOfBot(botId) {
+  return state.crews.find((c) => (c.members || []).some((m) => m.botId === botId)) || null;
+}
+
+function crewFolded(id) {
+  try {
+    return localStorage.getItem(`crew:${id}:folded`) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function setCrewFolded(id, folded) {
+  try {
+    localStorage.setItem(`crew:${id}:folded`, folded ? "1" : "0");
+  } catch {
+    /* 存不下就这一屏有效 */
+  }
+}
+
+async function loadCrews() {
+  try {
+    const data = await api("/ai/crews");
+    state.crews = data.crews || [];
+  } catch {
+    state.crews = [];
+  }
+  renderCrews();
+}
+
+function renderCrews() {
+  const list = $("#crewList");
+  if (!list) return;
+  list.innerHTML = "";
+  $("#crewCount").textContent = state.crews.length;
+
+  for (const crew of state.crews) {
+    const folded = crewFolded(crew.id);
+    const members = crew.members || [];
+    const director = members[0] || null;
+    const snapshot = crew.snapshot || {};
+
+    const li = document.createElement("li");
+    li.className = "bot";
+    li.dataset.id = crew.id;
+    li.title = `${crew.name} · ${snapshot.name || crew.presetId} v${crew.presetVersion}`;
+
+    const av = document.createElement("span");
+    av.className = "av crew-av";
+    av.innerHTML =
+      '<svg width="14" height="14" viewBox="0 0 14 14" fill="none">' +
+      '<path d="M7 2.2l4.6 2.3L7 6.8 2.4 4.5 7 2.2z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>' +
+      '<path d="M2.4 7.4L7 9.7l4.6-2.3M2.4 10.3L7 12.6l4.6-2.3" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>';
+
+    const txt = document.createElement("span");
+    txt.className = "bot-txt";
+    const name = document.createElement("span");
+    name.className = "bot-n";
+    name.textContent = crew.name;
+    const meta = document.createElement("span");
+    meta.className = "bot-s";
+    const parts = [`${members.length} 个工位`, snapshot.name || crew.presetId];
+    if (crew.updateAvail) parts.push("预设可更新");
+    if (members.some((m) => m.missing)) parts.push("有成员缺失");
+    if (director && botRunning(director.botId)) parts.push("运行中");
+    meta.textContent = parts.join(" · ");
+    txt.append(name, meta);
+
+    const fold = document.createElement("button");
+    fold.className = "bot-fold" + (folded ? " folded" : "");
+    fold.title = folded ? `展开 ${members.length} 个工位` : "收起工位";
+    fold.innerHTML = `<svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M1.6 2.9L4.5 6l2.9-3.1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    fold.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setCrewFolded(crew.id, !folded);
+      renderCrews();
+    });
+
+    const more = document.createElement("button");
+    more.className = "bot-more";
+    more.title = "小组";
+    more.innerHTML = `<svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor"><circle cx="2.6" cy="7" r="1.15"/><circle cx="7" cy="7" r="1.15"/><circle cx="11.4" cy="7" r="1.15"/></svg>`;
+
+    li.append(av, txt, fold, more);
+
+    // 点组行 = 直接找编导开工（编导是第一个工位）
+    li.addEventListener("click", (e) => {
+      if (e.target.closest(".bot-more") || e.target.closest(".bot-fold")) return;
+      if (director && !director.missing) selectBot(director.botId);
+    });
+    li.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      state.menuCrewId = crew.id;
+      showPop($("#crewMenu"), pointAnchor(e.clientX, e.clientY));
+    });
+    more.addEventListener("click", (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      state.menuCrewId = crew.id;
+      const same = openPop === $("#crewMenu") && Date.now() - popOpenAt > 240;
+      if (same) {
+        hidePop();
+        return;
+      }
+      showPop($("#crewMenu"), more);
+    });
+
+    list.append(li);
+
+    if (folded) continue;
+    for (const member of members) {
+      const kid = document.createElement("li");
+      kid.className =
+        "bot crew-kid" +
+        (member.botId === state.currentId ? " active" : "") +
+        (member.missing ? " off" : "");
+      kid.dataset.id = member.botId;
+      kid.title = member.missing ? `${member.short}：成员已不存在` : `${member.short} · ${member.name}`;
+
+      const kav = document.createElement("span");
+      kav.className = "av";
+      kav.textContent = initial(member.short);
+
+      const ktxt = document.createElement("span");
+      ktxt.className = "bot-txt";
+      const kn = document.createElement("span");
+      kn.className = "bot-n";
+      kn.textContent = member.short;
+      const ks = document.createElement("span");
+      ks.className = "bot-s";
+      ks.textContent = member.missing
+        ? "已删除"
+        : [
+            member.cliId || "未绑 CLI",
+            member.level === "read" ? "只读" : "执行",
+            (member.caps || []).length ? `能力 ${member.caps.join("/")}` : "",
+            (member.missingCaps || []).length ? `缺 ${member.missingCaps.join("/")}` : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+      if ((member.missingCaps || []).length) ks.classList.add("warn");
+      ktxt.append(kn, ks);
+      kid.append(kav, ktxt);
+
+      if (!member.missing) {
+        kid.addEventListener("click", () => selectBot(member.botId));
+      }
+      list.append(kid);
+    }
+  }
+}
+
+/* 预设商店：跟能力商店同一套卡片结构，动作从「安装」换成「新建小组」 */
+
+const crewState = { presets: [] };
+
+async function openCrewStore() {
+  openDlg($("#crewStore"));
+  await loadCrewStore();
+}
+
+async function loadCrewStore() {
+  const note = $("#crewStoreNote");
+  note.textContent = "正在读取预设…";
+  try {
+    const data = await api("/ai/crews/catalog");
+    crewState.presets = data.crews || [];
+    note.textContent = data.error ? data.error : `共 ${crewState.presets.length} 个预设`;
+    renderCrewStore();
+  } catch (err) {
+    note.textContent = `读取失败：${err.message}`;
+  }
+}
+
+function renderCrewStore() {
+  const box = $("#crewStoreList");
+  if (!crewState.presets.length) {
+    box.innerHTML = `<div class="empty"><span>还没有可用的预设。</span></div>`;
+    return;
+  }
+  box.innerHTML = crewState.presets
+    .map((row) => {
+      const ver = `v${escapeHtml(row.version)}`;
+      const flow = (row.flow || [])
+        .map((step) => `<span>${escapeHtml(step)}</span>`)
+        .join("<i>→</i>");
+      const act = row.orphan
+        ? `<span class="cap-ins">已下架</span>`
+        : `<button type="button" class="btn tiny primary" data-act="new">新建小组</button>`;
+      return `<div class="cap-store-row" data-id="${escapeHtml(row.id)}">
+        <div class="cap-store-main">
+          <div class="cap-store-title">${escapeHtml(row.name)}<em>${ver}</em></div>
+          <p class="cap-store-sum">${escapeHtml(row.summary || "（没写简介）")}</p>
+          <div class="crew-flow">${flow}</div>
+        </div>
+        <div class="cap-store-actions">${act}</div>
+      </div>`;
+    })
+    .join("");
+}
+
+function defaultCrewName(preset) {
+  const base = String(preset.name || "小组").replace(/小组$/, "");
+  let n = 1;
+  const taken = new Set(state.crews.map((c) => c.name));
+  while (taken.has(`${base}组${n}`)) n += 1;
+  return `${base}组${n}`;
+}
+
+function openCrewEditor(preset) {
+  state.editingCrewPreset = preset;
+  const form = $("#crewForm");
+  $("#crewTitle").textContent = `新建 · ${preset.name}`;
+  $("#crewNote").textContent = "";
+  form.elements.name.value = defaultCrewName(preset);
+
+  const slots = preset.slots || [];
+  $("#crewFlowLabel").textContent = `工位（${slots.length} 个，由预设决定；只能改按哪只 CLI 跑）`;
+
+  const box = $("#crewSlots");
+  box.innerHTML = "";
+  const usable = state.clis.filter((c) => c.ok);
+  // 默认按「这机器上你最常用的那只 CLI」预选，普通用户点开就能直接建组开工
+  const usage = {};
+  for (const b of state.bots || []) {
+    if (b.cliId) usage[b.cliId] = (usage[b.cliId] || 0) + 1;
+  }
+  const preferred =
+    Object.entries(usage)
+      .sort((a, b) => b[1] - a[1])
+      .map(([id]) => id)
+      .find((id) => usable.some((c) => c.id === id)) ||
+    (usable[0] ? usable[0].id : "");
+  if (!usable.length) {
+    box.innerHTML = '<div class="member-s">没有可用 CLI：先去底部「CLI 管理」装一个。</div>';
+  }
+  for (const slot of slots) {
+    const row = document.createElement("div");
+    row.className = "crew-slot";
+    row.dataset.key = slot.key;
+
+    const n = document.createElement("span");
+    n.className = "crew-slot-n";
+    n.textContent = slot.short;
+
+    const cli = document.createElement("select");
+    cli.className = "crew-cli";
+    cli.innerHTML =
+      '<option value="">不绑 CLI</option>' +
+      usable
+        .map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.id)}</option>`)
+        .join("");
+    if (!cli.value) cli.value = preferred;
+
+    const model = document.createElement("input");
+    model.className = "crew-model";
+    model.placeholder = "模型（空 = 跟随 CLI）";
+    model.value = slot.defaultModel || "";
+
+    const lv = document.createElement("select");
+    lv.className = "crew-level";
+    lv.innerHTML = '<option value="act">执行</option><option value="read">只读</option>';
+    lv.value = slot.level || "act";
+
+    row.append(n, cli, model, lv);
+    box.append(row);
+  }
+  openDlg($("#crewEditor"));
+}
+
+$("#btnNewCrew").addEventListener("click", () => openCrewStore());
+$("#btnCrewCancel").addEventListener("click", () => closeDlg($("#crewEditor")));
+$("#btnCrewBack").addEventListener("click", () => {
+  closeDlg($("#crewEditor"));
+  openCrewStore();
+});
+
+$("#crewStoreList").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-act='new']");
+  if (!btn) return;
+  const rowEl = btn.closest(".cap-store-row");
+  if (!rowEl) return;
+  const row = crewState.presets.find((p) => p.id === rowEl.dataset.id);
+  if (!row) return;
+  // 清单行只有概览，工位表在预设包里：点开时现取（后端没装会顺手装）
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "正在取预设…";
+  try {
+    const data = await api(`/ai/crews/preset?id=${encodeURIComponent(row.id)}`);
+    closeDlg($("#crewStore"));
+    openCrewEditor(data.preset || row);
+  } catch (err) {
+    $("#crewStoreNote").textContent = err.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+});
+
+$("#crewForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const preset = state.editingCrewPreset;
+  if (!preset) return;
+  const name = (e.target.elements.name.value || "").trim();
+  if (!name) {
+    $("#crewNote").textContent = "小组名必填";
+    return;
+  }
+  // 成员不由前端决定：只上报每个工位按哪只 CLI / 哪个模型跑
+  const overrides = {};
+  for (const row of $$("#crewSlots .crew-slot")) {
+    overrides[row.dataset.key] = {
+      cliId: row.querySelector(".crew-cli").value || "",
+      model: row.querySelector(".crew-model").value.trim(),
+      level: row.querySelector(".crew-level").value,
+    };
+  }
+  const note = $("#crewNote");
+  note.textContent = "正在铺成员…";
+  try {
+    const data = await post("/ai/crews", { presetId: preset.id, name, overrides });
+    closeDlg($("#crewEditor"));
+    await loadCrews();
+    await loadBots();
+    await loadWorkers();
+    const director = (data.crew?.members || [])[0];
+    if (director && director.botId) await selectBot(director.botId);
+    toast(`「${name}」已建好，${(data.crew?.members || []).length} 个工位就位`);
+  } catch (err) {
+    note.textContent = err.message;
+  }
+});
+
+$("#crewMenu").addEventListener("click", (e) => {
+  const item = e.target.closest(".pop-item");
+  if (!item) return;
+  hidePop();
+  const crew = state.crews.find((c) => c.id === state.menuCrewId);
+  if (!crew) return;
+
+  if (item.dataset.act === "open") {
+    const director = (crew.members || [])[0];
+    if (director && !director.missing) selectBot(director.botId);
+    else toast("这个组的编导已经不在了");
+    return;
+  }
+  if (item.dataset.act === "del") {
+    askConfirm(
+      {
+        title: "整组删除",
+        text: `确定删除「<b>${escapeHtml(crew.name)}</b>」整组吗？`,
+        box: `${(crew.members || []).length} 个成员的配置、家目录和对话记录会一起删掉。预设本身留着，随时能再建。`,
+        okLabel: "整组删除",
+      },
+      async () => {
+        try {
+          const data = await post("/ai/crews/delete", { crewId: crew.id });
+          if (!data.ok) throw new Error(data.reason || "删除失败");
+          if (crewOfBot(state.currentId)) state.currentId = null;
+          await loadCrews();
+          await loadBots();
+          const warn = (data.problems || []).length
+            ? `，${data.problems.length} 项没删干净：${data.problems[0]}`
+            : "";
+          toast(`已删除「${crew.name}」（${data.removed} 个成员）${warn}`);
+        } catch (err) {
+          toast(`删除失败：${err.message}`);
+        }
+      }
+    );
+  }
+});
+
 /* ---------------- 能力商店 ---------------- */
 
 const capState = { busy: "", storeRows: [] };
@@ -3832,6 +4227,8 @@ async function syncRunningBots() {
   // Bot 列表不等 CLI 探测：探测本机十几个 CLI 要几秒，等它首屏就白着。
   const clis = loadClis();
   await loadGroups();
+  // 小组先读：Bots 列表要靠它把组内成员过滤掉，顺序反了会先闪一下重复行
+  await loadCrews();
   await loadBots();
   if (!state.bots.length) renderHead();
   await clis;
