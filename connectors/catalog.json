@@ -1,5 +1,5 @@
 {
-  "version": "1.0.1",
+  "version": "1.0.2",
   "connectors": [
     {
       "id": "jimeng",
@@ -327,6 +327,338 @@
           "Forbidden.AccessDenied": "PERM_DENIED",
           "InvalidAuthentication": "AUTH_EXPIRED",
           "Throttling": "RATE_LIMIT"
+        }
+      }
+    },
+    {
+      "id": "feishu",
+      "name": "飞书",
+      "version": "1.0.0",
+      "summary": "飞书自建应用：App ID/Secret 直连，查企业信息、发消息",
+      "kind": "http",
+      "manifest": {
+        "schemaVersion": 1,
+        "id": "feishu",
+        "name": "飞书",
+        "vendor": "飞书",
+        "version": "1.0.0",
+        "summary": "飞书自建应用：App ID/Secret 直连，查企业信息、发消息",
+        "kind": "http",
+        "auth": {
+          "type": "app_cred",
+          "tokenUrl": "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+          "tokenBody": "json",
+          "tokenKeys": {
+            "id": "app_id",
+            "secret": "app_secret"
+          },
+          "tokenMap": {
+            "access": [
+              "access_token",
+              "tenant_access_token"
+            ],
+            "expire": [
+              "expire",
+              "expires_in"
+            ]
+          },
+          "tokenHeader": "Authorization",
+          "tokenPrefix": "Bearer ",
+          "verifyAction": "tenant",
+          "fields": [
+            {
+              "key": "app_id",
+              "label": "App ID"
+            },
+            {
+              "key": "app_secret",
+              "label": "App Secret",
+              "secret": true
+            }
+          ],
+          "hint": "飞书开发者后台建自建应用，把 App ID / App Secret 填进来。tenant_access_token 两小时过期，引擎自己续；能做什么取决于你在后台开的权限。"
+        },
+        "runtime": {
+          "requires": "none"
+        },
+        "entry": {
+          "baseUrl": "https://open.feishu.cn"
+        },
+        "actions": [
+          {
+            "id": "tenant",
+            "title": "查企业信息",
+            "readonly": true,
+            "method": "GET",
+            "path": "/open-apis/tenant/v2/tenant/query",
+            "timeout": 60
+          },
+          {
+            "id": "send",
+            "title": "发消息给某个会话",
+            "readonly": false,
+            "method": "POST",
+            "path": "/open-apis/im/v1/messages?receive_id_type={id_type}",
+            "timeout": 60
+          }
+        ],
+        "errors": {
+          "99991663": "AUTH_EXPIRED",
+          "99991661": "AUTH_EXPIRED",
+          "99991668": "AUTH_EXPIRED",
+          "99991400": "RATE_LIMIT",
+          "230002": "PERM_DENIED"
+        }
+      }
+    },
+    {
+      "id": "douyin",
+      "name": "抖音",
+      "version": "1.0.0",
+      "summary": "抖音开放平台网页应用：扫码授权，读账号公开信息",
+      "kind": "http",
+      "manifest": {
+        "schemaVersion": 1,
+        "id": "douyin",
+        "name": "抖音",
+        "vendor": "抖音开放平台",
+        "version": "1.0.0",
+        "summary": "抖音开放平台网页应用：扫码授权，读账号公开信息",
+        "kind": "http",
+        "auth": {
+          "type": "oauth2",
+          "manual": true,
+          "authorizeUrl": "https://open.douyin.com/platform/oauth/connect",
+          "tokenUrl": "https://open.douyin.com/oauth/access_token/",
+          "scope": "user_info",
+          "clientIdParam": "client_key",
+          "clientIdKey": "client_id",
+          "clientSecretKey": "client_secret",
+          "tokenKeys": {
+            "id": "client_key",
+            "secret": "client_secret"
+          },
+          "codeKey": "code",
+          "tokenBody": "json",
+          "tokenGrant": "authorization_code",
+          "tokenMap": {
+            "access": [
+              "data.access_token",
+              "access_token"
+            ],
+            "refresh": [
+              "data.refresh_token",
+              "refresh_token"
+            ],
+            "expire": [
+              "data.expires_in",
+              "expires_in"
+            ]
+          },
+          "tokenQuery": "access_token",
+          "redirectUriField": "redirect_uri",
+          "redirectUriLabel": "回调地址（抖音后台登记的那个 https 地址）",
+          "verifyAction": "userinfo",
+          "fields": [
+            {
+              "key": "client_id",
+              "label": "Client Key"
+            },
+            {
+              "key": "client_secret",
+              "label": "Client Secret",
+              "secret": true
+            },
+            {
+              "key": "redirect_uri",
+              "label": "回调地址（https，后台登记的）"
+            }
+          ],
+          "hint": "抖音只认后台登记过的 https 回调，所以流程是：填 Key/Secret/回调地址 → 点「打开授权页」扫码 → 从回调地址里把 code 复制回来贴进「授权码」。"
+        },
+        "runtime": {
+          "requires": "none"
+        },
+        "entry": {
+          "baseUrl": "https://open.douyin.com"
+        },
+        "actions": [
+          {
+            "id": "userinfo",
+            "title": "读账号公开信息",
+            "readonly": true,
+            "method": "GET",
+            "path": "/oauth/userinfo/",
+            "timeout": 60
+          }
+        ],
+        "errors": {
+          "10008": "AUTH_EXPIRED",
+          "2190008": "AUTH_EXPIRED",
+          "10006": "PERM_DENIED"
+        }
+      }
+    },
+    {
+      "id": "qianchuan",
+      "name": "巨量千川",
+      "version": "1.0.0",
+      "summary": "巨量引擎 OpenAPI：广告主授权后读账户信息",
+      "kind": "http",
+      "manifest": {
+        "schemaVersion": 1,
+        "id": "qianchuan",
+        "name": "巨量千川",
+        "vendor": "巨量引擎",
+        "version": "1.0.0",
+        "summary": "巨量引擎 OpenAPI：广告主授权后读账户信息",
+        "kind": "http",
+        "auth": {
+          "type": "oauth2",
+          "manual": true,
+          "authorizeUrl": "https://open.oceanengine.com/audit/oauth.html",
+          "tokenUrl": "https://ad.oceanengine.com/open_api/oauth2/access_token/",
+          "clientIdParam": "app_id",
+          "clientIdKey": "client_id",
+          "clientSecretKey": "client_secret",
+          "tokenKeys": {
+            "id": "app_id",
+            "secret": "secret"
+          },
+          "codeKey": "auth_code",
+          "tokenBody": "json",
+          "tokenGrant": "auth_code",
+          "tokenMap": {
+            "access": [
+              "data.access_token",
+              "access_token"
+            ],
+            "refresh": [
+              "data.refresh_token",
+              "refresh_token"
+            ],
+            "expire": [
+              "data.expires_in",
+              "expires_in"
+            ]
+          },
+          "tokenQuery": "access_token",
+          "redirectUriField": "redirect_uri",
+          "redirectUriLabel": "回调地址（巨量后台登记的那个）",
+          "verifyAction": "advertiser",
+          "fields": [
+            {
+              "key": "client_id",
+              "label": "App ID"
+            },
+            {
+              "key": "client_secret",
+              "label": "Secret",
+              "secret": true
+            },
+            {
+              "key": "redirect_uri",
+              "label": "回调地址（后台登记的）"
+            }
+          ],
+          "hint": "巨量引擎后台建应用 → 填 App ID/Secret/回调地址 → 打开授权页让广告主授权 → 把回调里的 auth_code 贴回来。access_token 24 小时过期。"
+        },
+        "runtime": {
+          "requires": "none"
+        },
+        "entry": {
+          "baseUrl": "https://api.oceanengine.com"
+        },
+        "actions": [
+          {
+            "id": "advertiser",
+            "title": "读广告主账户信息",
+            "readonly": true,
+            "method": "GET",
+            "path": "/open_api/2/advertiser/info/",
+            "timeout": 60
+          }
+        ],
+        "errors": {
+          "40001": "AUTH_NOT_READY",
+          "40100": "AUTH_EXPIRED",
+          "40105": "PERM_DENIED",
+          "50000": "RATE_LIMIT"
+        }
+      }
+    },
+    {
+      "id": "doudian",
+      "name": "抖店",
+      "version": "1.0.0",
+      "summary": "抖店开放平台自研应用：app_key/app_secret 签名直连",
+      "kind": "http",
+      "manifest": {
+        "schemaVersion": 1,
+        "id": "doudian",
+        "name": "抖店",
+        "vendor": "抖店开放平台",
+        "version": "1.0.0",
+        "summary": "抖店开放平台自研应用：app_key/app_secret 签名直连",
+        "kind": "http",
+        "auth": {
+          "type": "app_cred",
+          "tokenStyle": "doudian",
+          "tokenUrl": "https://openapi-fxg.jinritemai.com/token/create",
+          "tokenMethod": "token.create",
+          "sign": "doudian",
+          "apiVersion": "2",
+          "appKeyField": "app_key",
+          "appSecretField": "app_secret",
+          "tokenMap": {
+            "access": [
+              "data.access_token",
+              "access_token"
+            ],
+            "expire": [
+              "data.expires_in",
+              "expires_in"
+            ]
+          },
+          "verifyAction": "shop",
+          "fields": [
+            {
+              "key": "app_key",
+              "label": "app_key（= app_id）"
+            },
+            {
+              "key": "app_secret",
+              "label": "app_secret",
+              "secret": true
+            },
+            {
+              "key": "shop_id",
+              "label": "店铺 ID（多店授权时填）"
+            }
+          ],
+          "hint": "抖店要用自研应用（商家后台系统类目）+ 店铺授权，且每个请求都要 md5 签名。填 app_key/app_secret 后点「验证」跑一次店铺信息；签名按官方文档实现，但没在真实店铺上验过，第一次失败请把报错发回来。"
+        },
+        "runtime": {
+          "requires": "none"
+        },
+        "entry": {
+          "baseUrl": "https://openapi-fxg.jinritemai.com"
+        },
+        "actions": [
+          {
+            "id": "shop",
+            "title": "查店铺信息",
+            "readonly": true,
+            "apiMethod": "shop.getShopInfo",
+            "method": "GET",
+            "path": "/shop/getShopInfo",
+            "timeout": 60
+          }
+        ],
+        "errors": {
+          "40004": "AUTH_EXPIRED",
+          "40005": "PERM_DENIED",
+          "40002": "UPSTREAM"
         }
       }
     }

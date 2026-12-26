@@ -312,7 +312,7 @@ try:
     store4.oauth_start("dingtalk")
     check("没填 ClientID 就点连接要拒绝", False, "居然起来了")
 except ValueError as exc:
-    check("没填 ClientID 就点连接要拒绝", "Client ID" in str(exc), str(exc))
+    check("没填 ClientID 就点连接要拒绝", "凭证" in str(exc), str(exc))
 
 store4.auth_submit("dingtalk", {"client_id": "ding-abc", "client_secret": "s3cret"})
 check("填了 ClientID 还只是 installed（没授权）", store4.status("dingtalk") == "installed", store4.status("dingtalk"))
@@ -532,6 +532,224 @@ check("百炼要 key", rows9.get("bailian", {}).get("authType") == "apikey", str
 ding = rows9.get("dingtalk", {})
 check("钉钉走 oauth2（不是点一下已授权）", ding.get("authType") == "oauth2", str(ding.get("authType")))
 check("钉钉的回环端口写死在清单里", any(f.get("key") == "client_id" for f in ding.get("authFields") or []), str(ding.get("authFields")))
+
+# ---------- 十、app_cred（飞书式）/ 粘授权码（抖音式）/ 抖店签名 ----------
+# 三个桩：POST /tenant_token（app_id+secret 换 token）、GET /tenant（带 Bearer 的只读验证）、
+# POST /dy_token（client_key+secret+code 换 token）、GET /dy_user（access_token 走 query）、
+# POST /dd_token（要验签）、GET /dd_shop（access_token 走 query）。
+
+import hashlib as _hl  # noqa: E402
+import urllib.parse as _up  # noqa: E402
+
+HITS: dict[str, int] = {"tenant": 0, "dy": 0, "dd": 0}
+LAST: dict[str, str] = {}
+
+
+def dd_sign(params: dict[str, str], secret: str) -> str:
+    """抖店官方算法：md5(secret + 升序 k+v 拼接 + secret)，sign 自己不参与。"""
+    joined = "".join(f"{k}{params[k]}" for k in sorted(params) if k != "sign" and params[k] != "")
+    return _hl.md5((secret + joined + secret).encode("utf-8")).hexdigest()
+
+
+class _CredStub(_hs.BaseHTTPRequestHandler):
+    def _json(self, blob: dict, code: int = 200) -> None:
+        raw = json.dumps(blob, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = _up.urlparse(self.path)
+        query = _up.parse_qs(parsed.query)
+        LAST["query"] = parsed.query
+        LAST["authHeader"] = str(self.headers.get("Authorization") or "")
+        if parsed.path == "/tenant":
+            if LAST["authHeader"] != "Bearer feishu-token-1":
+                return self._json({"code": 99991663, "msg": "token 不对"})
+            return self._json({"code": 0, "data": {"tenant": {"name": "测试企业"}}})
+        if parsed.path == "/dy_user":
+            if (query.get("access_token") or [""])[0] != "dy-token-1":
+                return self._json({"data": {"error_code": 2190008, "description": "token 过期"}})
+            return self._json({"data": {"nickname": "测试号", "open_id": "oid-1"}})
+        if parsed.path == "/dd_shop":
+            if (query.get("access_token") or [""])[0] != "dd-token-1":
+                return self._json({"code": 40004, "message": "token 无效"})
+            return self._json({"code": 10000, "data": {"shop_name": "测试店"}, "message": "success"})
+        return self._json({"msg": "no route"}, 404)
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = _up.urlparse(self.path)
+        query = {k: v[0] for k, v in _up.parse_qs(parsed.query).items()}
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8") or "{}")
+        # 抖店把公共参数放 query 里，这里把两处合起来看
+        body = {**query, **body}
+        if parsed.path == "/tenant_token":
+            HITS["tenant"] += 1
+            if body.get("app_id") == "cli-1" and body.get("app_secret") == "sec-1":
+                return self._json({"code": 0, "msg": "ok", "access_token": "feishu-token-1", "expire": 7200})
+            return self._json({"code": 10003, "msg": "app_id 或 app_secret 不对"})
+        if parsed.path == "/dy_token":
+            HITS["dy"] += 1
+            LAST["dyBody"] = json.dumps(body, ensure_ascii=False)
+            if body.get("client_key") == "dy-key" and body.get("client_secret") == "dy-sec" and body.get("code") == "dy-code":
+                return self._json({"data": {"access_token": "dy-token-1", "expires_in": 86400, "refresh_token": "dy-rt"}})
+            return self._json({"data": {"error_code": 10007, "description": "code 无效"}})
+        if parsed.path == "/dd_token":
+            HITS["dd"] += 1
+            LAST["ddBody"] = json.dumps(body, ensure_ascii=False)
+            params = {k: str(v) for k, v in body.items()}
+            if params.get("sign") != dd_sign(params, "dd-sec"):
+                return self._json({"code": 40002, "message": "签名不对"})
+            if params.get("param_json") and "authorization_self" not in params["param_json"]:
+                return self._json({"code": 40002, "message": "授权类型不对"})
+            return self._json({"code": 10000, "data": {"access_token": "dd-token-1", "expires_in": 3600}})
+        return self._json({"msg": "no route"}, 404)
+
+    def log_message(self, *_a) -> None:
+        return
+
+
+cred_srv = _hs.ThreadingHTTPServer(("127.0.0.1", 0), _CredStub)
+_th.Thread(target=cred_srv.serve_forever, daemon=True).start()
+cred = f"http://127.0.0.1:{cred_srv.server_address[1]}"
+
+# 1) 飞书式 app_cred：两段凭证换 token（JSON body）→ token 进 header → 自动验证 → ready
+storeA = make_store(base / "appcred")
+serve(storeA, [{
+    "id": "feishu", "name": "飞书", "version": "1.0.0", "summary": "桩", "kind": "http",
+    "manifest": {
+        "schemaVersion": 1, "id": "feishu", "name": "飞书", "version": "1.0.0",
+        "summary": "桩", "kind": "http",
+        "auth": {
+            "type": "app_cred",
+            "tokenUrl": f"{cred}/tenant_token", "tokenBody": "json",
+            "tokenKeys": {"id": "app_id", "secret": "app_secret"},
+            "tokenMap": {"access": ["access_token", "tenant_access_token"], "expire": ["expire", "expires_in"]},
+            "tokenHeader": "Authorization", "tokenPrefix": "Bearer ",
+            "verifyAction": "tenant",
+            "fields": [{"key": "app_id", "label": "App ID"},
+                       {"key": "app_secret", "label": "App Secret", "secret": True}],
+        },
+        "entry": {"baseUrl": cred},
+        "actions": [{"id": "tenant", "title": "查企业", "readonly": True, "method": "GET", "path": "/tenant"}],
+    },
+}])
+storeA.install("feishu")
+check("app_cred 装完是 installed", storeA.status("feishu") == "installed", storeA.status("feishu"))
+storeA.auth_submit("feishu", {"app_id": "cli-1", "app_secret": "sec-1"})
+check("app_cred 填完凭证自动验证 → ready", storeA.status("feishu") == "ready", storeA.status("feishu"))
+check("换 token 打的是清单里的 tokenUrl", HITS["tenant"] == 1, str(HITS))
+check("token 存进 vault", storeA.secrets("feishu").get("access_token") == "feishu-token-1", str(storeA.secrets("feishu")))
+check("token 进了 Authorization 头", LAST.get("authHeader") == "Bearer feishu-token-1", str(LAST.get("authHeader")))
+storeA.call("feishu", "tenant", {})
+check("token 有缓存，不会每次都去换", HITS["tenant"] == 1, str(HITS))
+
+bad = make_store(base / "appcred-bad")
+serve(bad, [{
+    "id": "x", "name": "错凭证", "version": "1.0.0", "summary": "桩", "kind": "http",
+    "manifest": {
+        "schemaVersion": 1, "id": "x", "name": "错凭证", "version": "1.0.0", "summary": "桩", "kind": "http",
+        "auth": {"type": "app_cred", "tokenUrl": f"{cred}/tenant_token", "tokenBody": "json",
+                 "tokenKeys": {"id": "app_id", "secret": "app_secret"},
+                 "tokenMap": {"access": "access_token"},
+                 "verifyAction": "tenant",
+                 "fields": [{"key": "app_id"}, {"key": "app_secret", "secret": True}]},
+        "entry": {"baseUrl": cred},
+        "actions": [{"id": "tenant", "title": "查企业", "readonly": True, "method": "GET", "path": "/tenant"}],
+    },
+}])
+bad.install("x")
+res = bad.auth_submit("x", {"app_id": "cli-1", "app_secret": "wrong"})
+check("凭证错不能算连上（停在 configured）", bad.status("x") == "configured", bad.status("x"))
+check("凭证错的报错带得回去", "不对" in str(bad.secrets("x")) or "不对" in json.dumps(res, ensure_ascii=False), str(res))
+
+# 2) 抖音式 oauth2 manual：https 回调 → 打开授权页 → 粘 code → 换 token → ready
+storeB = make_store(base / "manual")
+serve(storeB, [{
+    "id": "douyin", "name": "抖音", "version": "1.0.0", "summary": "桩", "kind": "http",
+    "manifest": {
+        "schemaVersion": 1, "id": "douyin", "name": "抖音", "version": "1.0.0",
+        "summary": "桩", "kind": "http",
+        "auth": {
+            "type": "oauth2", "manual": True,
+            "authorizeUrl": f"{cred}/authorize",
+            "tokenUrl": f"{cred}/dy_token",
+            "clientIdParam": "client_key",
+            "clientIdKey": "client_id", "clientSecretKey": "client_secret",
+            "tokenKeys": {"id": "client_key", "secret": "client_secret"},
+            "codeKey": "code", "tokenBody": "json", "tokenGrant": "authorization_code",
+            "tokenMap": {"access": ["data.access_token"], "refresh": ["data.refresh_token"], "expire": ["data.expires_in"]},
+            "tokenQuery": "access_token",
+            "redirectUriField": "redirect_uri",
+            "verifyAction": "userinfo",
+            "fields": [{"key": "client_id", "label": "Client Key"},
+                       {"key": "client_secret", "label": "Client Secret", "secret": True},
+                       {"key": "redirect_uri", "label": "回调地址"}],
+        },
+        "entry": {"baseUrl": cred},
+        "actions": [{"id": "userinfo", "title": "读账号", "readonly": True, "method": "GET", "path": "/dy_user"}],
+    },
+}])
+storeB.install("douyin")
+storeB.auth_submit("douyin", {"client_id": "dy-key", "client_secret": "dy-sec"})
+try:
+    storeB.oauth_start("douyin")
+    check("manual 没填回调地址要拒绝", False, "居然起来了")
+except ValueError as exc:
+    check("manual 没填回调地址要拒绝", "回调" in str(exc), str(exc))
+storeB.auth_submit("douyin", {"redirect_uri": "https://cb.example.com/dy"})
+startedB = storeB.oauth_start("douyin")
+check("manual 不起回环（不返回 redirect 到本机端口）",
+      startedB.get("manual") is True and startedB.get("redirect") == "https://cb.example.com/dy", str(startedB))
+check("授权页带 client_key 和回调", "client_key=dy-key" in startedB.get("authorizeUrl", "")
+      and "cb.example.com" in startedB.get("authorizeUrl", ""), startedB.get("authorizeUrl"))
+check("manual 开跑时状态不假装 connecting", storeB.status("douyin") == "installed", storeB.status("douyin"))
+done = storeB.auth_submit_code("douyin", "https://cb.example.com/dy?code=dy-code&state=abc")
+check("整段回调地址粘进来也能拆出 code", done.get("ok") is True, str(done))
+check("换成 token 后自动验证 → ready", storeB.status("douyin") == "ready", storeB.status("douyin"))
+check("access_token 走 query 不走进 header", "access_token=dy-token-1" in LAST.get("query", ""), LAST.get("query", ""))
+check("换 token 的 body 是 client_key/client_secret/code/grant_type",
+      '"client_key": "dy-key"' in LAST.get("dyBody", "") and '"grant_type": "authorization_code"' in LAST.get("dyBody", ""),
+      LAST.get("dyBody", ""))
+
+# 3) 抖店：签名换 token（param_json + 升序 md5）→ access_token 走 query
+storeC = make_store(base / "doudian")
+serve(storeC, [{
+    "id": "doudian", "name": "抖店", "version": "1.0.0", "summary": "桩", "kind": "http",
+    "manifest": {
+        "schemaVersion": 1, "id": "doudian", "name": "抖店", "version": "1.0.0",
+        "summary": "桩", "kind": "http",
+        "auth": {
+            "type": "app_cred", "tokenStyle": "doudian", "tokenUrl": f"{cred}/dd_token",
+            "tokenMethod": "token.create", "sign": "doudian", "apiVersion": "2",
+            "appKeyField": "app_key", "appSecretField": "app_secret",
+            "tokenMap": {"access": ["data.access_token"], "expire": ["data.expires_in"]},
+            "verifyAction": "shop",
+            "fields": [{"key": "app_key", "label": "app_key"},
+                       {"key": "app_secret", "label": "app_secret", "secret": True}],
+        },
+        "entry": {"baseUrl": cred},
+        "actions": [{"id": "shop", "title": "查店铺", "readonly": True, "apiMethod": "shop.getShopInfo",
+                     "method": "GET", "path": "/dd_shop"}],
+    },
+}])
+storeC.install("doudian")
+storeC.auth_submit("doudian", {"app_key": "dd-key", "app_secret": "dd-sec"})
+check("抖店自用型授权 → ready", storeC.status("doudian") == "ready", storeC.status("doudian"))
+check("抖店 token 请求带 sign 且验得过", '"sign"' in LAST.get("ddBody", ""), LAST.get("ddBody", ""))
+check("抖店 token 用 authorization_self", "authorization_self" in LAST.get("ddBody", ""), LAST.get("ddBody", ""))
+check("抖店业务调用 access_token 走 query", "access_token=dd-token-1" in LAST.get("query", ""), LAST.get("query", ""))
+
+sec_case = {"app_key": "dd-key", "method": "token.create", "timestamp": "2026-01-01 00:00:00",
+            "v": "2", "param_json": '{"code":"","grant_type":"authorization_self"}'}
+check("抖店签名算法按官方拼法（secret+kv 升序+secret 的 md5）",
+      dd_sign(sec_case, "dd-sec") == _hl.md5(("dd-sec" + "".join(f"{k}{sec_case[k]}" for k in sorted(sec_case)) + "dd-sec")
+                                            .encode("utf-8")).hexdigest(), "")
+check("sign 自己不参与签名", dd_sign({**sec_case, "sign": "whatever"}, "dd-sec") == dd_sign(sec_case, "dd-sec"), "")
+
+cred_srv.shutdown()
 
 print()
 if FAILS:

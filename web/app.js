@@ -4215,6 +4215,17 @@ function connAccount(row) {
   if (row.authType === "oauth2") {
     const inputs = connInputs(fields);
     const done = row.status === "ready";
+    if (row.authManual) {
+      return `<p class="conn-kv"><span>状态</span><b>${done ? "已连接" : row.status === "configured" ? "已配置，还没验证" : "还没授权"}</b></p>
+        ${inputs}
+        <p class="note muted">这个平台只认后台登记过的 https 回调，本机回环收不到码。顺序：保存应用凭证 → 打开授权页授权 → 浏览器跳到你的回调地址后，把地址里 code（千川叫 auth_code）后面那段复制下来贴到下面。</p>
+        <div class="conn-field-actions">
+          <button type="button" class="btn tiny" data-act="auth-save">保存应用凭证</button>
+          <button type="button" class="btn tiny" data-act="oauth-open">打开授权页</button>
+        </div>
+        <label class="conn-field"><span>授权码</span><input data-code autocomplete="off" placeholder="粘回调地址里的 code / auth_code" /></label>
+        <div class="conn-field-actions"><button type="button" class="btn tiny primary" data-act="auth-code">完成连接</button></div>`;
+    }
     return `<p class="conn-kv"><span>状态</span><b>${done ? "已连接" : "还没授权"}</b></p>
       ${inputs}
       <p class="note muted">点「连接」会用浏览器打开官方授权页，扫完码自动连回本机；token 只存进本机凭证库，不用手工粘。</p>
@@ -4230,11 +4241,12 @@ function connAccount(row) {
       <div class="conn-field-actions"><button type="button" class="btn tiny primary" data-act="verify">验证</button></div>`;
   }
   // apikey / app_cred：存 Key 只算「已配置」，真调成功一次才算连上
-  return `<p class="conn-kv"><span>状态</span><b>${row.status === "ready" ? "已连接（验证过）" : row.status === "configured" ? "已配置，还没验证" : "还没填 Key"}</b></p>
+  const verifyTitle = (row.actions || [])[0] ? (row.actions || [])[0].title : "只读动作";
+  return `<p class="conn-kv"><span>状态</span><b>${row.status === "ready" ? "已连接（验证过）" : row.status === "configured" ? "已配置，还没验证" : "还没填凭证"}</b></p>
     ${connInputs(fields)}
-    <p class="note muted">Key 存在本机凭证库，不入库到日志。存完跑一次动作成功，才算真连上。</p>
+    <p class="note muted">${row.authType === "app_cred" ? `凭证存在本机凭证库；存完会用你的应用换一次 token，再跑「${escapeHtml(verifyTitle)}」——跑通才算连上。` : "Key 存在本机凭证库，不入日志。存完跑一次动作成功，才算真连上。"}</p>
     <div class="conn-field-actions">
-      <button type="button" class="btn tiny primary" data-act="auth-save">保存并连接</button>
+      <button type="button" class="btn tiny primary" data-act="auth-save">保存并验证</button>
     </div>`;
 }
 
@@ -4295,9 +4307,24 @@ async function connAction(id, act, extra = {}) {
       toast(`已卸载「${row.name}」`);
     } else if (act === "auth-save") {
       const res = await post("/ai/connectors/auth", { id, fields: extra.fields || {} });
+      if (res.ok === false) throw new Error(res.error?.message || "凭证没存上");
+      let st = res.status || "";
+      // app_cred 的凭证是一次性填完的，存完直接换 token + 跑只读验证，省一次点击
+      if (row.authType === "app_cred" && st === "configured") {
+        const action = (row.actionRows || []).find((a) => a.readonly)?.id || "";
+        if (action) {
+          note.textContent = `凭证已存，正在跑一次「${row.name}」验证…`;
+          const v = await post("/ai/connectors/call", { id, action, args: {} });
+          if (v.ok === false) {
+            note.textContent = `${row.name} 验证失败：${v.error?.message || ""}`;
+            toast(`${row.name} 验证没过，看详情里的报错`);
+          } else {
+            st = "ready";
+          }
+        }
+      }
       await loadConns();
-      const st = res.status || "";
-      toast(st === "configured" ? `「${row.name}」Key 已存，跑一次成功才算连上` : `「${row.name}」已保存`);
+      toast(st === "configured" ? `「${row.name}」凭证已存，跑一次成功才算连上` : `「${row.name}」已保存`);
       await openConnDetail(id);
     } else if (act === "oauth-start") {
       const saved = await post("/ai/connectors/auth", { id, fields: extra.fields || {} });
@@ -4309,6 +4336,23 @@ async function connAction(id, act, extra = {}) {
       await loadConns();
       await openConnDetail(id);
       connPollStart(id);
+    } else if (act === "oauth-open") {
+      const saved = await post("/ai/connectors/auth", { id, fields: extra.fields || {} });
+      if (saved.ok === false) throw new Error(saved.error?.message || "应用凭证没存上");
+      const started = await post("/ai/connectors/auth/start", { id });
+      if (started.ok === false) throw new Error(started.error?.message || "起不了授权流程");
+      window.open(started.authorizeUrl, "_blank", "noopener");
+      note.textContent = `已打开「${row.name}」授权页；授权完把回调地址里的 code 粘回来`;
+      toast("授权页已打开，回来粘 code");
+    } else if (act === "auth-code") {
+      const code = String(extra.code || "").trim();
+      if (!code) throw new Error("先把授权码贴进来");
+      note.textContent = `正在用授权码换「${row.name}」的 token…`;
+      const res = await post("/ai/connectors/auth/code", { id, code });
+      if (res.ok === false) throw new Error(res.error?.message || "授权码换 token 失败");
+      await loadConns();
+      await openConnDetail(id);
+      toast(`「${row.name}」已授权`);
     } else if (act === "oauth-cancel") {
       connPollStop();
       await post("/ai/connectors/auth/cancel", { id });
@@ -4387,12 +4431,17 @@ $("#connList").addEventListener("click", async (e) => {
     await connAction(id, "auth-save", { fields });
     return;
   }
-  if (act === "oauth-start") {
+  if (act === "oauth-start" || act === "oauth-open") {
     const fields = {};
     $$("#connList input[data-field]").forEach((el) => {
       if (el.value.trim()) fields[el.dataset.field] = el.value.trim();
     });
-    await connAction(id, "oauth-start", { fields });
+    await connAction(id, act, { fields });
+    return;
+  }
+  if (act === "auth-code") {
+    const el = $("#connList input[data-code]");
+    await connAction(id, "auth-code", { code: el ? el.value : "" });
     return;
   }
   if (act === "try") {

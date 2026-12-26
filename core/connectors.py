@@ -264,6 +264,8 @@ class ConnectorStore:
         self.catalog_url = catalog_url or DEFAULT_CATALOG
         # oauth2 授权流程活在内存里：进程一退，监听和 state 一起消失，不留半截。
         self._oauth: dict[str, dict[str, Any]] = {}
+        # 粘授权码模式（抖音/千川/抖店要求 https 回调）：只记应用凭证，不动状态
+        self._manual: dict[str, dict[str, Any]] = {}
 
     # ------------------------------------------------------------ 状态
 
@@ -449,6 +451,8 @@ class ConnectorStore:
             "update": bool(local and _newer(version, installed_version)),
             "status": state,
             "authType": str((manifest.get("auth") or {}).get("type") or "none"),
+            "authManual": bool((manifest.get("auth") or {}).get("manual")),
+            "authHint": str((manifest.get("auth") or {}).get("hint") or ""),
             "authFields": auth_fields,
             "accountLabel": str(account.get("label") or ""),
             "actions": [str((a or {}).get("id") or "") for a in (manifest.get("actions") or [])],
@@ -770,11 +774,21 @@ class ConnectorStore:
 
         declared = [str((f or {}).get("key") or "") for f in (auth.get("fields") or [])]
         given = {k: str(v) for k, v in (fields or {}).items() if str(v).strip()}
-        missing = [k for k in declared if k not in given]
+        # 只有「主凭证」必填：回调地址、店铺号这类配件可以后补，也不该逼人每次重填一遍
+        if auth_type == "app_cred":
+            tk = auth.get("tokenKeys") or {}
+            required = [str(tk.get("id") or ""), str(tk.get("secret") or "")]
+        elif auth_type == "oauth2":
+            required = [str(auth.get("clientIdKey") or "client_id"), str(auth.get("clientSecretKey") or "client_secret")]
+        else:
+            required = declared
+        base = dict(self.secrets(handle))
+        base.update(given)
+        missing = [k for k in declared if k in required and k not in base]
         if missing:
             raise ValueError(f"缺少凭证字段：{', '.join(missing)}")
         vault = self._vault()
-        vault[handle] = _seal(json.dumps(given, ensure_ascii=False))
+        vault[handle] = _seal(json.dumps(base, ensure_ascii=False))
         self._save_vault(vault)
 
         data = self._state()
@@ -784,11 +798,37 @@ class ConnectorStore:
                 "pending": False,
                 "credentialAt": _now(),
                 "label": label or account.get("label") or "",
-                "fields": {k: "已保存" for k in declared},
+                "fields": {k: "已保存" for k in base if k in declared},
             }
         )
         account.pop("evidence", None)  # 换了 Key，旧证据作废
         self._save(data)
+
+        # app_cred 是一次性填完的：立刻换 token + 跑只读验证，省得停在「已配置」等人点
+        if auth_type == "app_cred":
+            try:
+                self._app_cred_token(handle, manifest, force=True)
+            except Exception as exc:  # noqa: BLE001 - 凭证不对要如实报回去
+                msg = str(exc)
+                data = self._state()
+                data["accounts"].setdefault(handle, {})["lastError"] = msg[:300]
+                data["accounts"][handle].pop("evidence", None)
+                self._save(data)
+                return {"ok": True, "id": handle, "status": self.status(handle),
+                        "error": {"code": "AUTH_NOT_READY", "message": msg},
+                        "hint": "凭证存下了，但换 token 没通过，看 message"}
+            verify = str(auth.get("verifyAction") or "")
+            if verify:
+                result = self.call(handle, verify, {})
+                if not result.get("ok"):
+                    msg = str((result.get("error") or {}).get("message") or "")
+                    data = self._state()
+                    data["accounts"].setdefault(handle, {})["lastError"] = msg[:300]
+                    self._save(data)
+                    return {"ok": True, "id": handle, "status": self.status(handle),
+                            "error": {"code": (result.get("error") or {}).get("code") or "UPSTREAM",
+                                      "message": msg}}
+
         return {"ok": True, "id": handle, "status": self.status(handle),
                 "hint": "Key 已存本机。跑一次动作（或点「验证」）成功之后才算真连上"}
 
@@ -809,29 +849,66 @@ class ConnectorStore:
         auth = dict(manifest.get("auth") or {})
         import urllib.parse as _p
 
-        for key in ("authorizeUrl", "tokenUrl", "redirectPort"):
-            if not auth.get(key):
-                raise ValueError(f"oauth2 清单缺 {key}")
-        port = int(auth["redirectPort"])
-        redirect = f"http://127.0.0.1:{port}{auth.get('redirectPath') or '/cb'}"
+        manual = bool(auth.get("manual"))
+        if not auth.get("authorizeUrl") or not auth.get("tokenUrl"):
+            raise ValueError("oauth2 清单缺 authorizeUrl / tokenUrl")
+        redirect_field = str(auth.get("redirectUriField") or "")
+        if manual:
+            # 抖音/千川/抖店都要求回调必须是后台登记过的 https 地址，本机回环用不了，
+            # 只能由人去后台授权页拿到 code 再粘回来。
+            if not auth.get("redirectUri") and not redirect_field:
+                raise ValueError("manual 模式要写 redirectUri 或 redirectUriField（后台登记的回调地址）")
+            port = 0
+            redirect = str(auth.get("redirectUri") or "")
+        else:
+            if not auth.get("redirectPort"):
+                raise ValueError("oauth2 清单缺 redirectPort")
+            port = int(auth["redirectPort"])
+            redirect = f"http://127.0.0.1:{port}{auth.get('redirectPath') or '/cb'}"
         return {
             "authorizeUrl": str(auth["authorizeUrl"]),
             "tokenUrl": str(auth["tokenUrl"]),
             "scope": str(auth.get("scope") or ""),
+            "manual": manual,
             "port": port,
             "redirect": redirect,
             "redirectPath": str(auth.get("redirectPath") or "/cb"),
             "clientIdKey": str(auth.get("clientIdKey") or "client_id"),
             "clientSecretKey": str(auth.get("clientSecretKey") or "client_secret"),
+            "clientIdParam": str(auth.get("clientIdParam") or "client_id"),
+            # 各家换 token 的入参名不同：抖音 client_key/client_secret，千川 app_id/secret，抖店 app_key/app_secret
+            "tokenKeys": {
+                "id": str((auth.get("tokenKeys") or {}).get("id") or "client_id"),
+                "secret": str((auth.get("tokenKeys") or {}).get("secret") or "client_secret"),
+            },
             "extra": dict(auth.get("extraAuthParams") or {}),
             "tokenBody": str(auth.get("tokenBody") or "json"),
             "tokenGrant": str(auth.get("tokenGrant") or "authorization_code"),
+            "grantKey": str(auth.get("grantKey") or "grant_type"),
             "tokenMap": dict(auth.get("tokenMap") or {}),
             "verifyAction": str(auth.get("verifyAction") or ""),
-            # 回调里那个参数的叫法不一样：钉钉叫 authCode，多数是 code
+            # 回调里那个参数的叫法不一样：钉钉叫 authCode，千川叫 auth_code
             "codeParam": str(auth.get("codeParam") or "code"),
+            # 换 token 时授权码的入参名也各不相同：抖音 code、千川 auth_code
+            "codeKey": str(auth.get("codeKey") or auth.get("codeParam") or "code"),
+            "redirectField": redirect_field,
+            "redirectLabel": str(auth.get("redirectUriLabel") or "回调地址（平台后台登记的那个）"),
             "quoted": _p.quote(redirect, safe=""),
         }
+
+    def _oauth_prep(self, handle: str, manifest: Mapping[str, Any]) -> dict[str, Any]:
+        """拿到 spec，并把「回调地址」补齐：抖音/千川/抖店要求必须是你后台登记过的那个 https 地址。"""
+        spec = self._oauth_spec(manifest)
+        field = str(spec.get("redirectField") or "")
+        if field:
+            value = str(self.secrets(handle).get(field) or "").strip()
+            if not value:
+                raise ValueError(f"先填「{spec.get('redirectLabel') or field}」并保存，再点连接")
+            spec["redirect"] = value
+            spec["quoted"] = urllib.parse.quote(value, safe="")
+        if spec["manual"] and not spec["redirect"]:
+            raise ValueError("这个平台回调必须是 https 地址，先填回调地址")
+        return spec
 
     def oauth_start(self, cid: str) -> dict[str, Any]:
         """起本机回环 + 给出授权页地址。返回后由界面去打开浏览器。"""
@@ -841,12 +918,20 @@ class ConnectorStore:
             raise KeyError(f"没有装这个连接器：{handle}")
         if str((manifest.get("auth") or {}).get("type") or "") != "oauth2":
             raise ValueError(f"「{handle}」不是 oauth2 授权，不用走浏览器")
-        spec = self._oauth_spec(manifest)
+        spec = self._oauth_prep(handle, manifest)
         secret = self.secrets(handle)
         client_id = str(secret.get(spec["clientIdKey"]) or "")
         client_secret = str(secret.get(spec["clientSecretKey"]) or "")
         if not client_id or not client_secret:
-            raise ValueError("先在详情里填 Client ID / Client Secret 并保存，再点连接")
+            raise ValueError("先在详情里填应用凭证（AppKey / AppSecret）并保存，再点连接")
+
+        if spec["manual"]:
+            # 只给授权页地址：回调落到人家后台登记的 https 地址，code 由人粘回来换 token。
+            self._manual[handle] = {"spec": spec, "client": (client_id, client_secret)}
+            state = secrets.token_urlsafe(16)
+            url = self._authorize_url(spec, client_id, state)
+            return {"ok": True, "id": handle, "status": self.status(handle), "manual": True,
+                    "authorizeUrl": url, "redirect": spec["redirect"], "expiresIn": 600}
 
         self._oauth_stop(handle)
         state = secrets.token_urlsafe(16)
@@ -887,18 +972,51 @@ class ConnectorStore:
 
         threading.Thread(target=watch, daemon=True, name=f"oauth-{handle}").start()
 
+        url = self._authorize_url(spec, client_id, state)
+        return {"ok": True, "id": handle, "status": "connecting", "authorizeUrl": url,
+                "redirect": spec["redirect"], "expiresIn": 300}
+
+    @staticmethod
+    def _authorize_url(spec: Mapping[str, Any], client_id: str, state: str) -> str:
+        """拼授权页地址。参数名各家不同：抖音 client_key、千川 app_id、飞书/钉钉 client_id。"""
         params = {
             "redirect_uri": spec["redirect"],
             "response_type": "code",
-            "client_id": client_id,
+            spec.get("clientIdParam") or "client_id": client_id,
             "state": state,
         }
-        if spec["scope"]:
+        if spec.get("scope"):
             params["scope"] = spec["scope"]
-        params.update({str(k): str(v) for k, v in spec["extra"].items()})
-        url = spec["authorizeUrl"] + ("&" if "?" in spec["authorizeUrl"] else "?") + urllib.parse.urlencode(params)
-        return {"ok": True, "id": handle, "status": "connecting", "authorizeUrl": url,
-                "redirect": spec["redirect"], "expiresIn": 300}
+        params.update({str(k): str(v) for k, v in (spec.get("extra") or {}).items()})
+        authorize = str(spec["authorizeUrl"])
+        return authorize + ("&" if "?" in authorize else "?") + urllib.parse.urlencode(params)
+
+    def auth_submit_code(self, cid: str, code: str, *, label: str = "") -> dict[str, Any]:
+        """粘回来的授权码换 token。抖音/千川/抖店这种必须 https 回调的平台只能这么走。"""
+        handle = _conn_id(cid)
+        manifest = self.manifest(handle)
+        if manifest is None:
+            raise KeyError(f"没有装这个连接器：{handle}")
+        if str((manifest.get("auth") or {}).get("type") or "") != "oauth2":
+            raise ValueError(f"「{handle}」不是 oauth2 授权，不用粘授权码")
+        code = str(code or "").strip()
+        if not code:
+            raise ValueError("授权码是空的：从回调地址里把 code 整段复制过来")
+        if "://" in code:
+            # 有人会把整个回调地址粘进来，这里帮着拆一下
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(code).query)
+            for key in ("code", "auth_code", "authCode"):
+                if query.get(key):
+                    code = query[key][0]
+                    break
+        spec = self._oauth_prep(handle, manifest)
+        secret = self.secrets(handle)
+        client = (str(secret.get(spec["clientIdKey"]) or ""), str(secret.get(spec["clientSecretKey"]) or ""))
+        if not client[0] or not client[1]:
+            raise ValueError("先填应用凭证（AppKey / AppSecret）并保存，再换 token")
+        tokens = self._oauth_exchange({"spec": spec, "client": client}, code)
+        self._oauth_save(handle, tokens, spec, label=label)
+        return {"ok": True, "id": handle, "status": self.status(handle)}
 
     def oauth_poll(self, cid: str) -> dict[str, Any]:
         handle = _conn_id(cid)
@@ -936,18 +1054,17 @@ class ConnectorStore:
             raise ValueError("回调里没有 code")
         spec = slot["spec"]
         client_id, client_secret = slot["client"]
-        payload = {
-            "client_id": client_id,
-            "clientId": client_id,
-            "client_secret": client_secret,
-            "clientSecret": client_secret,
-        }
-        payload.update(spec["extra"])
-        payload["code"] = code
-        payload["grant_type"] = spec["tokenGrant"]
-        payload["grantType"] = spec["tokenGrant"]
+        keys = spec.get("tokenKeys") or {"id": "client_id", "secret": "client_secret"}
+        payload: dict[str, Any] = {str(keys["id"]): client_id, str(keys["secret"]): client_secret}
+        payload[str(spec.get("codeKey") or "code")] = code
+        payload[str(spec.get("grantKey") or "grant_type")] = str(spec.get("tokenGrant") or "authorization_code")
+        payload.update({str(k): str(v) for k, v in (spec.get("extra") or {}).items() if k not in ("prompt", "response_type")})
+        for key in list(payload):
+            # 千川的 app_id 是数字类型，传字符串会被拒
+            if key in ("app_id", "appid") and str(payload[key]).isdigit():
+                payload[key] = int(str(payload[key]))
         if spec["tokenBody"] == "form":
-            body = _p.urlencode(payload).encode("utf-8")
+            body = _p.urlencode({k: str(v) for k, v in payload.items()}).encode("utf-8")
             headers = {"Content-Type": "application/x-www-form-urlencoded"}
         else:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -959,16 +1076,19 @@ class ConnectorStore:
         except urllib.error.HTTPError as exc:
             blob = exc.read().decode("utf-8", "replace")
             raise ValueError(f"换 token 被拒（HTTP {exc.code}）：{_tail(blob)}") from exc
-        data = json.loads(raw)
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"换 token 回了非 JSON：{_tail(raw)}") from exc
         mapping = spec["tokenMap"] or {}
-        access = str(data.get(mapping.get("access") or "access_token") or "")
+        access = _jget(data, mapping.get("access") or ["access_token", "accessToken"])
         if not access:
             raise ValueError(f"换 token 的回包里没有 access_token：{_tail(raw)}")
-        refresh = str(data.get(mapping.get("refresh") or "refresh_token") or "")
-        expire = data.get(mapping.get("expire") or "expires_in") or data.get("expireIn") or 0
+        refresh = _jget(data, mapping.get("refresh") or ["refresh_token", "refreshToken"])
+        expire = _jget(data, mapping.get("expire") or ["expires_in", "expireIn", "expire"]) or "0"
         return {"access_token": access, "refresh_token": refresh, "expires_in": expire}
 
-    def _oauth_save(self, handle: str, tokens: Mapping[str, Any], spec: Mapping[str, Any]) -> None:
+    def _oauth_save(self, handle: str, tokens: Mapping[str, Any], spec: Mapping[str, Any], *, label: str = "") -> None:
         vault = self._vault()
         base = dict(self.secrets(handle))
         base.update({k: str(v) for k, v in tokens.items() if v})
@@ -977,6 +1097,8 @@ class ConnectorStore:
         data = self._state()
         account = data["accounts"].setdefault(handle, {})
         account.update({"pending": False, "credentialAt": _now()})
+        if label:
+            account["label"] = str(label)[:60]
         account.pop("evidence", None)
         self._save(data)
         verify = str(spec.get("verifyAction") or "")
@@ -1102,38 +1224,58 @@ class ConnectorStore:
     ) -> dict[str, Any]:
         entry = manifest.get("entry") or {}
         auth = manifest.get("auth") or {}
+        auth_type = str(auth.get("type") or "none")
         base = str(entry.get("baseUrl") or "").rstrip("/")
-        # path 可以带 {task_id} 这类占位：异步任务型接口（百炼）就是「提交 → 拿 id 查」。
-        raw_path = str(spec.get("path") or "")
-        path = _fill(raw_path, args)
-        templated = {k for k in args if "{" + str(k) + "}" in raw_path}
         method = str(spec.get("method") or "POST").upper()
-        url = base + path
         headers = {"Content-Type": "application/json"}
         # 动作级请求头：百炼异步必须带 X-DashScope-Async: enable，少了直接报不支持同步调用。
         for key, value in (spec.get("headers") or {}).items():
             headers[str(key)] = _fill(str(value), args)
-        secrets = self.secrets(cid)
-        if str(auth.get("type") or "none") == "apikey":
+        extra_query: dict[str, str] = {}
+
+        if auth_type == "apikey":
+            secrets = self.secrets(cid)
             key = secrets.get(str((auth.get("fields") or [{}])[0].get("key") or "api_key"), "")
             if not key:
                 return _fail("AUTH_NOT_READY", "没拿到 API Key，重新授权一次")
-            header = str(auth.get("header") or "Authorization")
-            headers[header] = str(auth.get("prefix") or "Bearer ") + key
-        elif str(auth.get("type") or "none") == "oauth2":
-            # 扫码换来的 access token 直接进请求头：钉钉用 x-acs-dingtalk-access-token，多数用 Bearer
-            token = str(secrets.get("access_token") or "")
-            if not token:
-                return _fail("AUTH_NOT_READY", "还没拿到 access token：去详情里点「连接」扫码授权")
-            header = str(auth.get("tokenHeader") or "Authorization")
-            headers[header] = str(auth.get("tokenPrefix", "Bearer ")) + token
+            headers[str(auth.get("header") or "Authorization")] = str(auth.get("prefix") or "Bearer ") + key
+        elif auth_type in ("oauth2", "app_cred"):
+            try:
+                if auth_type == "app_cred":
+                    token = self._app_cred_token(cid, manifest)
+                else:
+                    token = str(self.secrets(cid).get("access_token") or "")
+                    if not token:
+                        return _fail("AUTH_NOT_READY", "还没拿到 access token：去详情里点「连接」走一次授权")
+            except ValueError as exc:
+                return _fail("AUTH_NOT_READY", str(exc))
+            except (OSError, urllib.error.URLError) as exc:
+                return _fail("UPSTREAM", f"换 token 失败：{exc}")
+            # 有的平台 token 只能放 query（抖音、千川），有的只认请求头（钉钉、飞书）
+            if auth.get("tokenQuery"):
+                extra_query[str(auth["tokenQuery"])] = token
+            else:
+                headers[str(auth.get("tokenHeader") or "Authorization")] = str(auth.get("tokenPrefix", "Bearer ")) + token
+
+        # 抖店这一家：参数全塞 query（app_key/method/param_json/timestamp/v/sign），不认 JSON body。
+        if str(auth.get("sign") or "") == "doudian":
+            return self._call_doudian(cid, manifest, spec, args, headers)
+
+        # path 可以带 {task_id} 这类占位：异步任务型接口（百炼）就是「提交 → 拿 id 查」。
+        raw_path = str(spec.get("path") or "")
+        path = _fill(raw_path, args)
+        templated = {k for k in args if "{" + str(k) + "}" in raw_path}
+        url = base + path
         # 填进 path 的参数不再重复塞进 body / query。
         body_args = {k: v for k, v in args.items() if k not in templated}
+        query = dict(extra_query)
         body = None
         if method in ("POST", "PUT", "PATCH"):
             body = json.dumps(dict(body_args), ensure_ascii=False).encode("utf-8")
-        elif body_args:
-            url = url + ("&" if "?" in url else "?") + urllib.parse.urlencode(dict(body_args))
+        else:
+            query.update({k: str(v) for k, v in body_args.items()})
+        if query:
+            url = url + ("&" if "?" in url else "?") + urllib.parse.urlencode(query)
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=float(spec.get("timeout") or 120)) as resp:  # noqa: S310
@@ -1147,6 +1289,178 @@ class ConnectorStore:
             return {"ok": True, "data": json.loads(raw)}
         except json.JSONDecodeError:
             return {"ok": True, "data": {"text": raw}}
+
+    # ------------------------------------------- app_cred：两段凭证换 token
+
+    def _token_ttl(self, handle: str) -> tuple[str, float]:
+        vault = self.secrets(handle)
+        try:
+            expire = float(vault.get("_expires_at") or 0)
+        except (TypeError, ValueError):
+            expire = 0.0
+        return str(vault.get("access_token") or ""), expire
+
+    def _store_token(self, handle: str, token: str, expires_in: Any) -> None:
+        vault = self._vault()
+        base = dict(self.secrets(handle))
+        base["access_token"] = token
+        try:
+            secs = float(expires_in or 0)
+        except (TypeError, ValueError):
+            secs = 0.0
+        # 提前一分钟当过期，免得踩着边界被上游打 401
+        base["_expires_at"] = str(time.time() + secs - 60) if secs > 120 else "0"
+        vault[handle] = _seal(json.dumps(base, ensure_ascii=False))
+        self._save_vault(vault)
+
+    def _app_cred_token(self, handle: str, manifest: Mapping[str, Any], *, force: bool = False) -> str:
+        """app_id + app_secret 换一个 token，换到就缓存到过期。
+
+        飞书自建应用、千川应用级 token 都是这一套：没人扫码，凭证本身就是授权。
+        """
+        auth = manifest.get("auth") or {}
+        if force:
+            pass
+        token, expire = self._token_ttl(handle)
+        if token and not force and expire > time.time():
+            return token
+        if str(auth.get("tokenStyle") or "") == "doudian":
+            return self._doudian_token(handle, manifest)
+        vault = dict(self.secrets(handle))
+        keys = auth.get("tokenKeys") or {}
+        id_key = str(keys.get("id") or "client_id")
+        secret_key = str(keys.get("secret") or "client_secret")
+        app_id = str(vault.get(id_key) or "")
+        app_secret = str(vault.get(secret_key) or "")
+        if not app_id or not app_secret:
+            raise ValueError(f"还没填应用凭证（{id_key} / {secret_key}）")
+        payload: dict[str, Any] = {id_key: app_id, secret_key: app_secret}
+        payload.update({str(k): str(v) for k, v in (auth.get("tokenExtra") or {}).items()})
+        data = self._post_token(str(auth.get("tokenUrl") or ""), payload, str(auth.get("tokenBody") or "json"))
+        if isinstance(data, Mapping) and data.get("code") is not None and str(data.get("code")) not in ("0", "0.0"):
+            raise ValueError(f"换 token 被拒：{_tail(json.dumps(data, ensure_ascii=False))}")
+        mapping = auth.get("tokenMap") or {}
+        token = _jget(data, mapping.get("access") or ["access_token", "tenant_access_token"])
+        if not token:
+            raise ValueError(f"换 token 的回包里没有凭证：{_tail(json.dumps(data, ensure_ascii=False))}")
+        self._store_token(handle, token, _jget(data, mapping.get("expire") or ["expires_in", "expire"]))
+        return token
+
+    def _post_token(self, url: str, payload: Mapping[str, Any], style: str) -> Any:
+        if not url:
+            raise ValueError("清单缺 tokenUrl")
+        if style == "form":
+            body = urllib.parse.urlencode({k: str(v) for k, v in payload.items()}).encode("utf-8")
+            headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        else:
+            body = json.dumps(dict(payload), ensure_ascii=False).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310 - 官方源
+                raw = resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            raise ValueError(f"换 token 被拒（HTTP {exc.code}）：{_tail(exc.read().decode('utf-8', 'replace'))}") from exc
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"换 token 回了非 JSON：{_tail(raw)}") from exc
+
+    # ------------------------------------------- 抖店：param_json + md5 签名
+
+    @staticmethod
+    def _doudian_sign(params: Mapping[str, Any], app_secret: str) -> str:
+        """md5(app_secret + 按 key 升序的 k+v 拼接 + app_secret)，sign 自己不参与。"""
+        blob = "".join(f"{k}{params[k]}" for k in sorted(params) if k != "sign")
+        return _md5(app_secret + blob + app_secret)
+
+    def _doudian_params(self, handle: str, manifest: Mapping[str, Any], api_method: str, param: Mapping[str, Any]) -> dict[str, str]:
+        auth = manifest.get("auth") or {}
+        vault = dict(self.secrets(handle))
+        app_key = str(vault.get(str(auth.get("appKeyField") or "app_key")) or "")
+        app_secret = str(vault.get(str(auth.get("appSecretField") or "app_secret")) or "")
+        if not app_key or not app_secret:
+            raise ValueError("还没填 app_key / app_secret")
+        params = {
+            "app_key": app_key,
+            "method": api_method,
+            "param_json": json.dumps(dict(param), ensure_ascii=False, separators=(",", ":")),
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "v": str(auth.get("apiVersion") or "2"),
+        }
+        params["sign"] = self._doudian_sign(params, app_secret)
+        return params
+
+    def _doudian_token(self, handle: str, manifest: Mapping[str, Any]) -> str:
+        """自用型应用：不用扫码，app_key/app_secret + shop_id 直接换 token。"""
+        auth = manifest.get("auth") or {}
+        vault = dict(self.secrets(handle))
+        shop_id = str(vault.get("shop_id") or "")
+        param: dict[str, Any] = {"code": "", "grant_type": "authorization_self"}
+        if shop_id:
+            param["shop_id"] = shop_id
+        params = self._doudian_params(handle, manifest, str(auth.get("tokenMethod") or "token.create"), param)
+        url = str(auth.get("tokenUrl") or "") + "?" + urllib.parse.urlencode(params)
+        # 抖店要求 POST，参数在 query 里，body 留空
+        method = str(auth.get("tokenHttpMethod") or "POST").upper()
+        req = urllib.request.Request(url, data=b"" if method == "POST" else None, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310 - 官方源
+                raw = resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            raise ValueError(f"换 token 被拒（HTTP {exc.code}）：{_tail(exc.read().decode('utf-8', 'replace'))}") from exc
+        data = json.loads(raw)
+        token = _jget(data, ["data.access_token", "access_token"])
+        if not token:
+            raise ValueError(f"换 token 的回包里没有 access_token：{_tail(raw)}")
+        self._store_token(handle, token, _jget(data, ["data.expires_in", "expires_in"]))
+        return token
+
+    def _call_doudian(
+        self,
+        cid: str,
+        manifest: Mapping[str, Any],
+        spec: Mapping[str, Any],
+        args: Mapping[str, Any],
+        headers: Mapping[str, str],
+    ) -> dict[str, Any]:
+        entry = manifest.get("entry") or {}
+        auth = manifest.get("auth") or {}
+        base = str(entry.get("baseUrl") or "").rstrip("/")
+        api_method = str(spec.get("apiMethod") or "")
+        if not api_method:
+            return _fail("UPSTREAM", "抖店动作缺 apiMethod")
+        try:
+            token = self._app_cred_token(cid, manifest)
+            params = self._doudian_params(cid, manifest, api_method, args or {})
+        except ValueError as exc:
+            return _fail("AUTH_NOT_READY", str(exc))
+        except OSError as exc:
+            return _fail("UPSTREAM", f"抖店签名/换 token 失败：{exc}")
+        params["access_token"] = token
+        url = base + str(spec.get("path") or "") + "?" + urllib.parse.urlencode(params)
+        method = str(spec.get("method") or "GET").upper()
+        body = None
+        if method == "POST":
+            # 抖店 POST 也是把业务参数放 param_json（已在 query），body 留空
+            body = b"{}"
+        req = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=float(spec.get("timeout") or 120)) as resp:  # noqa: S310
+                raw = resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            blob = exc.read().decode("utf-8", "replace")
+            return _fail(_map_error(manifest, exc.code, blob), _tail(blob) or f"HTTP {exc.code}")
+        except urllib.error.URLError as exc:
+            return _fail("UPSTREAM", f"连不上：{exc.reason}")
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return {"ok": True, "data": {"text": raw}}
+        # 抖店永远 200，成败看 code/err_no
+        if str(data.get("code")) not in ("0", "10000"):
+            return _fail(_map_error(manifest, 0, json.dumps(data, ensure_ascii=False)), _tail(raw))
+        return {"ok": True, "data": data}
 
     # ------------------------------------------------------------ 审计
 
@@ -1258,6 +1572,33 @@ def _tail(blob: str, size: int = 400) -> str:
     return text[-size:] if len(text) > size else text
 
 
+def _jget(data: Any, path: Any) -> str:
+    """按路径取字段，支持 "data.access_token" 和 ["a","b"] 候选。
+
+    各家开放平台把 token 放的位置不一样：抖音/抖店/千川塞进 data 里，
+    飞书新版还把 tenant_access_token 改名叫 access_token，所以要有候选。
+    """
+    if path is None or path == "":
+        return ""
+    for one in (path if isinstance(path, (list, tuple)) else [path]):
+        node: Any = data
+        for part in str(one).split("."):
+            if isinstance(node, Mapping):
+                node = node.get(part)
+            elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
+                node = node[int(part)]
+            else:
+                node = None
+                break
+        if node is not None and node != "":
+            return str(node)
+    return ""
+
+
+def _md5(text: str) -> str:
+    return hashlib.md5(text.encode("utf-8")).hexdigest()
+
+
 def _fail(code: str, message: str) -> dict[str, Any]:
     if code not in ERROR_CODES:
         code = "UPSTREAM"
@@ -1355,6 +1696,18 @@ def attach_connector_routes(app: Any, *, store: ConnectorStore) -> None:
     @app.post("/ai/connectors/auth/cancel", name="conn.auth.cancel")
     def conn_auth_cancel(payload: dict[str, Any]) -> Any:
         return store.oauth_cancel(str(payload.get("id") or ""))
+
+    @app.post("/ai/connectors/auth/code", name="conn.auth.code")
+    def conn_auth_code(payload: dict[str, Any]) -> Any:
+        """粘回调地址里的授权码换 token：https 回调平台（抖音/千川/抖店）只能这么走。"""
+        try:
+            return store.auth_submit_code(
+                str(payload.get("id") or ""),
+                str(payload.get("code") or ""),
+                label=str(payload.get("label") or ""),
+            )
+        except (ValueError, KeyError) as exc:
+            return _bad(exc)
 
     @app.post("/ai/connectors/call", name="conn.call")
     def conn_call(payload: dict[str, Any]) -> Any:
