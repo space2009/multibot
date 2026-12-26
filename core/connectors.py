@@ -30,11 +30,15 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.server
 import json
 import os
+import queue
+import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -62,7 +66,11 @@ ERROR_CODES = (
 ALLOWED_TOP = ("connector.json", "bin", "skill")
 
 KINDS = ("cli", "mcp", "http", "stream")
-AUTH_TYPES = ("none", "apikey", "oauth2", "device_code", "app_cred")
+AUTH_TYPES = ("none", "apikey", "oauth2", "device_code", "app_cred", "cli")
+
+# 引擎真能走完的授权形态。device_code 没有真实的轮询实现，不许登记成它——
+# 登记了就直接判 unsupported，页面照实说「这个授权方式还没做」，不再假装待授权。
+_SUPPORTED_AUTH = ("none", "apikey", "oauth2", "app_cred", "cli")
 
 
 def _now() -> str:
@@ -156,6 +164,72 @@ def _dpapi(data: bytes, *, protect: bool) -> bytes:
         kernel.LocalFree(dst.pbData)
 
 
+# ------------------------------------------------------------------ 回环
+
+
+class _Loopback:
+    """本机回环监听：只为接一次 OAuth 回调。
+
+    钉钉/飞书这类要求回调地址跟开发者后台登记的一模一样，所以端口是固定的，
+    不能随机——端口一变，用户那边登记的对不上，回调就永远回不来。
+    """
+
+    def __init__(self, *, port: int, path: str) -> None:
+        self.port = int(port)
+        self.path = str(path or "/cb")
+        self.hits: queue.Queue = queue.Queue()
+        self._httpd: Any = None
+
+    def start(self) -> None:
+        box = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 - 基类要求这个名字
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path != box.path:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                query = urllib.parse.parse_qs(parsed.query)
+                box.hits.put({k: (v[0] if v else "") for k, v in query.items()})
+                body = (
+                    "<!doctype html><meta charset='utf-8'>"
+                    "<body style='font-family:-apple-system,sans-serif;padding:48px;color:#222'>"
+                    "<h3>授权已完成</h3><p>可以回到 MultiBot 了，这个页面能关掉。</p></body>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args: Any) -> None:  # noqa: D401 - 不打日志
+                return
+
+        self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+        self._httpd.daemon_threads = True
+        threading.Thread(target=self._httpd.serve_forever, daemon=True, name=f"oauth-cb-{self.port}").start()
+
+    def wait(self, timeout: float = 300.0) -> dict[str, Any] | None:
+        try:
+            return self.hits.get(timeout=float(timeout))
+        except queue.Empty:
+            return None
+
+    def stop(self) -> None:
+        httpd, self._httpd = self._httpd, None
+        if httpd is None:
+            return
+        try:
+            httpd.shutdown()
+        except Exception:  # noqa: BLE001 - 已经停了就算了
+            pass
+        try:
+            httpd.server_close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 # ------------------------------------------------------------------ 主体
 
 
@@ -188,6 +262,8 @@ class ConnectorStore:
         self.vault_path = vault / "accounts.json"
         self.project_root = Path(project_root) if project_root else None
         self.catalog_url = catalog_url or DEFAULT_CATALOG
+        # oauth2 授权流程活在内存里：进程一退，监听和 state 一起消失，不留半截。
+        self._oauth: dict[str, dict[str, Any]] = {}
 
     # ------------------------------------------------------------ 状态
 
@@ -361,6 +437,7 @@ class ConnectorStore:
             for f in ((manifest.get("auth") or {}).get("fields") or [])
         ]
         package_key = str(((local or {}) and self._state()["installed"].get(cid) or {}).get("packageKey") or "")
+        state = self.status(cid)
         return {
             "id": cid,
             "name": str(entry.get("name") or local_name(local) or manifest.get("name") or cid),
@@ -370,7 +447,7 @@ class ConnectorStore:
             "installed": local is not None,
             "installedVersion": installed_version,
             "update": bool(local and _newer(version, installed_version)),
-            "status": self.status(cid),
+            "status": state,
             "authType": str((manifest.get("auth") or {}).get("type") or "none"),
             "authFields": auth_fields,
             "accountLabel": str(account.get("label") or ""),
@@ -378,6 +455,8 @@ class ConnectorStore:
             "actionRows": manifest_actions,
             "packageKey": package_key,
             "runtime": self._runtime(manifest),
+            "evidence": self._evidence(account),
+            "usable": self.usable(state),
             "orphan": orphan,
         }
 
@@ -408,23 +487,65 @@ class ConnectorStore:
         }
 
     def status(self, cid: str) -> str:
-        """not_installed / cli_missing / installed / auth_pending / ready / expired。"""
-        manifest = self.manifest(cid)
+        """not_installed / cli_missing / unsupported / installed / connecting / configured / ready / expired。
+
+        **ready 只由证据产生**：凭证在 + 有过一次成功的调用 + 没过期。
+        没有任何一条路径能靠「人点一下」把它置成 ready——那是上一版的病根。
+        """
+        handle = _conn_id(cid)
+        manifest = self.manifest(handle)
         if manifest is None:
             return "not_installed"
         if not self._runtime(manifest).get("found", True):
             return "cli_missing"
         auth = manifest.get("auth") or {}
-        if str(auth.get("type") or "none") == "none":
-            return "ready"
-        account = self._state()["accounts"].get(_conn_id(cid)) or {}
+        auth_type = str(auth.get("type") or "none")
+        if auth_type not in _SUPPORTED_AUTH:
+            return "unsupported"
+
+        account = self._state()["accounts"].get(handle) or {}
         if account.get("expiredAt"):
             return "expired"
-        if account.get("ready"):
-            return "ready"
+        if (self._oauth.get(handle) or {}).get("status") == "waiting":
+            return "connecting"  # 只有「还在等回调」才算连接中，拿到凭证就按证据算
+        if auth_type == "none":
+            return "ready"  # 没有凭证可撒谎
+        if not self._has_credential(handle, manifest):
+            return "installed"
         if account.get("pending"):
-            return "auth_pending"
-        return "installed"
+            return "installed"
+        if self._evidence(account):
+            return "ready"
+        return "configured"
+
+    def _has_credential(self, cid: str, manifest: Mapping[str, Any]) -> bool:
+        """凭证到位了没：apikey 看 vault 里那些字段，oauth2 看 token，cli 看有没有验过一次。"""
+        auth = manifest.get("auth") or {}
+        auth_type = str(auth.get("type") or "none")
+        if auth_type == "cli":
+            return True  # 登录在 CLI 自己那边，本系统只认 verify 结果
+        stored = self.secrets(cid)
+        if auth_type == "oauth2":
+            return bool(stored.get("access_token"))
+        declared = [str((f or {}).get("key") or "") for f in (auth.get("fields") or [])]
+        return bool(declared) and all(stored.get(k) for k in declared)
+
+    @staticmethod
+    def _evidence(account: Mapping[str, Any]) -> dict[str, Any]:
+        row = account.get("evidence") if isinstance(account.get("evidence"), dict) else {}
+        return dict(row or {}) if row.get("at") else {}
+
+    def _mark_evidence(self, cid: str, action: str) -> None:
+        data = self._state()
+        account = data["accounts"].setdefault(_conn_id(cid), {})
+        account["evidence"] = {"at": _now(), "action": str(action)}
+        account.pop("expiredAt", None)
+        self._save(data)
+
+    @staticmethod
+    def usable(status: str) -> bool:
+        """能不能真调。configured 是「有凭证但还没成功调过」，照样能调，第一次成功就升 ready。"""
+        return status in ("ready", "configured")
 
     # ------------------------------------------------------------ 安装
 
@@ -621,6 +742,13 @@ class ConnectorStore:
         return str(row.get("path") or "")
 
     # ------------------------------------------------------------ 授权
+    #
+    # 三条形态，各走各的真路，没有「人点一下就算授权」这回事：
+    #   apikey / app_cred：把 Key 存进 vault → configured；
+    #                     第一次真调成功 → 记证据 → ready。
+    #   oauth2：拉浏览器 → 本机回环收 code → 换 token 存 vault →
+    #           清单声明了 verifyAction 就立刻验一次 → ready。
+    #   cli：登录在人家 CLI 里做，本系统只跑一次 verifyAction 证明登着。
 
     def auth_submit(
         self,
@@ -628,24 +756,17 @@ class ConnectorStore:
         fields: Mapping[str, Any] | None = None,
         *,
         label: str = "",
-        code: str = "",
     ) -> dict[str, Any]:
-        """写入账号凭证。apikey/app_cred 直接置就绪；device_code/oauth2 置待授权。"""
+        """写入 Key 类凭证。写完只是 configured——能不能用，得真调一次才算。"""
         handle = _conn_id(cid)
         manifest = self.manifest(handle)
         if manifest is None:
             raise KeyError(f"没有装这个连接器：{handle}")
         auth = manifest.get("auth") or {}
         auth_type = str(auth.get("type") or "none")
-        if auth_type in ("device_code", "oauth2"):
-            data = self._state()
-            account = data["accounts"].setdefault(handle, {})
-            account.update({"pending": True, "ready": False, "label": label or account.get("label") or ""})
-            if code:
-                account["challenge"] = code
-            self._save(data)
-            return {"ok": True, "id": handle, "status": "auth_pending",
-                    "hint": str(auth.get("hint") or "请到客户端完成授权后点「已授权」")}
+        if auth_type not in ("apikey", "app_cred", "oauth2"):
+            raise ValueError(f"「{handle}」的授权方式是 {auth_type}，不走表单"
+                             + ("：去它的客户端登录，回来点「验证」" if auth_type == "cli" else ""))
 
         declared = [str((f or {}).get("key") or "") for f in (auth.get("fields") or [])]
         given = {k: str(v) for k, v in (fields or {}).items() if str(v).strip()}
@@ -660,30 +781,20 @@ class ConnectorStore:
         account = data["accounts"].setdefault(handle, {})
         account.update(
             {
-                "ready": True,
                 "pending": False,
-                "expiredAt": "",
+                "credentialAt": _now(),
                 "label": label or account.get("label") or "",
-                "readyAt": _now(),
                 "fields": {k: "已保存" for k in declared},
             }
         )
+        account.pop("evidence", None)  # 换了 Key，旧证据作废
         self._save(data)
-        return {"ok": True, "id": handle, "status": "ready"}
-
-    def auth_mark_ready(self, cid: str) -> dict[str, Any]:
-        """device_code / oauth2 走完客户端流程后由人点一下：置就绪。"""
-        handle = _conn_id(cid)
-        if self.manifest(handle) is None:
-            raise KeyError(f"没有装这个连接器：{handle}")
-        data = self._state()
-        account = data["accounts"].setdefault(handle, {})
-        account.update({"ready": True, "pending": False, "expiredAt": "", "readyAt": _now()})
-        self._save(data)
-        return {"ok": True, "id": handle, "status": "ready"}
+        return {"ok": True, "id": handle, "status": self.status(handle),
+                "hint": "Key 已存本机。跑一次动作（或点「验证」）成功之后才算真连上"}
 
     def auth_clear(self, cid: str) -> dict[str, Any]:
         handle = _conn_id(cid)
+        self._oauth_stop(handle)
         data = self._state()
         data["accounts"].pop(handle, None)
         self._save(data)
@@ -691,6 +802,191 @@ class ConnectorStore:
         if vault.pop(handle, None) is not None:
             self._save_vault(vault)
         return {"ok": True, "id": handle, "status": self.status(handle)}
+
+    # ------------------------------------------------------ oauth2：真流程
+
+    def _oauth_spec(self, manifest: Mapping[str, Any]) -> dict[str, Any]:
+        auth = dict(manifest.get("auth") or {})
+        import urllib.parse as _p
+
+        for key in ("authorizeUrl", "tokenUrl", "redirectPort"):
+            if not auth.get(key):
+                raise ValueError(f"oauth2 清单缺 {key}")
+        port = int(auth["redirectPort"])
+        redirect = f"http://127.0.0.1:{port}{auth.get('redirectPath') or '/cb'}"
+        return {
+            "authorizeUrl": str(auth["authorizeUrl"]),
+            "tokenUrl": str(auth["tokenUrl"]),
+            "scope": str(auth.get("scope") or ""),
+            "port": port,
+            "redirect": redirect,
+            "redirectPath": str(auth.get("redirectPath") or "/cb"),
+            "clientIdKey": str(auth.get("clientIdKey") or "client_id"),
+            "clientSecretKey": str(auth.get("clientSecretKey") or "client_secret"),
+            "extra": dict(auth.get("extraAuthParams") or {}),
+            "tokenBody": str(auth.get("tokenBody") or "json"),
+            "tokenGrant": str(auth.get("tokenGrant") or "authorization_code"),
+            "tokenMap": dict(auth.get("tokenMap") or {}),
+            "verifyAction": str(auth.get("verifyAction") or ""),
+            # 回调里那个参数的叫法不一样：钉钉叫 authCode，多数是 code
+            "codeParam": str(auth.get("codeParam") or "code"),
+            "quoted": _p.quote(redirect, safe=""),
+        }
+
+    def oauth_start(self, cid: str) -> dict[str, Any]:
+        """起本机回环 + 给出授权页地址。返回后由界面去打开浏览器。"""
+        handle = _conn_id(cid)
+        manifest = self.manifest(handle)
+        if manifest is None:
+            raise KeyError(f"没有装这个连接器：{handle}")
+        if str((manifest.get("auth") or {}).get("type") or "") != "oauth2":
+            raise ValueError(f"「{handle}」不是 oauth2 授权，不用走浏览器")
+        spec = self._oauth_spec(manifest)
+        secret = self.secrets(handle)
+        client_id = str(secret.get(spec["clientIdKey"]) or "")
+        client_secret = str(secret.get(spec["clientSecretKey"]) or "")
+        if not client_id or not client_secret:
+            raise ValueError("先在详情里填 Client ID / Client Secret 并保存，再点连接")
+
+        self._oauth_stop(handle)
+        state = secrets.token_urlsafe(16)
+        slot: dict[str, Any] = {"state": state, "status": "waiting", "code": "", "error": "", "at": _now()}
+        server = _Loopback(port=spec["port"], path=spec["redirectPath"])
+        try:
+            server.start()
+        except OSError as exc:
+            raise ValueError(f"本机 {spec['port']} 端口占不上（{exc}），先关掉占这个端口的程序") from exc
+        slot["server"] = server
+        slot["spec"] = spec
+        slot["client"] = (client_id, client_secret)
+        self._oauth[handle] = slot
+
+        def watch() -> None:
+            try:
+                hit = server.wait(timeout=float(spec.get("waitSeconds") or 300))
+            except Exception:  # noqa: BLE001 - 超时 / 端口出错都算没拿到
+                hit = None
+            try:
+                if not hit:
+                    slot.update({"status": "error", "error": "等太久没等到回调（可能是浏览器没点允许本地网络）"})
+                    return
+                if str(hit.get("state") or "") != state:
+                    slot.update({"status": "error", "error": "回调里的 state 对不上，拒收"})
+                    return
+                if hit.get("error"):
+                    slot.update({"status": "error", "error": f"授权被拒：{hit['error']}"})
+                    return
+                code = str(hit.get(spec["codeParam"]) or hit.get("code") or "")
+                tokens = self._oauth_exchange(slot, code)
+                slot.update({"status": "done", "code": code})
+                self._oauth_save(handle, tokens, spec)
+            except Exception as exc:  # noqa: BLE001 - 任何意外都转成人话
+                slot.update({"status": "error", "error": str(exc)})
+            finally:
+                server.stop()
+
+        threading.Thread(target=watch, daemon=True, name=f"oauth-{handle}").start()
+
+        params = {
+            "redirect_uri": spec["redirect"],
+            "response_type": "code",
+            "client_id": client_id,
+            "state": state,
+        }
+        if spec["scope"]:
+            params["scope"] = spec["scope"]
+        params.update({str(k): str(v) for k, v in spec["extra"].items()})
+        url = spec["authorizeUrl"] + ("&" if "?" in spec["authorizeUrl"] else "?") + urllib.parse.urlencode(params)
+        return {"ok": True, "id": handle, "status": "connecting", "authorizeUrl": url,
+                "redirect": spec["redirect"], "expiresIn": 300}
+
+    def oauth_poll(self, cid: str) -> dict[str, Any]:
+        handle = _conn_id(cid)
+        slot = self._oauth.get(handle) or {}
+        state = str(slot.get("status") or "")
+        if not slot:
+            return {"ok": True, "id": handle, "status": self.status(handle)}
+        if state == "waiting":
+            return {"ok": True, "id": handle, "status": "connecting"}
+        if state == "error":
+            self._oauth.pop(handle, None)
+            return {"ok": False, "id": handle, "status": self.status(handle), "error": str(slot.get("error") or "")}
+        self._oauth.pop(handle, None)
+        return {"ok": True, "id": handle, "status": self.status(handle)}
+
+    def oauth_cancel(self, cid: str) -> dict[str, Any]:
+        handle = _conn_id(cid)
+        self._oauth_stop(handle)
+        return {"ok": True, "id": handle, "status": self.status(handle)}
+
+    def _oauth_stop(self, handle: str) -> None:
+        slot = self._oauth.pop(handle, None)
+        if not slot:
+            return
+        server = slot.get("server")
+        try:
+            server.stop() if server is not None else None
+        except Exception:  # noqa: BLE001 - 关监听失败不影响状态
+            pass
+
+    def _oauth_exchange(self, slot: Mapping[str, Any], code: str) -> dict[str, Any]:
+        import urllib.parse as _p
+
+        if not code:
+            raise ValueError("回调里没有 code")
+        spec = slot["spec"]
+        client_id, client_secret = slot["client"]
+        payload = {
+            "client_id": client_id,
+            "clientId": client_id,
+            "client_secret": client_secret,
+            "clientSecret": client_secret,
+        }
+        payload.update(spec["extra"])
+        payload["code"] = code
+        payload["grant_type"] = spec["tokenGrant"]
+        payload["grantType"] = spec["tokenGrant"]
+        if spec["tokenBody"] == "form":
+            body = _p.urlencode(payload).encode("utf-8")
+            headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        else:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+        req = urllib.request.Request(spec["tokenUrl"], data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310 - 官方源
+                raw = resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            blob = exc.read().decode("utf-8", "replace")
+            raise ValueError(f"换 token 被拒（HTTP {exc.code}）：{_tail(blob)}") from exc
+        data = json.loads(raw)
+        mapping = spec["tokenMap"] or {}
+        access = str(data.get(mapping.get("access") or "access_token") or "")
+        if not access:
+            raise ValueError(f"换 token 的回包里没有 access_token：{_tail(raw)}")
+        refresh = str(data.get(mapping.get("refresh") or "refresh_token") or "")
+        expire = data.get(mapping.get("expire") or "expires_in") or data.get("expireIn") or 0
+        return {"access_token": access, "refresh_token": refresh, "expires_in": expire}
+
+    def _oauth_save(self, handle: str, tokens: Mapping[str, Any], spec: Mapping[str, Any]) -> None:
+        vault = self._vault()
+        base = dict(self.secrets(handle))
+        base.update({k: str(v) for k, v in tokens.items() if v})
+        vault[handle] = _seal(json.dumps(base, ensure_ascii=False))
+        self._save_vault(vault)
+        data = self._state()
+        account = data["accounts"].setdefault(handle, {})
+        account.update({"pending": False, "credentialAt": _now()})
+        account.pop("evidence", None)
+        self._save(data)
+        verify = str(spec.get("verifyAction") or "")
+        if verify:
+            result = self.call(handle, verify, {})
+            if not result.get("ok"):
+                err = (result.get("error") or {}).get("message") or ""
+                data = self._state()
+                data["accounts"].setdefault(handle, {})["lastError"] = str(err)[:300]
+                self._save(data)
 
     # ------------------------------------------------------------ 调用
 
@@ -701,8 +997,15 @@ class ConnectorStore:
         if manifest is None:
             return _fail("UPSTREAM", f"没有装这个连接器：{handle}")
         status = self.status(handle)
-        if status == "auth_pending" or status == "installed":
-            return _fail("AUTH_NOT_READY", f"连接器「{handle}」还没授权")
+        if status == "installed":
+            auth = str((manifest.get("auth") or {}).get("type") or "none")
+            hint = "先填 Key 并保存" if auth in ("apikey", "app_cred") else "先走一次授权"
+            if auth == "cli":
+                hint = "先去它的客户端登录，再点「验证」跑一次"
+            return _fail("AUTH_NOT_READY", f"连接器「{handle}」还没授权：{hint}")
+        if status == "unsupported":
+            auth = str((manifest.get("auth") or {}).get("type") or "")
+            return _fail("AUTH_NOT_READY", f"「{handle}」声明的授权方式 {auth} 引擎还没实现，换一条通道")
         if status == "cli_missing":
             cmd = str((manifest.get("entry") or {}).get("cmd") or "")
             return _fail(
@@ -737,6 +1040,9 @@ class ConnectorStore:
             ms=int((time.time() - started) * 1000),
             code="" if result.get("ok") else str((result.get("error") or {}).get("code") or "UPSTREAM"),
         )
+        if result.get("ok"):
+            # 证据只由「真调成功」产生。这一行就是 ready 的唯一来源。
+            self._mark_evidence(handle, str(action))
         return result
 
     def _call_cli(
@@ -814,6 +1120,13 @@ class ConnectorStore:
                 return _fail("AUTH_NOT_READY", "没拿到 API Key，重新授权一次")
             header = str(auth.get("header") or "Authorization")
             headers[header] = str(auth.get("prefix") or "Bearer ") + key
+        elif str(auth.get("type") or "none") == "oauth2":
+            # 扫码换来的 access token 直接进请求头：钉钉用 x-acs-dingtalk-access-token，多数用 Bearer
+            token = str(secrets.get("access_token") or "")
+            if not token:
+                return _fail("AUTH_NOT_READY", "还没拿到 access token：去详情里点「连接」扫码授权")
+            header = str(auth.get("tokenHeader") or "Authorization")
+            headers[header] = str(auth.get("tokenPrefix", "Bearer ")) + token
         # 填进 path 的参数不再重复塞进 body / query。
         body_args = {k: v for k, v in args.items() if k not in templated}
         body = None
@@ -1018,17 +1331,30 @@ def attach_connector_routes(app: Any, *, store: ConnectorStore) -> None:
         cid = str(payload.get("id") or "")
         try:
             if payload.get("ready"):
-                return {"ok": True, **store.auth_mark_ready(cid)}
+                # 这个入口以前能直接把状态刷成 ready——即梦「已就绪」和钉钉「已连接」
+                # 都是这么造出来的。现在没有"人说连上了"这回事，只有证据。
+                return _bad(ValueError("不再支持「点一下就算授权」：apikey 存完跑一次动作才算连上，oauth2 走浏览器回调"))
             if payload.get("clear"):
                 return {"ok": True, **store.auth_clear(cid)}
-            return {"ok": True, **store.auth_submit(
-                cid,
-                payload.get("fields") or {},
-                label=str(payload.get("label") or ""),
-                code=str(payload.get("code") or ""),
-            )}
+            return {"ok": True, **store.auth_submit(cid, payload.get("fields") or {},
+                                                     label=str(payload.get("label") or ""))}
         except (ValueError, KeyError) as exc:
             return _bad(exc)
+
+    @app.post("/ai/connectors/auth/start", name="conn.auth.start")
+    def conn_auth_start(payload: dict[str, Any]) -> Any:
+        try:
+            return store.oauth_start(str(payload.get("id") or ""))
+        except (ValueError, KeyError) as exc:
+            return _bad(exc)
+
+    @app.get("/ai/connectors/auth/poll", name="conn.auth.poll")
+    def conn_auth_poll(id: str = "") -> Any:
+        return store.oauth_poll(id)
+
+    @app.post("/ai/connectors/auth/cancel", name="conn.auth.cancel")
+    def conn_auth_cancel(payload: dict[str, Any]) -> Any:
+        return store.oauth_cancel(str(payload.get("id") or ""))
 
     @app.post("/ai/connectors/call", name="conn.call")
     def conn_call(payload: dict[str, Any]) -> Any:

@@ -71,7 +71,12 @@ def build_app() -> FastAPI:
         capabilities._sync_links(str(row.get("id") or ""))
 
     # 连接器：把外部程序接成一条能跑的命令。包里不放凭证，凭证进 vault。
-    connectors = ConnectorStore(DATA, project_root=ROOT)
+    # 清单默认走远程热更；自建镜像或本地调试时用 MULTIBOT_CONNECTOR_CATALOG 指一份。
+    connectors = ConnectorStore(
+        DATA,
+        project_root=ROOT,
+        catalog_url=str(os.environ.get("MULTIBOT_CONNECTOR_CATALOG") or ""),
+    )
 
     # 生产小组：预设包 + 一次铺出全部成员。宿主只认 preset.json，不认具体工位。
     # 传连接器进去只为「建完组问一句通道就绪没有」，缺件只提醒、不拦建组。

@@ -1,5 +1,5 @@
 {
-  "version": "1.0.0",
+  "version": "1.0.1",
   "connectors": [
     {
       "id": "jimeng",
@@ -16,26 +16,42 @@
         "summary": "即梦画布：图片/视频/音频生成，账号授权 + 积分制",
         "kind": "cli",
         "auth": {
-          "type": "device_code",
-          "hint": "在即梦客户端或网页登录后回来点「已授权」",
-          "fields": []
+          "type": "cli",
+          "hint": "先装 dreamina-canvas 并在它里面登录，再回这里点「验证」跑一次 account",
+          "verifyAction": "account"
         },
-        "runtime": { "requires": "none", "isolated": true },
-        "entry": { "cmd": "dreamina-canvas", "external": true },
+        "runtime": {
+          "requires": "none",
+          "isolated": true
+        },
+        "entry": {
+          "cmd": "dreamina-canvas",
+          "external": true
+        },
         "actions": [
           {
             "id": "account",
             "title": "查账号与积分",
             "readonly": true,
             "timeout": 60,
-            "argv": ["auth", "account", "--format", "json"]
+            "argv": [
+              "auth",
+              "account",
+              "--format",
+              "json"
+            ]
           },
           {
             "id": "models",
             "title": "列可用图片模型",
             "readonly": true,
             "timeout": 120,
-            "argv": ["model", "ls", "--type", "image"]
+            "argv": [
+              "model",
+              "ls",
+              "--type",
+              "image"
+            ]
           },
           {
             "id": "image",
@@ -43,15 +59,27 @@
             "readonly": false,
             "timeout": 600,
             "argv": [
-              "node", "create", "image",
-              "--project-id", "{project}",
-              "--mode", "{mode}",
-              "--model", "{model}",
-              "--ratio", "{ratio}",
-              "--resolution", "{resolution}",
-              "--count", "{count}",
-              "--prompt", "{prompt}",
-              "--run", "--non-interactive", "--format", "json"
+              "node",
+              "create",
+              "image",
+              "--project-id",
+              "{project}",
+              "--mode",
+              "{mode}",
+              "--model",
+              "{model}",
+              "--ratio",
+              "{ratio}",
+              "--resolution",
+              "{resolution}",
+              "--count",
+              "{count}",
+              "--prompt",
+              "{prompt}",
+              "--run",
+              "--non-interactive",
+              "--format",
+              "json"
             ]
           },
           {
@@ -59,7 +87,15 @@
             "title": "等待生成完成",
             "readonly": true,
             "timeout": 900,
-            "argv": ["operation", "wait", "{submit}", "--project-id", "{project}", "--format", "json"]
+            "argv": [
+              "operation",
+              "wait",
+              "{submit}",
+              "--project-id",
+              "{project}",
+              "--format",
+              "json"
+            ]
           },
           {
             "id": "download",
@@ -67,10 +103,15 @@
             "readonly": true,
             "timeout": 600,
             "argv": [
-              "resource", "download", "{resource}",
-              "--project-id", "{project}",
-              "--output", "{out}",
-              "--format", "json"
+              "resource",
+              "download",
+              "{resource}",
+              "--project-id",
+              "{project}",
+              "--output",
+              "{out}",
+              "--format",
+              "json"
             ]
           }
         ],
@@ -100,10 +141,20 @@
           "type": "apikey",
           "header": "Authorization",
           "prefix": "Bearer ",
-          "fields": [{ "key": "api_key", "label": "API Key", "secret": true }]
+          "fields": [
+            {
+              "key": "api_key",
+              "label": "API Key",
+              "secret": true
+            }
+          ]
         },
-        "runtime": { "requires": "none" },
-        "entry": { "baseUrl": "https://ark.cn-beijing.volces.com/api/v3" },
+        "runtime": {
+          "requires": "none"
+        },
+        "entry": {
+          "baseUrl": "https://ark.cn-beijing.volces.com/api/v3"
+        },
         "actions": [
           {
             "id": "image",
@@ -139,10 +190,20 @@
           "type": "apikey",
           "header": "Authorization",
           "prefix": "Bearer ",
-          "fields": [{ "key": "api_key", "label": "DashScope API Key", "secret": true }]
+          "fields": [
+            {
+              "key": "api_key",
+              "label": "DashScope API Key",
+              "secret": true
+            }
+          ]
         },
-        "runtime": { "requires": "none" },
-        "entry": { "baseUrl": "https://dashscope.aliyuncs.com/api/v1" },
+        "runtime": {
+          "requires": "none"
+        },
+        "entry": {
+          "baseUrl": "https://dashscope.aliyuncs.com/api/v1"
+        },
         "actions": [
           {
             "id": "wanx",
@@ -150,7 +211,9 @@
             "readonly": false,
             "method": "POST",
             "path": "/services/aigc/text2image/image-synthesis",
-            "headers": { "X-DashScope-Async": "enable" },
+            "headers": {
+              "X-DashScope-Async": "enable"
+            },
             "timeout": 120
           },
           {
@@ -159,7 +222,9 @@
             "readonly": false,
             "method": "POST",
             "path": "/services/aigc/multimodal-generation/generation",
-            "headers": { "X-DashScope-Async": "enable" },
+            "headers": {
+              "X-DashScope-Async": "enable"
+            },
             "timeout": 120
           },
           {
@@ -168,7 +233,9 @@
             "readonly": false,
             "method": "POST",
             "path": "/services/aigc/image-generation/generation",
-            "headers": { "X-DashScope-Async": "enable" },
+            "headers": {
+              "X-DashScope-Async": "enable"
+            },
             "timeout": 120
           },
           {
@@ -187,6 +254,79 @@
           "InvalidApiKey": "AUTH_EXPIRED",
           "DataInspectionFailed": "PERM_DENIED",
           "does not support synchronous": "UPSTREAM"
+        }
+      }
+    },
+    {
+      "id": "dingtalk",
+      "name": "钉钉",
+      "version": "1.0.0",
+      "summary": "钉钉扫码授权（OAuth2），连完能读你自己的通讯录信息",
+      "kind": "http",
+      "manifest": {
+        "schemaVersion": 1,
+        "id": "dingtalk",
+        "name": "钉钉",
+        "vendor": "钉钉",
+        "version": "1.0.0",
+        "summary": "钉钉扫码授权（OAuth2），连完能读你自己的通讯录信息",
+        "kind": "http",
+        "auth": {
+          "type": "oauth2",
+          "authorizeUrl": "https://login.dingtalk.com/oauth2/auth",
+          "tokenUrl": "https://api.dingtalk.com/v1.0/oauth2/userAccessToken",
+          "scope": "openid corpid",
+          "extraAuthParams": {
+            "prompt": "consent"
+          },
+          "redirectPort": 17655,
+          "redirectPath": "/cb",
+          "codeParam": "authCode",
+          "tokenBody": "json",
+          "tokenGrant": "authorization_code",
+          "tokenMap": {
+            "access": "accessToken",
+            "refresh": "refreshToken",
+            "expire": "expireIn"
+          },
+          "tokenHeader": "x-acs-dingtalk-access-token",
+          "tokenPrefix": "",
+          "verifyAction": "me",
+          "clientIdKey": "client_id",
+          "clientSecretKey": "client_secret",
+          "fields": [
+            {
+              "key": "client_id",
+              "label": "AppKey（Client ID）"
+            },
+            {
+              "key": "client_secret",
+              "label": "AppSecret（Client Secret）",
+              "secret": true
+            }
+          ],
+          "hint": "先到钉钉开发者后台建企业内部应用，把 AppKey/AppSecret 填进来；重定向 URL 登记 http://127.0.0.1:17655/cb"
+        },
+        "runtime": {
+          "requires": "none"
+        },
+        "entry": {
+          "baseUrl": "https://api.dingtalk.com"
+        },
+        "actions": [
+          {
+            "id": "me",
+            "title": "查我自己的通讯录信息",
+            "readonly": true,
+            "method": "GET",
+            "path": "/v1.0/contact/users/me",
+            "timeout": 60
+          }
+        ],
+        "errors": {
+          "Forbidden.AccessDenied": "PERM_DENIED",
+          "InvalidAuthentication": "AUTH_EXPIRED",
+          "Throttling": "RATE_LIMIT"
         }
       }
     }

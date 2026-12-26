@@ -516,8 +516,18 @@ class CrewStore:
             logger.warning("读连接器状态失败 %s", cid, exc_info=True)
             return ""
 
+    def _conn_usable(self, cid: str) -> bool:
+        """口径跟连接器自己的 usable() 一致：ready 和 configured（存了 Key 还没真调）都算能调。"""
+        if self.connectors is None:
+            return False
+        try:
+            return bool(self.connectors.usable(self.connectors.status(cid)))
+        except Exception:  # noqa: BLE001 - 连接器坏了不该影响建组/列表
+            logger.warning("读连接器可用性失败 %s", cid, exc_info=True)
+            return False
+
     def _any_connector_ready(self, need: list[str]) -> bool:
-        return any(self._conn_status(cid) == "ready" for cid in need)
+        return any(self._conn_usable(cid) for cid in need)
 
     def _grant_caps(self, bot_id: str, wanted: list[str]) -> tuple[list[str], list[str]]:
         """给工位装上它本职要用的能力（从能力商店装 + 只给这只 Bot 开链接）。

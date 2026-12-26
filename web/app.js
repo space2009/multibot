@@ -4018,7 +4018,10 @@ const CONN_STATUS = {
   not_installed: ["未安装", "off"],
   installed: ["待授权", "wait"],
   auth_pending: ["待授权", "wait"],
+  connecting: ["连接中", "busy"],
+  configured: ["已配置·未验证", "wait"],
   ready: ["已连接", "on"],
+  unsupported: ["暂不支持", "off"],
   cli_missing: ["缺程序", "warn"],
   expired: ["凭证过期", "warn"],
 };
@@ -4053,7 +4056,8 @@ function setCapTab(tab) {
 
 function connBadge(status) {
   const [text, tone] = CONN_STATUS[status] || CONN_STATUS.not_installed;
-  return `<span class="conn-badge ${tone}">${escapeHtml(text)}</span>`;
+  const spin = status === "connecting" ? `<i class="conn-spin"></i>` : "";
+  return `<span class="conn-badge ${tone}">${spin}${escapeHtml(text)}</span>`;
 }
 
 function connCountText() {
@@ -4093,6 +4097,12 @@ function renderConns() {
       } else if (row.update) {
         action = `<button type="button" class="btn tiny primary" data-act="install">更新到 v${escapeHtml(row.version)}</button>
           <button type="button" class="btn tiny ghost" data-act="detail">管理</button>`;
+      } else if (row.status === "connecting") {
+        action = `<button type="button" class="btn tiny" data-act="detail">看进度</button>
+          <button type="button" class="btn tiny ghost" data-act="oauth-cancel">取消</button>`;
+      } else if (row.status === "unsupported") {
+        action = `<button type="button" class="btn tiny" data-act="detail">说明</button>
+          <button type="button" class="btn tiny ghost" data-act="remove">卸载</button>`;
       } else if (row.status === "ready" || row.status === "cli_missing") {
         action = `<button type="button" class="btn tiny" data-act="detail">管理</button>
           <button type="button" class="btn tiny ghost" data-act="remove">卸载</button>`;
@@ -4120,6 +4130,9 @@ function renderConns() {
       </div>`;
     })
     .join("");
+  const hot = connState.rows.find((r) => r.status === "connecting");
+  if (hot && !connPollTimer) connPollStart(hot.id);
+  if (!hot) connPollStop();
 }
 
 async function openConnDetail(id) {
@@ -4134,18 +4147,8 @@ async function openConnDetail(id) {
   } catch (_) {
     audit = [];
   }
-  const fields = row.authFields || [];
   const runtime = row.runtime || {};
-  const account =
-    row.status === "cli_missing"
-      ? `<p class="conn-kv"><span>状态</span><b>缺程序</b></p>
-        <p class="note warn-text">授权记录在，但本机找不到命令 <code>${escapeHtml(runtime.cmd || "")}</code>，所以还不能算连上。装上它之后这里会自动变「已就绪」；不想装就换方舟或百炼的 Key。</p>`
-      : row.status === "ready"
-        ? `<p class="conn-kv"><span>状态</span><b>已就绪</b></p>
-           ${row.authType === "apikey" ? `<p class="note muted">Key 存在本机，第一次真调时才会验证有效性；报 AUTH_EXPIRED 就是 Key 不对或过期。</p>` : ""}`
-        : row.authType === "none"
-          ? `<p class="conn-kv"><span>凭证</span><b>不需要</b></p>`
-          : fieldForm(row, fields);
+  const account = connAccount(row);
   const actions = (row.actionRows || [])
     .map(
       (a) => `<div class="conn-act-row">
@@ -4191,24 +4194,86 @@ async function openConnDetail(id) {
       ${logs}
     </section>
   </div>`;
+  if (row.status === "connecting" && !connPollTimer) connPollStart(id);
 }
 
-function fieldForm(row, fields) {
-  if (!fields.length) {
-    return `<p class="conn-kv"><span>授权方式</span><b>${escapeHtml(row.authType)}</b></p>
-      <p class="note muted">这种授权要在客户端里完成，点下面按钮表示已完成。</p>
-      <button type="button" class="btn tiny primary" data-act="auth-ready">已授权</button>`;
+function connAccount(row) {
+  const runtime = row.runtime || {};
+  const fields = row.authFields || [];
+  if (row.status === "cli_missing") {
+    return `<p class="conn-kv"><span>状态</span><b>缺程序</b></p>
+      <p class="note warn-text">授权记录在，但本机找不到命令 <code>${escapeHtml(runtime.cmd || "")}</code>，所以还不能算连上。装上它之后这里会自动变「已连接」；不想装就换方舟或百炼的 Key。</p>`;
   }
-  const inputs = fields
+  if (row.authType === "none") {
+    return `<p class="conn-kv"><span>凭证</span><b>不需要</b></p>`;
+  }
+  if (row.status === "connecting") {
+    return `<p class="conn-kv"><span>状态</span><b>连接中</b></p>
+      <p class="note muted">已经在浏览器里打开了官方授权页。扫完码会自动回到「已连接」，这个窗口不用关。</p>
+      <div class="conn-field-actions"><button type="button" class="btn tiny ghost" data-act="oauth-cancel">取消连接</button></div>`;
+  }
+  if (row.authType === "oauth2") {
+    const inputs = connInputs(fields);
+    const done = row.status === "ready";
+    return `<p class="conn-kv"><span>状态</span><b>${done ? "已连接" : "还没授权"}</b></p>
+      ${inputs}
+      <p class="note muted">点「连接」会用浏览器打开官方授权页，扫完码自动连回本机；token 只存进本机凭证库，不用手工粘。</p>
+      <div class="conn-field-actions">
+        <button type="button" class="btn tiny" data-act="auth-save">保存应用凭证</button>
+        <button type="button" class="btn tiny primary" data-act="oauth-start">${done ? "重新连接" : "连接"}</button>
+      </div>`;
+  }
+  if (row.authType === "cli") {
+    const done = row.status === "ready";
+    return `<p class="conn-kv"><span>状态</span><b>${done ? "已验证" : "还没验证"}</b></p>
+      <p class="note muted">登录在它自己的客户端里，MultiBot 不碰你的账号。点「验证」跑一次只读动作，跑通才算连上。</p>
+      <div class="conn-field-actions"><button type="button" class="btn tiny primary" data-act="verify">验证</button></div>`;
+  }
+  // apikey / app_cred：存 Key 只算「已配置」，真调成功一次才算连上
+  return `<p class="conn-kv"><span>状态</span><b>${row.status === "ready" ? "已连接（验证过）" : row.status === "configured" ? "已配置，还没验证" : "还没填 Key"}</b></p>
+    ${connInputs(fields)}
+    <p class="note muted">Key 存在本机凭证库，不入库到日志。存完跑一次动作成功，才算真连上。</p>
+    <div class="conn-field-actions">
+      <button type="button" class="btn tiny primary" data-act="auth-save">保存并连接</button>
+    </div>`;
+}
+
+function connInputs(fields) {
+  if (!fields.length) return "";
+  return fields
     .map(
       (f) => `<label class="conn-field"><span>${escapeHtml(f.label || f.key)}</span>
       <input type="password" data-field="${escapeHtml(f.key)}" autocomplete="off" placeholder="只存进本机凭证库" /></label>`,
     )
     .join("");
-  return `${inputs}
-    <div class="conn-field-actions">
-      <button type="button" class="btn tiny primary" data-act="auth-save">保存并连接</button>
-    </div>`;
+}
+
+/* 连接中：每 2 秒问一次后端「回调到了没」，到了就自己变已连接，人不用再点任何按钮。 */
+let connPollTimer = 0;
+
+function connPollStop() {
+  if (connPollTimer) {
+    clearInterval(connPollTimer);
+    connPollTimer = 0;
+  }
+}
+
+function connPollStart(id) {
+  connPollStop();
+  connPollTimer = setInterval(async () => {
+    let res = {};
+    try {
+      res = await api(`/ai/connectors/auth/poll?id=${encodeURIComponent(id)}`);
+    } catch (_) {
+      return; // 后端一时没应答就下一轮再看，别打断人扫码
+    }
+    if (res.status === "connecting") return;
+    connPollStop();
+    await loadConns();
+    if (connState.detail === id) await openConnDetail(id);
+    if (res.status === "ready") toast("已连接");
+    else if (res.ok === false) toast(`连接失败：${res.error || "没拿到凭证"}`);
+  }, 2000);
 }
 
 async function connAction(id, act, extra = {}) {
@@ -4229,13 +4294,36 @@ async function connAction(id, act, extra = {}) {
       await loadConns();
       toast(`已卸载「${row.name}」`);
     } else if (act === "auth-save") {
-      await post("/ai/connectors/auth", { id, fields: extra.fields || {} });
+      const res = await post("/ai/connectors/auth", { id, fields: extra.fields || {} });
       await loadConns();
-      toast(`「${row.name}」已连接`);
-    } else if (act === "auth-ready") {
-      await post("/ai/connectors/auth", { id, ready: true });
+      const st = res.status || "";
+      toast(st === "configured" ? `「${row.name}」Key 已存，跑一次成功才算连上` : `「${row.name}」已保存`);
+      await openConnDetail(id);
+    } else if (act === "oauth-start") {
+      const saved = await post("/ai/connectors/auth", { id, fields: extra.fields || {} });
+      if (saved.ok === false) throw new Error(saved.error?.message || "应用凭证没存上");
+      const started = await post("/ai/connectors/auth/start", { id });
+      if (started.ok === false) throw new Error(started.error?.message || "起不了授权流程");
+      note.textContent = `「${row.name}」连接中：浏览器里完成授权就会自动连上`;
+      window.open(started.authorizeUrl, "_blank", "noopener");
       await loadConns();
-      toast(`「${row.name}」标记为已授权`);
+      await openConnDetail(id);
+      connPollStart(id);
+    } else if (act === "oauth-cancel") {
+      connPollStop();
+      await post("/ai/connectors/auth/cancel", { id });
+      await loadConns();
+      await openConnDetail(id);
+      toast(`已取消「${row.name}」的连接`);
+    } else if (act === "verify") {
+      const action = (row.actionRows || []).find((a) => a.readonly)?.id || row.actions?.[0] || "";
+      if (!action) throw new Error("这个连接器没声明可验证的只读动作");
+      note.textContent = `正在验证「${row.name}」…`;
+      const res = await post("/ai/connectors/call", { id, action, args: {} });
+      if (res.ok === false) throw new Error(res.error?.message || "验证失败");
+      toast(`「${row.name}」验证通过`);
+      await loadConns();
+      await openConnDetail(id);
     } else if (act === "try") {
       note.textContent = `正在试跑「${row.name}」的 ${extra.action}…`;
       const res = await post("/ai/connectors/call", { id, action: extra.action, args: {} });
@@ -4297,6 +4385,14 @@ $("#connList").addEventListener("click", async (e) => {
       if (el.value.trim()) fields[el.dataset.field] = el.value.trim();
     });
     await connAction(id, "auth-save", { fields });
+    return;
+  }
+  if (act === "oauth-start") {
+    const fields = {};
+    $$("#connList input[data-field]").forEach((el) => {
+      if (el.value.trim()) fields[el.dataset.field] = el.value.trim();
+    });
+    await connAction(id, "oauth-start", { fields });
     return;
   }
   if (act === "try") {

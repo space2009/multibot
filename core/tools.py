@@ -409,12 +409,16 @@ def _do_conn(ns: argparse.Namespace) -> str:
                 "这台机器上还没有装任何连接器" + (f"（{why}）" if why else "")
                 + "：让主人去 能力商店 →「连接」接一个账号或 Key"
             )
-        ready = [r for r in rows if r.get("status") == "ready"]
+        usable = [r for r in rows if r.get("usable") or r.get("status") == "ready"]
         out = []
         for row in rows:
             status = str(row.get("status") or "")
             if status == "ready":
                 mark = "就绪"
+            elif status == "configured":
+                mark = "已配置(还没真调成功过)"
+            elif status == "connecting":
+                mark = "连接中(等浏览器里授权)"
             elif status == "cli_missing":
                 cmd = str((row.get("runtime") or {}).get("cmd") or "")
                 mark = f"缺程序({cmd or '命令'} 不在本机)"
@@ -424,7 +428,7 @@ def _do_conn(ns: argparse.Namespace) -> str:
                 _line(mark, str(row.get("id")), str(row.get("kind") or ""),
                       "动作：" + "/".join(row.get("actions") or []))
             )
-        if not ready:
+        if not usable:
             out.append("一条都没就绪：先让主人授权，别硬调。")
         return "\n".join(out)
 

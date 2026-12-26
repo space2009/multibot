@@ -1515,6 +1515,15 @@ select {
 .conn-badge.wait { color: var(--ink-2); background: rgba(28, 26, 22, .07); }
 .conn-badge.warn { color: var(--warn, #d08000); background: rgba(208, 128, 0, .13); }
 .conn-badge.off { color: var(--ink-3); border: 1px solid var(--line-2); }
+/* 连接中：橙底 + 转圈，跟「已连接」「待授权」一眼分得开 */
+.conn-badge.busy { color: var(--warn, #d08000); background: rgba(208, 128, 0, .13); display: inline-flex; align-items: center; gap: 5px; }
+.conn-spin {
+  width: 9px; height: 9px; border-radius: 50%;
+  border: 1.5px solid rgba(208, 128, 0, .3); border-top-color: var(--warn, #d08000);
+  animation: conn-spin 0.8s linear infinite;
+}
+@keyframes conn-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .conn-spin { animation-duration: 2.4s; } }
 [data-theme="dark"] .conn-badge.on { color: #7fd0a1; }
 [data-theme="dark"] .conn-badge.wait { background: rgba(255, 255, 255, .08); }
 .conn-meta { margin: 4px 0 0; font-size: 12px; color: var(--ink-3); }
