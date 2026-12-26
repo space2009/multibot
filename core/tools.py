@@ -28,6 +28,7 @@ import os
 import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any, Callable
 
 PROG = "multibot"
@@ -392,7 +393,91 @@ def _do_ask(ns: argparse.Namespace) -> str:
 
 # ---------- 定义表：唯一的真相 ----------
 
+def _do_conn(ns: argparse.Namespace) -> str:
+    """外部通道：列哪条就绪、看某个连接器的动作、真调一个动作。
+
+    凭证在后端 vault 里，这里只传 id + 动作 + 参数，拿不到也传不出 key。
+    """
+    verb = str(ns.verb or "list").strip()
+    if verb == "list":
+        data = _call("GET", "/ai/connectors")
+        rows = data.get("connectors") or [] if isinstance(data, dict) else []
+        rows = [r for r in rows if isinstance(r, dict) and r.get("installed")]
+        if not rows:
+            why = (data or {}).get("error") if isinstance(data, dict) else ""
+            raise ToolError(
+                "这台机器上还没有装任何连接器" + (f"（{why}）" if why else "")
+                + "：让主人去 能力商店 →「连接」接一个账号或 Key"
+            )
+        ready = [r for r in rows if r.get("status") == "ready"]
+        out = []
+        for row in rows:
+            mark = "就绪" if row.get("status") == "ready" else f"未就绪({row.get('status')})"
+            out.append(
+                _line(mark, str(row.get("id")), str(row.get("kind") or ""),
+                      "动作：" + "/".join(row.get("actions") or []))
+            )
+        if not ready:
+            out.append("一条都没就绪：先让主人授权，别硬调。")
+        return "\n".join(out)
+
+    cid = str(ns.id or "").strip()
+    if not cid:
+        raise ToolError("要指定连接器：conn show --id <连接器>")
+    if verb == "show":
+        data = _call("GET", "/ai/connectors")
+        rows = data.get("connectors") or [] if isinstance(data, dict) else []
+        row = next((r for r in rows if isinstance(r, dict) and r.get("id") == cid), None)
+        if row is None:
+            raise ToolError(f"没有这个连接器：{cid}")
+        lines = [
+            _line(str(row.get("id")), "v" + str(row.get("version") or "")),
+            _line("状态", str(row.get("status") or ""), "·", "类型", str(row.get("kind") or "")),
+            _line("授权", str(row.get("authType") or "")),
+            _line("动作", "/".join(row.get("actions") or []) or "（无）"),
+            "",
+            "调用：conn call --id " + cid + " --action <动作> --args '<JSON>'",
+            "参数原样转给上游，具体字段看该平台文档。",
+        ]
+        return "\n".join(lines)
+
+    if verb != "call":
+        raise ToolError(f"不认识的用法：{verb}（能用的：list / show / call）")
+
+    action = str(ns.action or "").strip()
+    if not action:
+        raise ToolError("要指定动作：conn call --id <连接器> --action <动作>")
+    raw = str(ns.args or "").strip()
+    if ns.args_file:
+        try:
+            raw = Path(str(ns.args_file)).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ToolError(f"--args-file 读不出来：{exc}") from exc
+    payload = {}
+    if raw:
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ToolError(f"--args 不是合法 JSON：{exc}") from exc
+        if not isinstance(payload, dict):
+            raise ToolError("--args 必须是一个 JSON 对象，例如 '{\"model\":\"...\"}'")
+
+    result = _call(
+        "POST", "/ai/connectors/call", {"id": cid, "action": action, "args": payload}, timeout=900
+    )
+    if not isinstance(result, dict):
+        return str(result)
+    if result.get("ok") is False:
+        err = result.get("error") or {}
+        return f"error {err.get('code') or 'UPSTREAM'}：{str(err.get('message') or '')[:600]}"
+    data = result.get("data")
+    if isinstance(data, dict) and data.get("stdout"):
+        return _line("ok", f"{cid}.{action}", str(data["stdout"]).strip()[:6000])
+    return _line("ok", f"{cid}.{action}", json.dumps(data, ensure_ascii=False)[:6000])
+
+
 # scope: bot = 只有 bot（depth 0）；worker = 只有 worker（depth>=1）
+# also = 除了本层，再放开给另一层（出图这件事 bot 和 worker 都得能做）
 SPECS: list[dict[str, Any]] = [
     {
         "name": "spawn",
@@ -570,6 +655,24 @@ SPECS: list[dict[str, Any]] = [
         "args": [("--hours", {"type": float, "help": "多久之前算过期，默认 24 小时"})],
         "run": _do_prune,
     },
+    {
+        "name": "conn",
+        "scope": "bot",
+        "also": "worker",
+        "usage": "conn list | conn show --id <连接器> | conn call --id <连接器> --action <动作> "
+                 "[--args '<JSON>' | --args-file <路径>]",
+        "summary": "用外部通道干活（即梦/方舟/百炼等）：先 list 看哪条就绪，再 call 真跑一个动作。"
+                   "凭证在后端，不用也不许传 key",
+        "args": [
+            ("verb", {"nargs": "?", "default": "list", "choices": ["list", "show", "call"],
+                      "help": "默认 list"}),
+            ("--id", {"help": "连接器 id，例如 ark / bailian / jimeng"}),
+            ("--action", {"help": "动作名，list 里能看到"}),
+            ("--args", {"help": "动作参数，一段 JSON 对象"}),
+            ("--args-file", {"help": "参数放在文件里；prompt 很长时用这个，别跟 shell 引号较劲"}),
+        ],
+        "run": _do_conn,
+    },
 ]
 
 _BY_NAME = {spec["name"]: spec for spec in SPECS}
@@ -583,7 +686,8 @@ def visible(at_depth: int) -> list[dict[str, Any]]:
     这是闸的第一层，后端另有一道校验兜底。
     """
     if at_depth >= 1:
-        return [s for s in SPECS if s["scope"] == "worker"]
+        # also=worker 的也放开：出图这种活是 worker 干的，不能只给 bot
+        return [s for s in SPECS if s["scope"] == "worker" or s.get("also") == "worker"]
     return [s for s in SPECS if s["scope"] == "bot"]
 
 

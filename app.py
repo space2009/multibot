@@ -44,6 +44,7 @@ from core.agent_groups import (  # noqa: E402
 )
 from core.agent_options import attach_agent_options_routes  # noqa: E402
 from core.capabilities import CapabilityStore, attach_capability_routes  # noqa: E402
+from core.connectors import ConnectorStore, attach_connector_routes  # noqa: E402
 from core.crews import CrewStore, attach_crew_routes  # noqa: E402
 from core.cli_install import InstallManager, attach_cli_install_routes  # noqa: E402
 from core.messages import MessageStore, attach_message_routes  # noqa: E402
@@ -69,8 +70,12 @@ def build_app() -> FastAPI:
     for row in bot_store.list():
         capabilities._sync_links(str(row.get("id") or ""))
 
+    # 连接器：把外部程序接成一条能跑的命令。包里不放凭证，凭证进 vault。
+    connectors = ConnectorStore(DATA, project_root=ROOT)
+
     # 生产小组：预设包 + 一次铺出全部成员。宿主只认 preset.json，不认具体工位。
-    crews = CrewStore(DATA, bots=bot_store, caps=capabilities, project_root=ROOT)
+    # 传连接器进去只为「建完组问一句通道就绪没有」，缺件只提醒、不拦建组。
+    crews = CrewStore(DATA, bots=bot_store, caps=capabilities, connectors=connectors, project_root=ROOT)
 
     def _role_of(bot_id: str) -> str:
         """角色只有一份真相：家目录里的 SOUL.md；家还没建时退回配置里的 task。"""
@@ -257,6 +262,7 @@ def build_app() -> FastAPI:
     attach_group_routes(app, service=groups, bot_store=bot_store)
     attach_crew_routes(app, store=crews)
     attach_capability_routes(app, store=capabilities, bot_store=bot_store)
+    attach_connector_routes(app, store=connectors)
     attach_worker_routes(app, runtime=workers)
     app.state.workers = workers
     # bot 之间的消息台账：@ 接力的回信地址。跟 sessions.json 分开存 ——

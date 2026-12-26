@@ -1485,6 +1485,62 @@ select {
 .crew-slot-n { font-size: 13px; color: var(--ink); white-space: nowrap; }
 .crew-slot select, .crew-slot input { width: 100%; font-size: 12.5px; min-width: 0; }
 
+/* ---------------- 能力商店 · 技能 / 连接 双 tab ---------------- */
+
+/* 分段控件而不是下划线 tab：跟侧栏那种窄底栏的体量更配 */
+.m-tabs {
+  display: inline-flex; gap: 2px; margin: -6px 0 12px; padding: 3px;
+  border-radius: 9px; background: rgba(28, 26, 22, .045);
+}
+[data-theme="dark"] .m-tabs { background: rgba(255, 255, 255, .06); }
+.m-tab {
+  height: 28px; padding: 0 14px; border: 0; border-radius: 7px;
+  background: transparent; color: var(--ink-2);
+  font: inherit; font-size: 13px; font-weight: 500;
+  display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+  transition: background-color 160ms var(--e-io), color 160ms var(--e-io), box-shadow 180ms var(--e-out);
+}
+.m-tab:hover { color: var(--ink); }
+.m-tab.on { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(28, 26, 22, .1); }
+.m-tab-c { font-style: normal; font-size: 11.5px; color: var(--ink-3); }
+.m-tab-c:empty { display: none; }
+.m-tab.on .m-tab-c { color: var(--accent); }
+
+/* 四态徽标：未安装 / 待授权 / 已连接 / 凭证过期 */
+.conn-badge {
+  flex: 0 0 auto; font-size: 11.5px; font-weight: 500; line-height: 1;
+  padding: 3px 7px; border-radius: 20px;
+}
+.conn-badge.on { color: #2f7d4f; background: rgba(47, 125, 79, .12); }
+.conn-badge.wait { color: var(--ink-2); background: rgba(28, 26, 22, .07); }
+.conn-badge.warn { color: var(--warn, #d08000); background: rgba(208, 128, 0, .13); }
+.conn-badge.off { color: var(--ink-3); border: 1px solid var(--line-2); }
+[data-theme="dark"] .conn-badge.on { color: #7fd0a1; }
+[data-theme="dark"] .conn-badge.wait { background: rgba(255, 255, 255, .08); }
+.conn-meta { margin: 4px 0 0; font-size: 12px; color: var(--ink-3); }
+
+/* 详情：返回 → 概述 → 账号 → 动作 → 调用记录 */
+.conn-detail { display: flex; flex-direction: column; gap: 12px; align-items: flex-start; }
+.conn-detail h3 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 15px; font-weight: 600; }
+.conn-detail h3 em { font-style: normal; font-size: 12px; font-weight: 400; color: var(--ink-3); }
+.conn-detail p { margin: 0; }
+.conn-detail section { width: 100%; border-top: 1px solid var(--line-2); padding-top: 10px; }
+.conn-detail h4 { margin: 0 0 8px; font-size: 12.5px; font-weight: 600; color: var(--ink-2); }
+.conn-kv { display: flex; gap: 8px; margin: 3px 0; font-size: 12.5px; color: var(--ink-2); }
+.conn-kv span { flex: 0 0 66px; color: var(--ink-3); }
+.conn-kv b { font-weight: 500; color: var(--ink); word-break: break-all; }
+.conn-field { display: block; width: 100%; margin-bottom: 8px; }
+.conn-field > span { display: block; margin-bottom: 5px; font-size: 12.5px; color: var(--ink-2); }
+.conn-field-actions { display: flex; gap: 8px; }
+.conn-act-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: 12.5px; }
+.conn-act-id { flex: 0 0 auto; min-width: 62px; font-family: ui-monospace, monospace; font-size: 11.5px; color: var(--ink-3); }
+.conn-act-title { flex: 1; color: var(--ink); }
+.conn-act-row em { font-style: normal; font-size: 11px; color: var(--ink-3); }
+.conn-log-row { display: flex; gap: 10px; padding: 3px 0; font-size: 11.5px; color: var(--ink-3); }
+.conn-log-row em { font-style: normal; margin-left: auto; }
+.conn-log-row em.ok { color: #2f7d4f; }
+.conn-log-row em.bad { color: var(--warn, #d08000); }
+
 @media (max-width: 720px) {
   .shell { grid-template-columns: 1fr; grid-template-rows: 40vh 60vh; }
   .sidebar { border-right: none; border-bottom: 1px solid var(--line); }

@@ -3,7 +3,7 @@
     {
       "id": "video6",
       "name": "视频生产小组",
-      "version": "1.0.2",
+      "version": "1.0.4",
       "summary": "一条 brief 到成片：编导出作业单、配音锁时长、画面出素材、字幕对齐、剪辑合成、质检按镜头打回。",
       "flow": [
         "编导",
@@ -13,8 +13,8 @@
         "剪辑",
         "质检"
       ],
-      "url": "crew-video6-1.0.2.zip",
-      "sha256": "3425e9c745b72b21debda68e0413f65350da60a235c7eb8e32a4475e2126c777"
+      "url": "crew-video6-1.0.4.zip",
+      "sha256": "a060aaa9cf33a39a2417e814e37f407520941702add0c369eeba9657fe17312b"
     }
   ]
 }

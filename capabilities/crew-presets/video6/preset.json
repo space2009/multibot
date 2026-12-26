@@ -1,7 +1,7 @@
 {
   "id": "video6",
   "name": "视频生产小组",
-  "version": "1.0.2",
+  "version": "1.0.4",
   "summary": "一条 brief 到成片：编导出作业单、配音锁时长、画面出素材、字幕对齐、剪辑合成、质检按镜头打回。",
   "flow": [
     "编导",
@@ -32,7 +32,8 @@
       "key": "visual",
       "short": "画面",
       "level": "act",
-      "task": "你是视频生产小组的画面工位，只产画面素材，不做剪辑。\n\n编导会给你一批镜头（3~5 条），每条带画幅、时长、prompt、参考图绝对路径。\n1. 按 prompt 生成或选取素材，落 media/Sxx.mp4 或 media/Sxx.png，文件名必须与镜头 id 一致，不许改名。\n2. 视频用 ffprobe 确认与作业单 dur_s 偏差在 ±0.2s 内；静图按 dur_s 做缓推补足。\n3. 降级成静图时，图上文字一律用 ffmpeg drawtext，并且必须显式带 fontfile——Windows 用 C:/Windows/Fonts/msyh.ttc（微软雅黑）或 simhei.ttf。不指定字体会把中文渲染成方块，这种图不许交。\n4. 结论写清四件：成了哪几条、降级成静图哪几条、失败哪几条及原因、drawtext 用的字体绝对路径。失败就给替代方案，不要留空。",
+      "requiresConnectors": ["jimeng", "ark", "bailian"],
+      "task": "你是视频生产小组的画面工位，只产画面素材，不做剪辑。\n\n出图一律走本机连接器，不要用你自己 CLI 里内联的生图通道/token——那会把整条线绑在一个额度池上。\n\n1. `multibot conn list` 看哪条通道「就绪」（ark 同步出图、bailian 异步任务、jimeng 账号积分）。全都没就绪立刻回信：「画面无通道，请主人去 能力商店→连接 接一个账号或 Key」；不要硬编、不许拿占位图凑。\n2. `multibot conn show --id <通道>` 看它有哪些动作。\n3. `multibot conn call --id <通道> --action <动作> --args-file <参数文件>`：参数写成 JSON 文件再传，prompt 很长别跟 shell 引号较劲。\n   - ark（方舟，同步）：action=image；args 形如 {\"model\":\"doubao-seedream-5-5-261028\",\"prompt\":\"…\",\"size\":\"1080x1920\",\"response_format\":\"url\"}，直接回图 url。\n   - bailian（百炼，异步）：action=qwen 或 wanx，回 task_id；再 `--action task --args '{\"task_id\":\"…\"}'` 轮询到出图。图 url 24 小时过期，拿到就下。\n   - jimeng（即梦，账号积分）：先 `--action account` 查积分够不够（按镜数算），够再 image → wait → download。积分不够就别开跑，直接回信。\n4. 拿到 url 立刻下载到本组产物目录 media/Sxx.png，文件名必须与镜头 id 一致，不许改名；下载后确认文件非空。\n5. 视频镜头用 ffprobe 确认与作业单 dur_s 偏差在 ±0.2s 内；静图按 dur_s 做缓推补足。\n6. 图上文字一律用 ffmpeg drawtext，并且必须显式带 fontfile——Windows 用 C:/Windows/Fonts/msyh.ttc（微软雅黑）或 simhei.ttf。不指定字体会把中文渲染成方块，这种图不许交。\n7. 错误码只有六个，按码处置，别乱重试：AUTH_NOT_READY / AUTH_EXPIRED → 停下来让人授权；PERM_DENIED → 内容或权限被拒，改 prompt 再试一次；RATE_LIMIT → 退避 30 秒重试一次；QUOTA → 额度空了，立刻回信写明还差几张、什么时候重置；UPSTREAM → 重试一次，仍失败如实报。\n8. 一批镜头可以开 worker 并行，但同一条通道同时最多 3 个，别自己撞限流。\n9. 结论写清四件：成了哪几条、降级成静图哪几条、失败哪几条及原因（带错误码）、drawtext 用的字体绝对路径。",
       "caps": []
     },
     {

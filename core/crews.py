@@ -127,6 +127,7 @@ class CrewStore:
         *,
         bots: Any = None,
         caps: Any = None,
+        connectors: Any = None,
         project_root: str | Path | None = None,
         catalog_url: str = "",
     ) -> None:
@@ -139,6 +140,8 @@ class CrewStore:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         self.bots = bots
         self.caps = caps
+        # 连接器只用来「问一句就绪没有」，不拦建组：缺件记进 missingConnectors 交给人。
+        self.connectors = connectors
         self.root = Path(project_root) if project_root else Path(__file__).resolve().parent.parent
         self.local_catalog = self.root / "capabilities" / "crew-catalog.json"
         self.catalog_url = str(catalog_url or DEFAULT_CREW_CATALOG)
@@ -183,6 +186,10 @@ class CrewStore:
                     "defaultEffort": str(item.get("defaultEffort") or ""),
                     # 这一棒本职要用的能力：建组时自动从能力商店装上并只给这只 Bot 开链接
                     "caps": [str(c).strip() for c in (item.get("caps") or []) if str(c).strip()],
+                    # 这一棒要的外部通道：任一条就绪即可（多写几个 = 任选其一）
+                    "requiresConnectors": [
+                        str(c).strip() for c in (item.get("requiresConnectors") or []) if str(c).strip()
+                    ],
                 }
             )
         if not slots:
@@ -419,6 +426,7 @@ class CrewStore:
         made: list[tuple[str, str, str]] = []
         cap_ok: dict[str, list[str]] = {}
         cap_bad: dict[str, list[str]] = {}
+        conn_bad: dict[str, list[str]] = {}
         crew_id = f"crew-{secrets.token_hex(4)}"
         try:
             for slot in preset["slots"]:
@@ -456,6 +464,11 @@ class CrewStore:
                     cap_ok[key] = ok
                 if bad:
                     cap_bad[key] = bad
+            # 外部通道：只记「缺哪条」，绝不因此拦住建组
+            for slot, (key, _bot_id, _title) in zip(preset["slots"], made):
+                need = self._need_connectors(slot)
+                if need and not self._any_connector_ready(need):
+                    conn_bad[key] = need
         except Exception:
             # 铺到一半失败：把已经建出来的收掉，别留半个组
             for _key, bot_id, _title in made:
@@ -481,12 +494,29 @@ class CrewStore:
             "slots": {key: bot_id for key, bot_id, _title in made},
             "caps": cap_ok,
             "missingCaps": cap_bad,
+            "missingConnectors": conn_bad,
         }
         data = self._state()
         data["crews"][crew_id] = crew
         self._save(data)
         self._write_crew_md(crew, made)
         return self.get(crew_id) or crew
+
+    def _need_connectors(self, slot: Mapping[str, Any]) -> list[str]:
+        return [str(c) for c in (slot.get("requiresConnectors") or []) if str(c).strip()]
+
+    def _conn_status(self, cid: str) -> str:
+        """问一句连接器就绪没有；没接连接器就当没通道，不编造。"""
+        if self.connectors is None:
+            return ""
+        try:
+            return str(self.connectors.status(cid))
+        except Exception:  # noqa: BLE001 - 连接器坏了不该影响建组/列表
+            logger.warning("读连接器状态失败 %s", cid, exc_info=True)
+            return ""
+
+    def _any_connector_ready(self, need: list[str]) -> bool:
+        return any(self._conn_status(cid) == "ready" for cid in need)
 
     def _grant_caps(self, bot_id: str, wanted: list[str]) -> tuple[list[str], list[str]]:
         """给工位装上它本职要用的能力（从能力商店装 + 只给这只 Bot 开链接）。
@@ -550,6 +580,17 @@ class CrewStore:
             " → ".join((crew.get("snapshot") or {}).get("flow") or []),
             "",
         ]
+        # 通道缺件写在编导看得见的地方：开工前就该知道这一棒怎么降级，而不是跑到一半才发现。
+        conn_bad = crew.get("missingConnectors") or {}
+        if conn_bad:
+            lines += ["## 缺通道（开工前先处理，别等它失败）", ""]
+            for key, need in conn_bad.items():
+                short = (slots.get(key) or {}).get("short") or key
+                lines.append(
+                    f"- {short}：没有可用通道（{'/'.join(need)}）。"
+                    "让主人去 能力商店 →「连接」接一个账号或 Key；接不上就按 script.json 的 degrade 降级出片。"
+                )
+            lines.append("")
         # 编导 = 第一个工位：CREW.md 写它家里
         first_key = ((crew.get("snapshot") or {}).get("slots") or [{}])[0].get("key")
         director = crew.get("slots", {}).get(str(first_key or ""))
@@ -590,6 +631,13 @@ class CrewStore:
         for key, bot_id in (crew.get("slots") or {}).items():
             bot = available.get(str(bot_id))
             meta = slots_meta.get(str(key)) or {}
+            # 通道状态每次现问：用户事后去连接一个，这里要马上不再报警。
+            need = [str(c) for c in (meta.get("requiresConnectors") or []) if str(c).strip()]
+            conn_rows = [{"id": cid, "status": self._conn_status(cid)} for cid in need]
+            # 任一条就绪就算这一棒有通道；都没就绪才报缺（列全部候选，方便人挑一个接）。
+            missing_conn = (
+                [] if any(row["status"] == "ready" for row in conn_rows) else [row["id"] for row in conn_rows]
+            )
             members.append(
                 {
                     "key": key,
@@ -602,11 +650,29 @@ class CrewStore:
                     "missing": bot is None,
                     "caps": list(caps_ok.get(key) or meta.get("caps") or []),
                     "missingCaps": list(caps_bad.get(key) or []),
+                    "requiresConnectors": need,
+                    "connectors": conn_rows,
+                    "missingConnectors": missing_conn,
                 }
             )
         crew["members"] = members
+        crew["warnings"] = self._warnings(members)
         crew.pop("slots", None)
         return crew
+
+    @staticmethod
+    def _warnings(members: list[dict[str, Any]]) -> list[str]:
+        """建完组要当面说清的事：哪一棒缺通道，以及两条出路。不阻断，只提醒。"""
+        out: list[str] = []
+        for member in members:
+            if not member.get("missingConnectors"):
+                continue
+            need = "/".join(member["requiresConnectors"])
+            out.append(
+                f"{member['short']}工位没有可用通道（{need}）：去能力商店「连接」里接你自己的账号或 Key，"
+                "或等系统积分账户开放；在那之前这一棒会失败"
+            )
+        return out
 
     def remove(self, crew_id: str) -> dict[str, Any]:
         """整组删：成员一个个删（连带家目录），删不掉的如实回报，不拦这一步。"""

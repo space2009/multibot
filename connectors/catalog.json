@@ -1,0 +1,194 @@
+{
+  "version": "1.0.0",
+  "connectors": [
+    {
+      "id": "jimeng",
+      "name": "即梦",
+      "version": "1.0.0",
+      "summary": "即梦画布：图片/视频/音频生成，账号授权 + 积分制",
+      "kind": "cli",
+      "manifest": {
+        "schemaVersion": 1,
+        "id": "jimeng",
+        "name": "即梦",
+        "vendor": "即梦AI",
+        "version": "1.0.0",
+        "summary": "即梦画布：图片/视频/音频生成，账号授权 + 积分制",
+        "kind": "cli",
+        "auth": {
+          "type": "device_code",
+          "hint": "在即梦客户端或网页登录后回来点「已授权」",
+          "fields": []
+        },
+        "runtime": { "requires": "none", "isolated": true },
+        "entry": { "cmd": "dreamina-canvas", "external": true },
+        "actions": [
+          {
+            "id": "account",
+            "title": "查账号与积分",
+            "readonly": true,
+            "timeout": 60,
+            "argv": ["auth", "account", "--format", "json"]
+          },
+          {
+            "id": "models",
+            "title": "列可用图片模型",
+            "readonly": true,
+            "timeout": 120,
+            "argv": ["model", "ls", "--type", "image"]
+          },
+          {
+            "id": "image",
+            "title": "出图（画布节点）",
+            "readonly": false,
+            "timeout": 600,
+            "argv": [
+              "node", "create", "image",
+              "--project-id", "{project}",
+              "--mode", "{mode}",
+              "--model", "{model}",
+              "--ratio", "{ratio}",
+              "--resolution", "{resolution}",
+              "--count", "{count}",
+              "--prompt", "{prompt}",
+              "--run", "--non-interactive", "--format", "json"
+            ]
+          },
+          {
+            "id": "wait",
+            "title": "等待生成完成",
+            "readonly": true,
+            "timeout": 900,
+            "argv": ["operation", "wait", "{submit}", "--project-id", "{project}", "--format", "json"]
+          },
+          {
+            "id": "download",
+            "title": "下载产物",
+            "readonly": true,
+            "timeout": 600,
+            "argv": [
+              "resource", "download", "{resource}",
+              "--project-id", "{project}",
+              "--output", "{out}",
+              "--format", "json"
+            ]
+          }
+        ],
+        "errors": {
+          "需要登录": "AUTH_EXPIRED",
+          "登录": "AUTH_EXPIRED",
+          "积分": "QUOTA",
+          "会员": "PERM_DENIED"
+        }
+      }
+    },
+    {
+      "id": "ark",
+      "name": "火山方舟",
+      "version": "1.0.0",
+      "summary": "Seedream 图片生成，按量计费，独立 API Key",
+      "kind": "http",
+      "manifest": {
+        "schemaVersion": 1,
+        "id": "ark",
+        "name": "火山方舟",
+        "vendor": "火山引擎",
+        "version": "1.0.0",
+        "summary": "Seedream 图片生成，按量计费，独立 API Key",
+        "kind": "http",
+        "auth": {
+          "type": "apikey",
+          "header": "Authorization",
+          "prefix": "Bearer ",
+          "fields": [{ "key": "api_key", "label": "API Key", "secret": true }]
+        },
+        "runtime": { "requires": "none" },
+        "entry": { "baseUrl": "https://ark.cn-beijing.volces.com/api/v3" },
+        "actions": [
+          {
+            "id": "image",
+            "title": "图片生成（images/generations）",
+            "readonly": false,
+            "method": "POST",
+            "path": "/images/generations",
+            "timeout": 180
+          }
+        ],
+        "errors": {
+          "Throttling": "RATE_LIMIT",
+          "quota": "QUOTA",
+          "AuthenticationError": "AUTH_EXPIRED"
+        }
+      }
+    },
+    {
+      "id": "bailian",
+      "name": "阿里百炼",
+      "version": "1.0.0",
+      "summary": "通义万相 / 千问图像，异步任务制，按张计费",
+      "kind": "http",
+      "manifest": {
+        "schemaVersion": 1,
+        "id": "bailian",
+        "name": "阿里百炼",
+        "vendor": "阿里云",
+        "version": "1.0.0",
+        "summary": "通义万相 / 千问图像，异步任务制，按张计费",
+        "kind": "http",
+        "auth": {
+          "type": "apikey",
+          "header": "Authorization",
+          "prefix": "Bearer ",
+          "fields": [{ "key": "api_key", "label": "DashScope API Key", "secret": true }]
+        },
+        "runtime": { "requires": "none" },
+        "entry": { "baseUrl": "https://dashscope.aliyuncs.com/api/v1" },
+        "actions": [
+          {
+            "id": "wanx",
+            "title": "提交任务（通义万相 wan2.5 及以下）",
+            "readonly": false,
+            "method": "POST",
+            "path": "/services/aigc/text2image/image-synthesis",
+            "headers": { "X-DashScope-Async": "enable" },
+            "timeout": 120
+          },
+          {
+            "id": "wanx26",
+            "title": "提交任务（通义万相 wan2.6 系列）",
+            "readonly": false,
+            "method": "POST",
+            "path": "/services/aigc/multimodal-generation/generation",
+            "headers": { "X-DashScope-Async": "enable" },
+            "timeout": 120
+          },
+          {
+            "id": "qwen",
+            "title": "提交任务（千问图像 qwen-image 系列）",
+            "readonly": false,
+            "method": "POST",
+            "path": "/services/aigc/image-generation/generation",
+            "headers": { "X-DashScope-Async": "enable" },
+            "timeout": 120
+          },
+          {
+            "id": "task",
+            "title": "查任务（拿图 URL）",
+            "readonly": true,
+            "method": "GET",
+            "path": "/tasks/{task_id}",
+            "timeout": 60
+          }
+        ],
+        "errors": {
+          "Arrearage": "QUOTA",
+          "AllocationQuota": "QUOTA",
+          "Throttling": "RATE_LIMIT",
+          "InvalidApiKey": "AUTH_EXPIRED",
+          "DataInspectionFailed": "PERM_DENIED",
+          "does not support synchronous": "UPSTREAM"
+        }
+      }
+    }
+  ]
+}

@@ -159,7 +159,8 @@ def test_snapshot_survives_preset_change(tmp: Path) -> None:
     preset_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
     old = crews.get(crew["id"])
-    assert old["presetVersion"] == crew["presetVersion"] == "1.0.2"
+    want = json.loads((ROOT / "capabilities" / "crew-catalog.json").read_text(encoding="utf-8"))["crews"][0]["version"]
+    assert old["presetVersion"] == crew["presetVersion"] == want
     assert "编导" in old["snapshot"]["slots"][0]["short"]
     assert old["snapshot"]["slots"][0]["task"].startswith("你是视频生产小组的编导")
 
@@ -216,6 +217,51 @@ def test_create_grants_slot_caps(tmp: Path) -> None:
     bad = {m["key"]: m["missingCaps"] for m in crew2["members"] if m["missingCaps"]}
     assert set(bad) == {"voice", "editor"}, bad
     assert "网络不通" in bad["voice"][0]
+
+
+def test_missing_connector_warns_but_never_blocks(tmp: Path) -> None:
+    """画面这一棒要外部通道：缺了只提醒、不拦建组；接上之后提醒自动消失。"""
+
+    class FakeConn:
+        def __init__(self, ready: set[str]) -> None:
+            self.ready = ready
+
+        def status(self, cid: str) -> str:
+            return "ready" if cid in self.ready else "not_installed"
+
+    data = tmp / "data"
+    bots = AgentBotStore(data / "state" / "bots.json", home_base=data / "home")
+    # 一个都没有：组照样建出来，只是带上 warnings
+    crews = CrewStore(
+        data, bots=bots, connectors=FakeConn(set()), project_root=ROOT, catalog_url="http://127.0.0.1:9/never"
+    )
+    crew = crews.create("video6", "空手组", {})
+    assert len(crew["members"]) == 6, "缺通道不许拦建组"
+    visual = next(m for m in crew["members"] if m["key"] == "visual")
+    assert visual["requiresConnectors"] == ["jimeng", "ark", "bailian"]
+    assert visual["missingConnectors"] == ["jimeng", "ark", "bailian"]
+    assert len(crew["warnings"]) == 1 and "画面" in crew["warnings"][0], crew["warnings"]
+    assert set(crew["missingConnectors"]) == {"visual"}, crew["missingConnectors"]
+
+    # 编导的 CREW.md 里必须写明缺什么、怎么补
+    director = crew["members"][0]
+    text = (bots.home_of(director["botId"]) / "CREW.md").read_text(encoding="utf-8")
+    assert "缺通道" in text and "能力商店" in text, text
+
+    # 事后接上一条：再读就该清空（状态是现问的，不是建组时的快照）
+    crews.connectors.ready = {"ark"}
+    again = crews.get(crew["id"])
+    visual = next(m for m in again["members"] if m["key"] == "visual")
+    assert visual["missingConnectors"] == [], visual["missingConnectors"]
+    assert again["warnings"] == [], again["warnings"]
+
+    # 有通道的组从一开始就不该提醒
+    crews2 = CrewStore(
+        data / "second", bots=bots, connectors=FakeConn({"jimeng"}), project_root=ROOT,
+        catalog_url="http://127.0.0.1:9/never",
+    )
+    crew2 = crews2.create("video6", "有通道组", {})
+    assert crew2["warnings"] == [], crew2["warnings"]
 
 
 def main() -> None:

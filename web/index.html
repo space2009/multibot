@@ -386,11 +386,21 @@
   </form>
 </dialog>
 
-<!-- ============ 能力商店 ============ -->
+<!-- ============ 能力商店（技能 / 连接） ============ -->
 <dialog id="capStore" class="editor cap-store">
   <h2>能力商店</h2><button type="button" class="m-x" data-close title="关闭"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M3 3l6 6M9 3L3 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>
-  <p class="note muted" id="capStoreNote">正在读取清单…</p>
-  <div class="cap-store-list" id="capStoreList"></div>
+  <div class="m-tabs" id="capTabs">
+    <button type="button" class="m-tab on" data-tab="caps">技能</button>
+    <button type="button" class="m-tab" data-tab="conn">连接<em class="m-tab-c" id="connCount"></em></button>
+  </div>
+  <div id="capPaneCaps">
+    <p class="note muted" id="capStoreNote">正在读取清单…</p>
+    <div class="cap-store-list" id="capStoreList"></div>
+  </div>
+  <div id="capPaneConn" hidden>
+    <p class="note muted" id="connNote">正在读取连接器…</p>
+    <div class="cap-store-list" id="connList"></div>
+  </div>
 </dialog>
 
 <!-- ============ CLI 管理 ============ -->

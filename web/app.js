@@ -3576,6 +3576,7 @@ function renderCrews() {
     const parts = [`${members.length} 个工位`, snapshot.name || crew.presetId];
     if (crew.updateAvail) parts.push("预设可更新");
     if (members.some((m) => m.missing)) parts.push("有成员缺失");
+    if ((crew.warnings || []).length) parts.push("缺通道");
     if (director && botRunning(director.botId)) parts.push("运行中");
     meta.textContent = parts.join(" · ");
     txt.append(name, meta);
@@ -3642,6 +3643,8 @@ function renderCrews() {
       kn.textContent = member.short;
       const ks = document.createElement("span");
       ks.className = "bot-s";
+      const conns = member.connectors || [];
+      const connReady = conns.filter((c) => c.status === "ready").length;
       ks.textContent = member.missing
         ? "已删除"
         : [
@@ -3649,10 +3652,13 @@ function renderCrews() {
             member.level === "read" ? "只读" : "执行",
             (member.caps || []).length ? `能力 ${member.caps.join("/")}` : "",
             (member.missingCaps || []).length ? `缺 ${member.missingCaps.join("/")}` : "",
+            conns.length ? `连接器 ${connReady}/${conns.length}` : "",
           ]
             .filter(Boolean)
             .join(" · ");
-      if ((member.missingCaps || []).length) ks.classList.add("warn");
+      if ((member.missingCaps || []).length || (member.missingConnectors || []).length) {
+        ks.classList.add("warn");
+      }
       ktxt.append(kn, ks);
       kid.append(kav, ktxt);
 
@@ -3840,7 +3846,19 @@ $("#crewForm").addEventListener("submit", async (e) => {
     await loadWorkers();
     const director = (data.crew?.members || [])[0];
     if (director && director.botId) await selectBot(director.botId);
-    toast(`「${name}」已建好，${(data.crew?.members || []).length} 个工位就位`);
+    // 建完再提醒缺件，绝不拦建组：给一条直达「连接」tab 的出路。
+    const warns = data.crew?.warnings || [];
+    if (warns.length) {
+      toast(warns[0], {
+        label: "去连接",
+        fn: () => {
+          connState.tab = "conn";
+          openCapStore();
+        },
+      });
+    } else {
+      toast(`「${name}」已建好，${(data.crew?.members || []).length} 个工位就位`);
+    }
   } catch (err) {
     note.textContent = err.message;
   }
@@ -3894,7 +3912,8 @@ const capState = { busy: "", storeRows: [] };
 
 async function openCapStore() {
   openDlg($("#capStore"));
-  await loadStore();
+  setCapTab(connState.tab);
+  if (connState.tab === "caps") await loadStore();
 }
 
 async function loadStore() {
@@ -3991,6 +4010,292 @@ $("#capStoreList").addEventListener("click", async (e) => {
 });
 
 $("#btnCaps").addEventListener("click", () => openCapStore());
+
+/* ---------------- 能力商店 · 连接 tab ---------------- */
+
+// 「技能 = 怎么做，连接 = 连哪里」。同一个弹窗两个 tab，不另开入口。
+const CONN_STATUS = {
+  not_installed: ["未安装", "off"],
+  installed: ["待授权", "wait"],
+  auth_pending: ["待授权", "wait"],
+  ready: ["已连接", "on"],
+  expired: ["凭证过期", "warn"],
+};
+
+const connState = {
+  rows: [],
+  busy: "",
+  detail: "",
+  loaded: false,
+  tab: (() => {
+    try {
+      return localStorage.getItem("capTab") === "conn" ? "conn" : "caps";
+    } catch (_) {
+      return "caps";
+    }
+  })(),
+};
+
+function setCapTab(tab) {
+  const want = tab === "conn" ? "conn" : "caps";
+  connState.tab = want;
+  try {
+    localStorage.setItem("capTab", want);
+  } catch (_) {
+    /* 本地存储不可用就只在本次会话里记 */
+  }
+  $$("#capTabs .m-tab").forEach((b) => b.classList.toggle("on", b.dataset.tab === want));
+  $("#capPaneCaps").hidden = want !== "caps";
+  $("#capPaneConn").hidden = want !== "conn";
+  if (want === "conn" && !connState.loaded) loadConns();
+}
+
+function connBadge(status) {
+  const [text, tone] = CONN_STATUS[status] || CONN_STATUS.not_installed;
+  return `<span class="conn-badge ${tone}">${escapeHtml(text)}</span>`;
+}
+
+function connCountText() {
+  if (!connState.rows.length) return "";
+  const ready = connState.rows.filter((r) => r.status === "ready").length;
+  const installed = connState.rows.filter((r) => r.installed).length;
+  return `${ready}/${installed}`;
+}
+
+async function loadConns() {
+  const note = $("#connNote");
+  note.textContent = "正在读取连接器…";
+  try {
+    const data = await api("/ai/connectors");
+    connState.rows = data.connectors || [];
+    connState.loaded = true;
+    note.textContent = data.error ? data.error : `共 ${connState.rows.length} 个连接器`;
+    $("#connCount").textContent = connCountText();
+    renderConns();
+  } catch (err) {
+    note.textContent = `读取失败：${err.message}`;
+  }
+}
+
+function renderConns() {
+  connState.detail = "";
+  const box = $("#connList");
+  if (!connState.rows.length) {
+    box.innerHTML = `<div class="empty"><span>还没有可装的连接器。清单读不到时会退到程序自带的那份。</span></div>`;
+    return;
+  }
+  box.innerHTML = connState.rows
+    .map((row) => {
+      let action = "";
+      if (!row.installed) {
+        action = `<button type="button" class="btn tiny primary" data-act="install">安装</button>`;
+      } else if (row.update) {
+        action = `<button type="button" class="btn tiny primary" data-act="install">更新到 v${escapeHtml(row.version)}</button>
+          <button type="button" class="btn tiny ghost" data-act="detail">管理</button>`;
+      } else if (row.status === "ready") {
+        action = `<button type="button" class="btn tiny" data-act="detail">管理</button>
+          <button type="button" class="btn tiny ghost" data-act="remove">卸载</button>`;
+      } else {
+        action = `<button type="button" class="btn tiny primary" data-act="detail">去授权</button>
+          <button type="button" class="btn tiny ghost" data-act="remove">卸载</button>`;
+      }
+      const meta = [
+        row.kind,
+        row.actions?.length ? `动作 ${row.actions.length} 个` : "",
+        row.accountLabel ? `账号 ${row.accountLabel}` : "",
+        row.orphan ? "清单已下架" : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      return `<div class="cap-store-row conn-row" data-id="${escapeHtml(row.id)}">
+        <div class="cap-store-main">
+          <div class="cap-store-title">${escapeHtml(row.name)}<em>v${escapeHtml(row.version)}</em>${connBadge(row.status)}</div>
+          <p class="cap-store-sum">${escapeHtml(row.summary || "（没写简介）")}</p>
+          <p class="conn-meta">${escapeHtml(meta)}</p>
+        </div>
+        <div class="cap-store-actions">${action}</div>
+      </div>`;
+    })
+    .join("");
+}
+
+async function openConnDetail(id) {
+  const row = connState.rows.find((r) => r.id === id);
+  if (!row) return;
+  connState.detail = id;
+  const box = $("#connList");
+  box.innerHTML = `<div class="empty"><span>正在读取「${escapeHtml(row.name)}」…</span></div>`;
+  let audit = [];
+  try {
+    audit = (await api(`/ai/connectors/audit?id=${encodeURIComponent(id)}&limit=20`)).rows || [];
+  } catch (_) {
+    audit = [];
+  }
+  const fields = row.authFields || [];
+  const account =
+    row.status === "ready"
+      ? `<p class="conn-kv"><span>状态</span><b>已就绪</b></p>`
+      : row.authType === "none"
+        ? `<p class="conn-kv"><span>凭证</span><b>不需要</b></p>`
+        : fieldForm(row, fields);
+  const actions = (row.actionRows || [])
+    .map(
+      (a) => `<div class="conn-act-row">
+        <span class="conn-act-id">${escapeHtml(a.id)}</span>
+        <span class="conn-act-title">${escapeHtml(a.title || "")}</span>
+        <em>${a.readonly ? "只读" : "写"}</em>
+        <button type="button" class="tiny-btn" data-act="try" data-action="${escapeHtml(a.id)}">试跑</button>
+      </div>`,
+    )
+    .join("");
+  const logs = audit.length
+    ? audit
+        .slice()
+        .reverse()
+        .map(
+          (r) =>
+            `<div class="conn-log-row"><span>${escapeHtml(r.ts || "")}</span><span>${escapeHtml(r.action || "")}</span><em class="${r.code ? "bad" : "ok"}">${escapeHtml(r.code || "ok")}</em><span>${Number(r.ms || 0)}ms</span></div>`,
+        )
+        .join("")
+    : `<p class="conn-kv"><span>最近</span><b>还没有调用</b></p>`;
+
+  box.innerHTML = `<div class="conn-detail">
+    <button type="button" class="tiny-btn" data-act="back">← 返回列表</button>
+    <h3>${escapeHtml(row.name)} <em>v${escapeHtml(row.installedVersion || row.version)}</em> ${connBadge(row.status)}</h3>
+    <p class="note muted">${escapeHtml(row.summary || "")}</p>
+    <section>
+      <h4>概览</h4>
+      <p class="conn-kv"><span>类型</span><b>${escapeHtml(row.kind)}</b></p>
+      <p class="conn-kv"><span>授权方式</span><b>${escapeHtml(row.authType)}</b></p>
+      <p class="conn-kv"><span>包指纹</span><b>${escapeHtml((row.packageKey || "").slice(0, 20) || "未安装")}</b></p>
+    </section>
+    <section>
+      <h4>账号</h4>
+      ${account}
+    </section>
+    <section>
+      <h4>动作</h4>
+      ${actions || `<p class="conn-kv"><span>动作</span><b>没有声明</b></p>`}
+    </section>
+    <section>
+      <h4>调用记录</h4>
+      ${logs}
+    </section>
+  </div>`;
+}
+
+function fieldForm(row, fields) {
+  if (!fields.length) {
+    return `<p class="conn-kv"><span>授权方式</span><b>${escapeHtml(row.authType)}</b></p>
+      <p class="note muted">这种授权要在客户端里完成，点下面按钮表示已完成。</p>
+      <button type="button" class="btn tiny primary" data-act="auth-ready">已授权</button>`;
+  }
+  const inputs = fields
+    .map(
+      (f) => `<label class="conn-field"><span>${escapeHtml(f.label || f.key)}</span>
+      <input type="password" data-field="${escapeHtml(f.key)}" autocomplete="off" placeholder="只存进本机凭证库" /></label>`,
+    )
+    .join("");
+  return `${inputs}
+    <div class="conn-field-actions">
+      <button type="button" class="btn tiny primary" data-act="auth-save">保存并连接</button>
+    </div>`;
+}
+
+async function connAction(id, act, extra = {}) {
+  if (connState.busy) return;
+  const row = connState.rows.find((r) => r.id === id);
+  if (!row) return;
+  const note = $("#connNote");
+  connState.busy = id;
+  try {
+    if (act === "install") {
+      note.textContent = `正在安装「${row.name}」…`;
+      await post("/ai/connectors/install", { id });
+      await loadConns();
+      note.textContent = `「${row.name}」已装好`;
+      toast(`已装好「${row.name}」`);
+    } else if (act === "remove") {
+      await post("/ai/connectors/remove", { id });
+      await loadConns();
+      toast(`已卸载「${row.name}」`);
+    } else if (act === "auth-save") {
+      await post("/ai/connectors/auth", { id, fields: extra.fields || {} });
+      await loadConns();
+      toast(`「${row.name}」已连接`);
+    } else if (act === "auth-ready") {
+      await post("/ai/connectors/auth", { id, ready: true });
+      await loadConns();
+      toast(`「${row.name}」标记为已授权`);
+    } else if (act === "try") {
+      note.textContent = `正在试跑「${row.name}」的 ${extra.action}…`;
+      const res = await post("/ai/connectors/call", { id, action: extra.action, args: {} });
+      const ok = res.ok !== false;
+      const code = ok ? "ok" : res.error?.code || "UPSTREAM";
+      const detail = ok
+        ? String(res.data?.stdout || res.data?.text || JSON.stringify(res.data || {})).slice(0, 200)
+        : String(res.error?.message || "");
+      toast(`${row.name} · ${extra.action} → ${code}${detail ? "：" + detail : ""}`);
+      note.textContent = `${row.name} · ${extra.action} → ${code}`;
+      await loadConns();
+      await openConnDetail(id);
+    }
+  } catch (err) {
+    note.textContent = `操作失败：${err.message}`;
+    toast(`操作失败：${err.message}`);
+  } finally {
+    connState.busy = "";
+  }
+}
+
+$("#capTabs").addEventListener("click", (e) => {
+  const btn = e.target.closest(".m-tab");
+  if (!btn) return;
+  setCapTab(btn.dataset.tab);
+});
+
+$("#connList").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-act]");
+  if (!btn) return;
+  const act = btn.dataset.act;
+  const row = btn.closest(".cap-store-row");
+  const id = row?.dataset.id || connState.detail;
+  if (!id) return;
+  if (act === "back") {
+    renderConns();
+    return;
+  }
+  if (act === "detail") {
+    await openConnDetail(id);
+    return;
+  }
+  if (act === "remove") {
+    const item = connState.rows.find((r) => r.id === id);
+    askConfirm(
+      {
+        title: "卸载连接器",
+        text: `确定卸载「<b>${escapeHtml(item?.name || id)}</b>」吗？`,
+        box: "装在本机的包和凭证都会被删掉，用到它的工位会立刻缺这一棒。",
+        okLabel: "卸载",
+      },
+      () => connAction(id, "remove"),
+    );
+    return;
+  }
+  if (act === "auth-save") {
+    const fields = {};
+    $$("#connList input[data-field]").forEach((el) => {
+      if (el.value.trim()) fields[el.dataset.field] = el.value.trim();
+    });
+    await connAction(id, "auth-save", { fields });
+    return;
+  }
+  if (act === "try") {
+    await connAction(id, "try", { action: btn.dataset.action });
+    return;
+  }
+  await connAction(id, act);
+});
 
 /* ---------------- Bot 编辑里的能力多选 ---------------- */
 

@@ -50,6 +50,8 @@ a = Analysis(
         (str(ROOT / "package.json"), "."),
         # 预设清单与预设包：远程清单读不到时靠这份兜底（小组商店不掉线）。
         (str(ROOT / "capabilities"), "capabilities"),
+        # 连接器清单：同上，远程读不到时用这份兜底，否则「连接」tab 永远是空的。
+        (str(ROOT / "connectors"), "connectors"),
     ],
     hiddenimports=HIDDEN,
     hookspath=[],
