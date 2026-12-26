@@ -4019,6 +4019,7 @@ const CONN_STATUS = {
   installed: ["待授权", "wait"],
   auth_pending: ["待授权", "wait"],
   ready: ["已连接", "on"],
+  cli_missing: ["缺程序", "warn"],
   expired: ["凭证过期", "warn"],
 };
 
@@ -4092,16 +4093,18 @@ function renderConns() {
       } else if (row.update) {
         action = `<button type="button" class="btn tiny primary" data-act="install">更新到 v${escapeHtml(row.version)}</button>
           <button type="button" class="btn tiny ghost" data-act="detail">管理</button>`;
-      } else if (row.status === "ready") {
+      } else if (row.status === "ready" || row.status === "cli_missing") {
         action = `<button type="button" class="btn tiny" data-act="detail">管理</button>
           <button type="button" class="btn tiny ghost" data-act="remove">卸载</button>`;
       } else {
         action = `<button type="button" class="btn tiny primary" data-act="detail">去授权</button>
           <button type="button" class="btn tiny ghost" data-act="remove">卸载</button>`;
       }
+      const runtime = row.runtime || {};
       const meta = [
         row.kind,
         row.actions?.length ? `动作 ${row.actions.length} 个` : "",
+        runtime.cmd ? `命令 ${runtime.cmd}${runtime.found ? "" : "（找不到）"}` : "",
         row.accountLabel ? `账号 ${row.accountLabel}` : "",
         row.orphan ? "清单已下架" : "",
       ]
@@ -4132,12 +4135,17 @@ async function openConnDetail(id) {
     audit = [];
   }
   const fields = row.authFields || [];
+  const runtime = row.runtime || {};
   const account =
-    row.status === "ready"
-      ? `<p class="conn-kv"><span>状态</span><b>已就绪</b></p>`
-      : row.authType === "none"
-        ? `<p class="conn-kv"><span>凭证</span><b>不需要</b></p>`
-        : fieldForm(row, fields);
+    row.status === "cli_missing"
+      ? `<p class="conn-kv"><span>状态</span><b>缺程序</b></p>
+        <p class="note warn-text">授权记录在，但本机找不到命令 <code>${escapeHtml(runtime.cmd || "")}</code>，所以还不能算连上。装上它之后这里会自动变「已就绪」；不想装就换方舟或百炼的 Key。</p>`
+      : row.status === "ready"
+        ? `<p class="conn-kv"><span>状态</span><b>已就绪</b></p>
+           ${row.authType === "apikey" ? `<p class="note muted">Key 存在本机，第一次真调时才会验证有效性；报 AUTH_EXPIRED 就是 Key 不对或过期。</p>` : ""}`
+        : row.authType === "none"
+          ? `<p class="conn-kv"><span>凭证</span><b>不需要</b></p>`
+          : fieldForm(row, fields);
   const actions = (row.actionRows || [])
     .map(
       (a) => `<div class="conn-act-row">
@@ -4167,6 +4175,7 @@ async function openConnDetail(id) {
       <h4>概览</h4>
       <p class="conn-kv"><span>类型</span><b>${escapeHtml(row.kind)}</b></p>
       <p class="conn-kv"><span>授权方式</span><b>${escapeHtml(row.authType)}</b></p>
+      ${runtime.cmd ? `<p class="conn-kv"><span>命令</span><b>${escapeHtml(runtime.cmd)} ${runtime.found ? "✓ 在" : "✗ 找不到"}</b></p>` : ""}
       <p class="conn-kv"><span>包指纹</span><b>${escapeHtml((row.packageKey || "").slice(0, 20) || "未安装")}</b></p>
     </section>
     <section>

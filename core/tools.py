@@ -412,7 +412,14 @@ def _do_conn(ns: argparse.Namespace) -> str:
         ready = [r for r in rows if r.get("status") == "ready"]
         out = []
         for row in rows:
-            mark = "就绪" if row.get("status") == "ready" else f"未就绪({row.get('status')})"
+            status = str(row.get("status") or "")
+            if status == "ready":
+                mark = "就绪"
+            elif status == "cli_missing":
+                cmd = str((row.get("runtime") or {}).get("cmd") or "")
+                mark = f"缺程序({cmd or '命令'} 不在本机)"
+            else:
+                mark = f"未就绪({status})"
             out.append(
                 _line(mark, str(row.get("id")), str(row.get("kind") or ""),
                       "动作：" + "/".join(row.get("actions") or []))

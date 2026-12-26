@@ -377,16 +377,43 @@ class ConnectorStore:
             "actions": [str((a or {}).get("id") or "") for a in (manifest.get("actions") or [])],
             "actionRows": manifest_actions,
             "packageKey": package_key,
+            "runtime": self._runtime(manifest),
             "orphan": orphan,
         }
 
     # ------------------------------------------------------------ 状态机
 
+    def _runtime(self, manifest: Mapping[str, Any]) -> dict[str, Any]:
+        """cli 型连接器到底能不能落地跑：命令在不在本机。
+
+        device_code 那种授权是主人自己点的「已授权」，系统没验过任何东西；
+        声明归声明，程序不在就是不在，状态里得说实话。
+        """
+        if str(manifest.get("kind") or "") != "cli":
+            return {}
+        entry = manifest.get("entry") or {}
+        cmd = str(entry.get("cmd") or "")
+        pkg = self.pkg_dir(_conn_id(str(manifest.get("id") or "")))
+        found = ""
+        if cmd and not entry.get("external") and pkg is not None:
+            inside = pkg / cmd
+            found = str(inside) if inside.is_file() else ""
+        if not found and cmd:
+            found = shutil.which(cmd) or ""
+        return {
+            "cmd": cmd,
+            "external": bool(entry.get("external")),
+            "path": found,
+            "found": bool(found),
+        }
+
     def status(self, cid: str) -> str:
-        """not_installed / installed / auth_pending / ready / expired。"""
+        """not_installed / cli_missing / installed / auth_pending / ready / expired。"""
         manifest = self.manifest(cid)
         if manifest is None:
             return "not_installed"
+        if not self._runtime(manifest).get("found", True):
+            return "cli_missing"
         auth = manifest.get("auth") or {}
         if str(auth.get("type") or "none") == "none":
             return "ready"
@@ -676,6 +703,12 @@ class ConnectorStore:
         status = self.status(handle)
         if status == "auth_pending" or status == "installed":
             return _fail("AUTH_NOT_READY", f"连接器「{handle}」还没授权")
+        if status == "cli_missing":
+            cmd = str((manifest.get("entry") or {}).get("cmd") or "")
+            return _fail(
+                "AUTH_NOT_READY",
+                f"本机找不到命令「{cmd}」：「{handle}」只是登记了授权，程序没装。装上它，或换方舟/百炼的 Key",
+            )
         if status == "expired":
             return _fail("AUTH_EXPIRED", f"连接器「{handle}」的凭证已过期")
         spec = None
@@ -718,6 +751,8 @@ class ConnectorStore:
         pkg = self.pkg_dir(cid)
         external = bool(entry.get("external"))
         if external:
+            if not shutil.which(cmd):
+                return _fail("AUTH_NOT_READY", f"本机找不到命令「{cmd}」：先装它再来调")
             argv0 = cmd
             cwd = str(pkg) if pkg else None
         else:

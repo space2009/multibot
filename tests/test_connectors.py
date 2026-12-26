@@ -174,6 +174,25 @@ store2._save(state)
 check("过期能识别", store2.status("jimeng") == "expired", store2.status("jimeng"))
 check("过期调用 → AUTH_EXPIRED", store2.call("jimeng", "ping").get("error", {}).get("code") == "AUTH_EXPIRED", "")
 
+# ---------- 二·五、声明授权但程序没装：状态得说实话 ----------
+# 真机踩过：点了「已授权」，界面就报「已连接 · 已就绪」，可本机根本没有那个命令。
+store2b = make_store(base / "second-b")
+ghost = inline_cli("ghost", auth_type="device_code")
+ghost["manifest"]["entry"] = {"cmd": "definitely-not-installed-cmd", "external": True}
+serve(store2b, [ghost])
+store2b.install("ghost")
+store2b.auth_mark_ready("ghost")
+check("授权记录在但程序不在 → cli_missing", store2b.status("ghost") == "cli_missing", store2b.status("ghost"))
+call = store2b.call("ghost", "ping")
+check("不装程序就调 → AUTH_NOT_READY", call.get("error", {}).get("code") == "AUTH_NOT_READY", str(call))
+check("错误里点名缺哪个命令", "definitely-not-installed-cmd" in str(call.get("error", {}).get("message")), str(call))
+entry = [r for r in store2b._read_catalog()[0] if r["id"] == "ghost"][0]
+public = store2b._public(entry, store2b._state()["installed"].get("ghost"))
+check("清单里带 runtime，界面才知道缺哪个命令",
+      public.get("runtime", {}).get("cmd") == "definitely-not-installed-cmd"
+      and public.get("runtime", {}).get("found") is False, str(public.get("runtime")))
+
+
 # ---------- 三、包型连接器：sha256 与「包内只许三样」 ----------
 store3 = make_store(base / "third")
 good = build_zip(base / "third")

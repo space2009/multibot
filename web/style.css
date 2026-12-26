@@ -1529,6 +1529,8 @@ select {
 .conn-kv { display: flex; gap: 8px; margin: 3px 0; font-size: 12.5px; color: var(--ink-2); }
 .conn-kv span { flex: 0 0 66px; color: var(--ink-3); }
 .conn-kv b { font-weight: 500; color: var(--ink); word-break: break-all; }
+.conn-detail .warn-text { margin: 6px 0 0; font-size: 12.5px; line-height: 1.55; color: var(--warn, #d08000); }
+.conn-detail .warn-text code { font-family: ui-monospace, monospace; font-size: 12px; }
 .conn-field { display: block; width: 100%; margin-bottom: 8px; }
 .conn-field > span { display: block; margin-bottom: 5px; font-size: 12.5px; color: var(--ink-2); }
 .conn-field-actions { display: flex; gap: 8px; }
