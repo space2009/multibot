@@ -44,6 +44,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from core.remote import read_text as _read_remote
+
 DEFAULT_CATALOG = "https://raw.githubusercontent.com/space2009/multibot/main/connectors/catalog.json"
 
 # 归一错误码：只有这六个，编导按码降级，不看引擎品牌。
@@ -284,8 +286,7 @@ class ConnectorStore:
         for source in self._catalog_sources():
             try:
                 if source.startswith(("http://", "https://")):
-                    with urllib.request.urlopen(source, timeout=20) as resp:  # noqa: S310 - 官方源
-                        raw = resp.read().decode("utf-8")
+                    raw = _read_remote(source, timeout=20)
                 else:
                     raw = Path(source).read_text(encoding="utf-8")
                 data = json.loads(raw)

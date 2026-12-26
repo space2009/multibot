@@ -32,6 +32,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from core.remote import read_text as _read_remote
+
 # 官方商店源：唯一来源，用户不能改。
 DEFAULT_CATALOG = "https://raw.githubusercontent.com/space2009/multibot/main/capabilities/catalog.json"
 
@@ -203,8 +205,7 @@ class CapabilityStore:
     def _read_catalog(self) -> tuple[list[dict[str, Any]], str]:
         """拉官方清单；读不到就回空表 + 原因，本地已装的照旧列出。"""
         try:
-            with urllib.request.urlopen(DEFAULT_CATALOG, timeout=20) as resp:  # noqa: S310 - 官方源
-                raw = resp.read().decode("utf-8")
+            raw = _read_remote(DEFAULT_CATALOG, timeout=20)
         except (OSError, ValueError) as exc:
             return [], f"清单读取失败：{exc}"
         try:

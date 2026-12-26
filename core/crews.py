@@ -35,6 +35,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from core.remote import read_text as _read_remote
+
 logger = logging.getLogger(__name__)
 
 # 远程清单：和能力商店同一个仓库，同一个发布习惯。
@@ -220,8 +222,7 @@ class CrewStore:
         """远程优先，本地兜底。返回 (清单, 来源说明)。"""
         raw, error = "", ""
         try:
-            with urllib.request.urlopen(self.catalog_url, timeout=8) as resp:  # noqa: S310 - 发布源
-                raw = resp.read().decode("utf-8")
+            raw = _read_remote(self.catalog_url, timeout=8)
         except Exception as exc:  # noqa: BLE001 - 断网 / DNS / 证书，全都退本地
             error = f"远程清单读不到（{exc}），用本地那份"
 
