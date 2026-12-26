@@ -5,6 +5,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      silent:
+        description: '紧急版本：客户端静默下载、下次启动自动安装'
+        type: boolean
+        default: false
 
 jobs:
   windows:
@@ -33,6 +38,7 @@ jobs:
         run: python -m PyInstaller packaging/backend.spec --noconfirm --clean
 
       - name: 打安装包并发 Release
+        id: tauri
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -47,3 +53,20 @@ jobs:
           releaseDraft: false
           prerelease: false
           args: --bundles nsis
+
+      # 紧急版本：往 latest.json 顶层加一行 "silent": true，客户端读到就静默下好、下次启动装。
+      # latest.json 由 tauri-action 生成后上传，所以这里下载回来改一行再覆盖。
+      - name: 标记紧急版本
+        if: ${{ inputs.silent == true }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "v${{ steps.tauri.outputs.appVersion }}"
+          $file = Join-Path $env:RUNNER_TEMP 'latest.json'
+          gh release download $tag --pattern latest.json --dir $env:RUNNER_TEMP --clobber
+          $json = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
+          $json | Add-Member -NotePropertyName silent -NotePropertyValue $true -Force
+          $json | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $file -Encoding utf8NoBOM
+          gh release upload $tag $file --clobber

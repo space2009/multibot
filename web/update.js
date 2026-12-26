@@ -1,4 +1,5 @@
-// 桌面版的「检查更新」入口：启动时静默查一次，之后定时再查；查到新版只提示，不自动下载。
+// 桌面版的「检查更新」入口：启动时静默查一次，之后定时再查；普通版本只提示，
+// 清单里带 silent 的紧急版本会静默下好放到 updates/，下次启动由外壳装掉。
 // 在普通浏览器里打开页面时 window.__TAURI__ 不存在，这个文件什么都不做。
 (function () {
   const tauri = window.__TAURI__;
@@ -26,10 +27,23 @@
     btn.textContent = s;
   }
 
+  function stagedVersion() {
+    return localStorage.getItem('update.staged') || '';
+  }
+
   /* 空闲态：有 pending 就一直显示新版本号，别被一次失败或收尾刷回「检查更新」 */
   function setIdle() {
     btn.classList.toggle('has-update', Boolean(pending));
-    setText(pending ? '新版本 ' + pending.version : IDLE_TEXT);
+    if (!pending) {
+      setText(IDLE_TEXT);
+      return;
+    }
+    // 已经下好的，直接说下次启动会装，不让用户再点一次下载
+    setText(
+      stagedVersion() === pending.version
+        ? '待装 ' + pending.version
+        : '新版本 ' + pending.version
+    );
   }
 
   function reset() {
@@ -42,6 +56,8 @@
     pending = info;
     btn.hidden = false;
     setIdle();
+    // 紧急版本不在这弹：下载完由 stage() 统一说一句，免得同一版本连弹两次
+    if (info.silent) return;
     // 同一个版本只提醒一次：不然每 6 小时弹一遍，成了骚扰
     const notified = localStorage.getItem('update.notified') || '';
     if (notified !== info.version) {
@@ -49,6 +65,29 @@
       if (typeof toast === 'function') {
         toast('发现新版本 ' + info.version + '，点左下角更新');
       }
+    }
+  }
+
+  /* 紧急版本（清单里带 silent）：静默下好放着，下次启动由外壳在开窗口前装掉。
+     这里不弹任何确认框；失败就当没这回事，下次定时检查会再试。 */
+  async function stage(info) {
+    if (busy || stagedVersion() === info.version) return;
+    busy = true;
+    btn.disabled = true;
+    setText('下载 ' + info.version + '…');
+    try {
+      await invoke('download_update');
+      localStorage.setItem('update.staged', info.version);
+      localStorage.setItem('update.notified', info.version);
+      if (typeof toast === 'function') {
+        toast('已下载 v' + info.version + '，下次启动自动安装');
+      }
+    } catch (err) {
+      if (typeof toast === 'function') toast('紧急版本下载失败，下次检查再试');
+    } finally {
+      busy = false;
+      btn.disabled = false;
+      setIdle();
     }
   }
 
@@ -78,7 +117,9 @@
   async function silentCheck() {
     if (busy) return;
     try {
-      await check();
+      const info = await check();
+      // 带 silent 标记的是紧急版本：查到就直接下，不弹框、不在运行期装
+      if (info && info.silent) await stage(info);
     } catch {
       /* 下次定时再试 */
     }
@@ -118,19 +159,24 @@
       }
 
       const notes = (info.notes || '').trim() || '（这个版本没有写更新说明）';
-      const go = window.confirm(
-        '发现新版本 ' + info.version + '\n\n' + notes + '\n\n现在下载？'
-      );
-      if (!go) {
-        reset();
-        return;
+      // 静默更新已经下好的，直接问装不问下载
+      if (stagedVersion() !== info.version) {
+        const go = window.confirm(
+          '发现新版本 ' + info.version + '\n\n' + notes + '\n\n现在下载？'
+        );
+        if (!go) {
+          reset();
+          return;
+        }
+        setText('准备下载…');
+        await invoke('download_update');
+        localStorage.setItem('update.staged', info.version);
       }
 
-      setText('准备下载…');
-      await invoke('download_update');
-
       const install = window.confirm(
-        '更新包已下载完成。\n\n现在安装？应用会自动关闭，装完自动打开新版本。\n（你的 Bot、对话和任务数据都在用户数据目录里，不会被覆盖）'
+        info.silent
+          ? '紧急版本 ' + info.version + ' 已下载完成。\n\n现在安装？应用会自动关闭，装完自动打开新版本。\n（不现在装也行，下次启动会自动安装）\n（你的 Bot、对话和任务数据都在用户数据目录里，不会被覆盖）'
+          : '更新包已下载完成。\n\n现在安装？应用会自动关闭，装完自动打开新版本。\n（你的 Bot、对话和任务数据都在用户数据目录里，不会被覆盖）'
       );
       if (!install) {
         setText('已下载，待安装');

@@ -11,6 +11,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::io::Write;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -31,11 +32,11 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 后端进程句柄。退出和更新前都要拿到它。
 struct Backend(Mutex<Option<Child>>);
 
-/// 更新的两段式状态：check 拿到 Update，download 拿到安装包字节，install 才真正装。
+/// 更新的状态：check 拿到 Update，download 把安装包和这次清单落到 updates/，install 才真正装。
+/// 字节不留在内存里——静默更新要跨进程：这轮下好，下次启动再装。
 #[derive(Default)]
 struct Pending {
     update: Mutex<Option<Update>>,
-    bytes: Mutex<Option<Vec<u8>>>,
 }
 
 #[derive(Serialize)]
@@ -43,6 +44,8 @@ struct UpdateInfo {
     version: String,
     notes: String,
     date: Option<String>,
+    /// 清单里带 silent 的版本是紧急版本，客户端下好等下次启动自动装
+    silent: bool,
 }
 
 #[derive(Serialize)]
@@ -56,6 +59,100 @@ fn app_data_dir(app: &AppHandle) -> PathBuf {
     app.path()
         .app_data_dir()
         .unwrap_or_else(|_| PathBuf::from(".").join("MultiBot"))
+}
+
+/// 暂存的更新包：setup.exe + 这次的清单原文（latest.json）。
+/// 两样都齐了才认，缺一样就当没下过。
+fn staged_paths(app: &AppHandle) -> (PathBuf, PathBuf) {
+    let dir = app_data_dir(app).join("updates");
+    (dir.join("setup.exe"), dir.join("latest.json"))
+}
+
+fn clear_staged(app: &AppHandle) {
+    let (exe, json) = staged_paths(app);
+    let _ = std::fs::remove_file(exe);
+    let _ = std::fs::remove_file(json);
+    let _ = std::fs::remove_file(app_data_dir(app).join("updates").join("tries"));
+}
+
+fn log_update(app: &AppHandle, msg: &str) {
+    let path = app_data_dir(app).join("updates.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// check 和启动前安装共用：环境变量可以临时把更新源指到别处（本地联调、换仓库）
+fn build_updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
+    let mut builder = app.updater_builder();
+    if let Ok(raw) = std::env::var("MULTIBOT_UPDATE_ENDPOINT") {
+        if let Ok(url) = raw.parse() {
+            builder = builder
+                .endpoints(vec![url])
+                .map_err(|e| format!("更新地址不合法：{e}"))?;
+        }
+    }
+    builder.build().map_err(|e| format!("更新器没起来：{e}"))
+}
+
+/// 启动最前面：上一轮静默下载好的紧急版本，趁起后端、开窗口之前装掉。
+/// 装成功的话 install() 会直接退出进程，由安装器拉起新版，再走一遍正常启动。
+fn apply_staged_update(app: &AppHandle) {
+    let (exe_path, json_path) = staged_paths(app);
+    if !exe_path.is_file() || !json_path.is_file() {
+        return;
+    }
+    // 端口已经有人监听：上次的后端没退干净，这时换文件会失败，留着下次装
+    if port_open() {
+        return;
+    }
+
+    // 安装器是异步起来的，装没装成这一刻看不出来。装不上就一直重来会变成每次开机撞一遍，
+    // 所以记次数，连试两次不成就丢掉，当普通版本让用户手动更。
+    let tries_path = app_data_dir(app).join("updates").join("tries");
+    let tries: u32 = std::fs::read_to_string(&tries_path)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    if tries >= 2 {
+        log_update(app, "启动前安装连续两次没成功，丢弃暂存包");
+        clear_staged(app);
+        return;
+    }
+    let _ = std::fs::write(&tries_path, (tries + 1).to_string());
+
+    let run = || -> Result<(), String> {
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&json_path).map_err(|e| format!("读清单失败：{e}"))?)
+                .map_err(|e| format!("清单解析失败：{e}"))?;
+        let bytes = std::fs::read(&exe_path).map_err(|e| format!("读安装包失败：{e}"))?;
+        let updater = build_updater(app)?;
+        // 离线恢复这次更新：签名和版本由 install() 内部校验，不联网重查
+        match updater
+            .restore_update(raw)
+            .map_err(|e| format!("清单恢复失败：{e}"))?
+        {
+            Some(update) => {
+                update.install(&bytes).map_err(|e| format!("安装失败：{e}"))?;
+                Ok(())
+            }
+            // 已经装过了，或者服务器撤了这个版本：包没用了
+            None => Ok(()),
+        }
+    };
+
+    match run() {
+        Ok(()) => clear_staged(app),
+        Err(e) => {
+            // 校验不过就删包，静默继续正常启动，不反复重试
+            log_update(app, &format!("启动前安装失败，已丢弃暂存包：{e}"));
+            clear_staged(app);
+        }
+    }
 }
 
 fn port_open() -> bool {
@@ -161,16 +258,7 @@ fn app_info(app: AppHandle) -> AppInfo {
 
 #[tauri::command]
 async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
-    let mut builder = app.updater_builder();
-    // 想临时指向别的更新源（本地联调、换仓库）时，设 MULTIBOT_UPDATE_ENDPOINT 即可，不用重编译
-    if let Ok(raw) = std::env::var("MULTIBOT_UPDATE_ENDPOINT") {
-        if let Ok(url) = raw.parse() {
-            builder = builder
-                .endpoints(vec![url])
-                .map_err(|e| format!("更新地址不合法：{e}"))?;
-        }
-    }
-    let updater = builder.build().map_err(|e| format!("更新器没起来：{e}"))?;
+    let updater = build_updater(&app)?;
     let found = updater
         .check()
         .await
@@ -182,8 +270,13 @@ async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
                 version: update.version.clone(),
                 notes: update.body.clone().unwrap_or_default(),
                 date: update.date.map(|d| d.to_string()),
+                // 清单里的自定义字段 updater 不处理，但原样留在 raw_json 里
+                silent: update
+                    .raw_json
+                    .get("silent")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
             };
-            *pending.bytes.lock().unwrap() = None;
             *pending.update.lock().unwrap() = Some(update);
             Ok(Some(info))
         }
@@ -191,11 +284,11 @@ async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
     }
 }
 
-/// 只下载不安装。下载完把字节留在内存里等用户确认。
+/// 只下载不安装：安装包和这次清单原文都落到 updates/，等下次启动或用户点了再装。
 #[tauri::command]
 async fn download_update(app: AppHandle) -> Result<(), String> {
-    let pending = app.state::<Pending>();
-    let update = pending
+    let update = app
+        .state::<Pending>()
         .update
         .lock()
         .unwrap()
@@ -218,25 +311,38 @@ async fn download_update(app: AppHandle) -> Result<(), String> {
         .await
         .map_err(|e| format!("下载失败：{e}"))?;
 
-    *pending.bytes.lock().unwrap() = Some(bytes);
+    let (exe_path, json_path) = staged_paths(&app);
+    let dir = exe_path.parent().ok_or("更新目录不对")?.to_path_buf();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建更新目录失败：{e}"))?;
+    let raw = serde_json::to_vec(&update.raw_json).map_err(|e| format!("清单序列化失败：{e}"))?;
+
+    // 先写临时文件再改名：半截文件不会被下次启动当成完整包
+    let tmp_exe = exe_path.with_extension("part");
+    let tmp_json = json_path.with_extension("part");
+    std::fs::write(&tmp_exe, &bytes).map_err(|e| format!("写安装包失败：{e}"))?;
+    std::fs::write(&tmp_json, &raw).map_err(|e| format!("写清单失败：{e}"))?;
+    std::fs::rename(&tmp_exe, &exe_path).map_err(|e| format!("落盘安装包失败：{e}"))?;
+    std::fs::rename(&tmp_json, &json_path).map_err(|e| format!("落盘清单失败：{e}"))?;
     Ok(())
 }
 
+/// 装已经落在 updates/ 的那个包。手动点更新和启动前安装走的是同一份数据。
 #[tauri::command]
 async fn install_update(app: AppHandle) -> Result<(), String> {
-    let pending = app.state::<Pending>();
-    let update = pending
-        .update
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or("没有待安装的更新")?;
-    let bytes = pending.bytes.lock().unwrap().take().ok_or("安装包还没下载")?;
+    let (exe_path, json_path) = staged_paths(&app);
+    let bytes = std::fs::read(&exe_path).map_err(|_| "安装包还没下载".to_string())?;
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&json_path).map_err(|_| "缺少这次更新的清单".to_string())?)
+            .map_err(|e| format!("清单解析失败：{e}"))?;
+    let update = build_updater(&app)?
+        .restore_update(raw)
+        .map_err(|e| format!("清单恢复失败：{e}"))?
+        .ok_or("这个版本已经不需要更新了")?;
 
     // 先收后端：Windows 安装器在应用退出前就开始替换文件，晚一步就装不上
     kill_backend(&app);
 
-    update.install(bytes).map_err(|e| format!("安装失败：{e}"))?;
+    update.install(&bytes).map_err(|e| format!("安装失败：{e}"))?;
     // Windows 上走到这里应用已被安装器接管并退出；非 Windows 才需要手动重启
     #[cfg(not(windows))]
     app.restart();
@@ -269,6 +375,9 @@ fn main() {
         ])
         .setup(|app| {
             let handle = app.handle().clone();
+
+            // 上一轮静默下载的紧急版本，赶在起后端、开窗口之前装掉；装成功这里就退出了
+            apply_staged_update(&handle);
 
             // 端口已经有人监听：可能是上次没退干净的实例，直接复用，别再起一个
             if !port_open() {
