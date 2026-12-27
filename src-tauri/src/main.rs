@@ -19,8 +19,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem};
 use tauri::path::BaseDirectory;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 const BACKEND_PORT: u16 = 8790;
@@ -351,18 +355,171 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+// ---------- 未读：托盘、任务栏、通知中心 ----------
+//
+// 真源是后端写的那本 state/notify.json（core/notify.py）。壳自己也读一遍，不全听前端的：
+// 窗口一藏起来，webview 的定时器就被浏览器节流，"有消息了"这件事不能指望它来报。
+
+const NOTIFY_POLL: Duration = Duration::from_secs(5);
+/// 跟界面里的 --danger 同一个色：红点看着是一套。
+const UNREAD_RGB: [u8; 3] = [0xA8, 0x54, 0x48];
+
+/// 一个实心圆当图标。托盘只有 16px、任务栏叠加图标也是十几像素，
+/// 现场画比多打两张 png 省事（省一份资源，也省一个解码依赖）。
+fn dot_image(size: u32, rgb: [u8; 3]) -> Image<'static> {
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let center = size as f32 / 2.0;
+    let radius = center - 0.75;
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 + 0.5 - center;
+            let dy = y as f32 + 0.5 - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            // 边缘留 1px 渐变：硬边在 16px 上看着像马赛克
+            let alpha = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            let i = ((y * size + x) * 4) as usize;
+            rgba[i] = rgb[0];
+            rgba[i + 1] = rgb[1];
+            rgba[i + 2] = rgb[2];
+            rgba[i + 3] = (alpha * 255.0) as u8;
+        }
+    }
+    Image::new_owned(rgba, size, size)
+}
+
+/// 读那本账。读不到（后端还在起 / 刚重启 / 还没人说过话）就当 0。
+fn notify_items(app: &AppHandle) -> Vec<serde_json::Value> {
+    let path = app_data_dir(app).join("state").join("notify.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    json.get("items")
+        .and_then(|value| value.as_object())
+        .map(|items| items.values().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn unread_total(app: &AppHandle) -> i64 {
+    notify_items(app)
+        .iter()
+        .map(|row| row.get("count").and_then(|c| c.as_i64()).unwrap_or(0))
+        .sum()
+}
+
+/// 最新那条的正文：通知卡片上得有一句看得懂的话，不能只报个数字。
+fn newest_preview(app: &AppHandle) -> String {
+    let mut items = notify_items(app);
+    items.sort_by(|a, b| {
+        let at = |v: &serde_json::Value| v.get("at").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        at(b).partial_cmp(&at(a)).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let Some(head) = items.first() else {
+        return String::new();
+    };
+    let text = |key: &str| {
+        head.get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let preview = text("preview");
+    if text("kind") == "group" {
+        // 群里的预览本来就带发言人，不再套一层组名
+        preview
+    } else if preview.is_empty() {
+        text("name")
+    } else {
+        format!("{}：{}", text("name"), preview)
+    }
+}
+
+#[cfg(windows)]
+fn paint_taskbar_badge(app: &AppHandle, total: i64) {
+    if let Some(window) = app.get_webview_window("main") {
+        // Windows 上 set_badge_count 不可用，任务栏只有「叠加图标」这一条路
+        let icon = (total > 0).then(|| dot_image(16, UNREAD_RGB));
+        let _ = window.set_overlay_icon(icon);
+    }
+}
+
+#[cfg(not(windows))]
+fn paint_taskbar_badge(_app: &AppHandle, _total: i64) {}
+
+fn apply_unread(app: &AppHandle, total: i64) {
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some(if total > 0 {
+            format!("多 Bot 协作 · {total} 条未读")
+        } else {
+            "多 Bot 协作".to_string()
+        }));
+        // 有未读就把托盘图标换成红点：托盘是常驻的，它得能一眼看出有没有事
+        let icon = if total > 0 {
+            Some(dot_image(16, UNREAD_RGB))
+        } else {
+            app.default_window_icon().cloned()
+        };
+        if let Some(icon) = icon {
+            let _ = tray.set_icon(Some(icon));
+        }
+    }
+    paint_taskbar_badge(app, total);
+}
+
+/// 前端那一拍比壳快（它知道你是不是正看着某个会话），到了就先改，别等壳的 5 秒。
+#[tauri::command]
+fn set_unread(app: AppHandle, total: i64) {
+    apply_unread(&app, total);
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// 有新东西且人不在这个程序里，才推系统通知。人就在跟前就别再弹一个。
+fn notify_new(app: &AppHandle, total: i64) {
+    if total <= 0 {
+        return;
+    }
+    let in_face = app
+        .get_webview_window("main")
+        .map(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false))
+        .unwrap_or(false);
+    if in_face {
+        return;
+    }
+    let preview = newest_preview(app);
+    let body = if preview.is_empty() {
+        format!("{total} 条新消息")
+    } else {
+        preview
+    };
+    // 权限被系统收回时这里会失败：红点还在，不打断人，也不反复弹错误。
+    let _ = app
+        .notification()
+        .builder()
+        .title("多 Bot 协作")
+        .body(body)
+        .show();
+}
+
 fn main() {
     let mut builder = tauri::Builder::default();
 
     // 第二个实例直接激活已有窗口，不再起一套后端（端口会撞）
     builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.show();
-            let _ = w.set_focus();
-        }
+        // 走同一个还原路径：窗口可能是被藏到托盘里的，光 show() 不会从最小化回来
+        show_main(app);
     }));
 
     builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder = builder.plugin(tauri_plugin_notification::init());
 
     let app = builder
         .manage(Backend(Mutex::new(None)))
@@ -371,10 +528,62 @@ fn main() {
             app_info,
             check_update,
             download_update,
-            install_update
+            install_update,
+            set_unread
         ])
         .setup(|app| {
             let handle = app.handle().clone();
+
+            // 托盘常驻：关窗口只是藏起来，后端和 Bot 照跑；真要退在菜单里退。
+            let show_i = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&show_i, &quit_i])?;
+            TrayIconBuilder::with_id("main")
+                .icon(app.default_window_icon().cloned().ok_or("缺少应用图标")?)
+                .tooltip("多 Bot 协作")
+                .menu(&tray_menu)
+                // 左键直接还原窗口，右键才出菜单
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => show_main(app),
+                    "quit" => {
+                        kill_backend(app);
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+
+            // 未读：壳自己按 5 秒读一遍后端那本账，涨了才推通知，落了就把托盘/任务栏对齐。
+            let watch = handle.clone();
+            std::thread::spawn(move || {
+                // 第一拍只对齐、不弹：上次没点开的几条不该在开机时再响一遍
+                let mut last = unread_total(&watch);
+                apply_unread(&watch, last);
+                loop {
+                    std::thread::sleep(NOTIFY_POLL);
+                    let total = unread_total(&watch);
+                    if total == last {
+                        continue;
+                    }
+                    let grew = total > last;
+                    last = total;
+                    apply_unread(&watch, total);
+                    if grew {
+                        notify_new(&watch, total);
+                    }
+                }
+            });
 
             // 上一轮静默下载的紧急版本，赶在起后端、开窗口之前装掉；装成功这里就退出了
             apply_staged_update(&handle);
@@ -390,7 +599,7 @@ fn main() {
                 let ready = wait_port(READY_TIMEOUT);
                 let _ = handle.emit("backend-ready", ready);
                 let url = format!("http://127.0.0.1:{BACKEND_PORT}/");
-                let _ = WebviewWindowBuilder::new(
+                let built = WebviewWindowBuilder::new(
                     &handle,
                     "main",
                     WebviewUrl::External(url.parse().expect("后端地址不合法")),
@@ -400,6 +609,16 @@ fn main() {
                 .min_inner_size(900.0, 620.0)
                 .center()
                 .build();
+                if let Ok(window) = built {
+                    // 点 X 不退出：托盘还在，未读还能接着报。退出走托盘菜单。
+                    let closer = window.clone();
+                    window.on_window_event(move |event| {
+                        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                            api.prevent_close();
+                            let _ = closer.hide();
+                        }
+                    });
+                }
                 if !ready {
                     // 后端起不来时给个能看懂的页面，别留一片白
                     if let Some(w) = handle.get_webview_window("main") {

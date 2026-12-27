@@ -250,6 +250,8 @@ class GroupChatService:
         self._running: dict[str, set[str]] = {}
         # 主人点了中断：这一轮剩下的成员不再叫，也不报"没有给出内容"。
         self._stopped: dict[str, bool] = {}
+        # 人这一侧的未读台账（``core/notify.py``）：群里有人说完了记一条。
+        self.notify: Any = None
 
     # ---------- 查询 ----------
 
@@ -443,6 +445,17 @@ class GroupChatService:
                     "ok": True,
                 },
             )
+            if self.notify is not None:
+                # 给人记一条：预览带上是谁说的，通知卡片上才看得懂。
+                try:
+                    self.notify.bump(
+                        "group",
+                        gid,
+                        name=str(group.get("name") or ""),
+                        preview=f"{name}：{final}",
+                    )
+                except Exception:  # noqa: BLE001 - 记账失败不影响这一轮群聊
+                    logger.warning("记群未读失败 group=%s", gid, exc_info=True)
             yield {
                 "type": "done",
                 "botId": bot_id,

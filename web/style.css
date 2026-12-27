@@ -201,20 +201,45 @@ body::after {
 [data-theme="dark"] .side-scroll::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .15); background-clip: content-box; }
 
 .side-label {
-  display: flex; align-items: center; justify-content: space-between;
+  display: flex; align-items: center; justify-content: space-between; gap: 2px;
   padding: 10px 8px 7px;
   font-size: 12px; font-weight: 600; color: var(--ink-3);
   letter-spacing: .9px; text-transform: uppercase;
+  user-select: none;
 }
-.side-label .cnt {
-  font-weight: 500; letter-spacing: 0; text-transform: none;
-  font-variant-numeric: tabular-nums;
+/* 标题那一行就是折叠开关；+ 在 .side-add 里，不算 */
+.side-label[data-fold] { cursor: pointer; }
+.side-name {
+  flex: 1; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+/* 标题行右侧：箭头贴 + 左边，跟小组行那个 ˅ 的位置同一套 */
+.side-caret {
+  width: 16px; height: 16px; flex: 0 0 16px;
+  border: 0; border-radius: 4px; background: transparent; color: var(--ink-3);
+  display: grid; place-items: center; padding: 0; cursor: pointer;
+  transition: transform var(--d-base) var(--e-io), background-color 160ms var(--e-io),
+    color 160ms var(--e-io);
+}
+.side-caret:hover { background: rgba(28, 26, 22, .06); color: var(--ink); }
+[data-theme="dark"] .side-caret:hover { background: rgba(255, 255, 255, .08); }
+/* 收起时箭头转 -90° */
+.side-label.folded .side-caret { transform: rotate(-90deg); }
 
 .bots { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; }
+/* 上面的 display:flex 会盖掉 [hidden] 的浏览器默认规则，得自己写一条 */
+.bots[hidden] { display: none; }
 
 /* 群聊那一行：标题右侧的计数 + 新建按钮 */
 .side-r { display: flex; align-items: center; gap: 4px; }
+/* 折叠后的聚合红点：收起时才知道里面有几条没看，位置在箭头左边、+ 再左边 */
+.side-unread {
+  min-width: 18px; height: 18px; padding: 0 5px;
+  border-radius: 9px; background: var(--danger); color: #fff;
+  font-size: 11px; font-weight: 600; line-height: 18px; text-align: center;
+  font-variant-numeric: tabular-nums; letter-spacing: 0;
+}
+.side-unread[hidden] { display: none; }
 .side-add {
   width: 20px; height: 20px; flex: 0 0 20px; border: 0; border-radius: 6px;
   background: transparent; color: var(--ink-3); cursor: pointer;

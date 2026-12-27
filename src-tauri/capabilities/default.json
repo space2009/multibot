@@ -11,6 +11,8 @@
     "allow-app-info",
     "allow-check-update",
     "allow-download-update",
-    "allow-install-update"
+    "allow-install-update",
+    "allow-set-unread",
+    "notification:default"
   ]
 }

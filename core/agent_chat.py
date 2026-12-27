@@ -831,6 +831,8 @@ class AgentChatService:
         self.inbox_provider: Callable[[str], str] | None = None
         # bot 之间的消息台账（``core/messages.py``）。@ 接力靠它留回信地址。
         self.messages: Any = None
+        # 人这一侧的未读台账（``core/notify.py``）。一轮收尾记一条，前端点进去才清。
+        self.notify: Any = None
         # 首轮：provider 取「这个 Bot 还在不在首轮」，done 在主人第一条真消息被答完时落标记。
         # 两个都由 app 装配时接到 Bot 台账上；不接就整个首轮机制不生效。
         self.first_run_provider = first_run_provider
@@ -1392,6 +1394,25 @@ class AgentChatService:
             self.journal.finish_if_running(
                 chat_id, status=status, reason=reason, elapsed_ms=elapsed_ms
             )
+            self._note_unread(bot_id=bot_id, chat_id=chat_id, status=status, reason=reason)
+
+    def _note_unread(self, *, bot_id: str, chat_id: str, status: str, reason: str) -> None:
+        """给「人」记一条未读：这一轮收完了，但主人当时在不在看，后端不知道。
+
+        在不在看由前端判（它知道窗口隐藏与焦点），这里只管记账 —— 一厢情愿地猜
+        只会变成"正看着还弹通知"。``aborted`` 是主人自己掐的，不算新东西。
+        """
+        if self.notify is None or status not in ("done", "failed", "error"):
+            return
+        try:
+            preview = ""
+            try:
+                preview = str(self.journal.text_tail(chat_id).get("assistant") or "")
+            except Exception:  # noqa: BLE001 - 取不到正文就用原因
+                preview = ""
+            self.notify.bump("bot", bot_id, preview=preview or reason)
+        except Exception:  # noqa: BLE001 - 记账失败不能影响这一轮的收尾
+            logger.warning("记未读失败 bot=%s", bot_id, exc_info=True)
 
     async def read(
         self, chat_id: str, *, after: int = 0, poll: float = 0.25

@@ -20,36 +20,53 @@
       </div>
       <div class="brand-name">多 Bot 协作</div>
       <div class="brand-sp"></div>
-      <button id="btnNew" class="icon-btn" title="新建 Bot">
-        <svg width="15" height="15" viewBox="0 0 15 15"><path d="M7.5 3v9M3 7.5h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-      </button>
     </div>
 
     <div class="side-scroll">
-      <div class="side-label">
-        <span>生产小组</span>
+      <!-- Bots 放第一个：平时说话的对象是 Bot，小组和群聊是其次。
+           标题行只放「标题 + 箭头 + 新建」，跟小组那一行一个形态：箭头在右侧、
+           贴着 + 的左边，整行可点折叠，只有 + 是新建不算折叠。 -->
+      <div class="side-label" data-fold="bots">
+        <span class="side-name">Bots</span>
         <span class="side-r">
-          <span class="cnt" id="crewCount">0</span>
+          <span class="side-unread" hidden></span>
+          <button class="side-caret" type="button" aria-label="折叠 Bots" aria-expanded="true">
+            <svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M1.6 2.9L4.5 6l2.9-3.1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <button id="btnNew" class="side-add" title="新建 Bot" aria-label="新建 Bot">
+            <svg width="13" height="13" viewBox="0 0 14 14"><path d="M7 3v8M3 7h8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          </button>
+        </span>
+      </div>
+      <ul id="botList" class="bots" data-fold-body="bots"></ul>
+
+      <div class="side-label" data-fold="crews">
+        <span class="side-name">小组</span>
+        <span class="side-r">
+          <span class="side-unread" hidden></span>
+          <button class="side-caret" type="button" aria-label="折叠小组" aria-expanded="true">
+            <svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M1.6 2.9L4.5 6l2.9-3.1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
           <button id="btnNewCrew" class="side-add" title="新建生产小组" aria-label="新建生产小组">
             <svg width="13" height="13" viewBox="0 0 14 14"><path d="M7 3v8M3 7h8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
           </button>
         </span>
       </div>
-      <ul id="crewList" class="bots"></ul>
+      <ul id="crewList" class="bots" data-fold-body="crews"></ul>
 
-      <div class="side-label">
-        <span>群聊</span>
+      <div class="side-label" data-fold="groups">
+        <span class="side-name">群聊</span>
         <span class="side-r">
-          <span class="cnt" id="groupCount">0</span>
+          <span class="side-unread" hidden></span>
+          <button class="side-caret" type="button" aria-label="折叠群聊" aria-expanded="true">
+            <svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M1.6 2.9L4.5 6l2.9-3.1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
           <button id="btnNewGroup" class="side-add" title="新建群聊" aria-label="新建群聊">
             <svg width="13" height="13" viewBox="0 0 14 14"><path d="M7 3v8M3 7h8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
           </button>
         </span>
       </div>
-      <ul id="groupList" class="bots"></ul>
-
-      <div class="side-label"><span>Bots</span><span class="cnt" id="botCount">0</span></div>
-      <ul id="botList" class="bots"></ul>
+      <ul id="groupList" class="bots" data-fold-body="groups"></ul>
     </div>
 
     <div class="side-foot">

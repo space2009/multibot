@@ -591,7 +591,6 @@ function renderBots() {
   // 已归组的成员在小组下面显示，Bots 里不再来一遍（否则同一个 bot 两处出现）
   const inCrew = crewMemberIds();
   const loose = state.bots.filter((bot) => !inCrew.has(bot.id));
-  $("#botCount").textContent = loose.length;
 
   for (const bot of loose) {
     const li = document.createElement("li");
@@ -729,7 +728,6 @@ function renderGroups() {
   const list = $("#groupList");
   if (!list) return;
   list.innerHTML = "";
-  $("#groupCount").textContent = state.groups.length;
 
   for (const group of state.groups) {
     const li = document.createElement("li");
@@ -794,6 +792,7 @@ function renderGroups() {
 
     list.append(li);
   }
+  syncFoldDots();
 }
 
 async function loadGroups() {
@@ -3569,7 +3568,6 @@ function renderCrews() {
   const list = $("#crewList");
   if (!list) return;
   list.innerHTML = "";
-  $("#crewCount").textContent = state.crews.length;
 
   for (const crew of state.crews) {
     const folded = crewFolded(crew.id);
@@ -3684,6 +3682,9 @@ function renderCrews() {
       }
       ktxt.append(kn, ks);
       kid.append(kav, ktxt);
+      // 工位也会有未读（后端按 bot 记账），红点得跟着行走到小组里面
+      const kbadge = unreadBadge("bot", member.botId);
+      if (kbadge) kid.append(kbadge);
 
       if (!member.missing) {
         kid.addEventListener("click", () => selectBot(member.botId));
@@ -3691,6 +3692,7 @@ function renderCrews() {
       list.append(kid);
     }
   }
+  syncFoldDots();
 }
 
 /* 预设商店：跟能力商店同一套卡片结构，动作从「安装」换成「新建小组」 */
@@ -4512,9 +4514,88 @@ async function syncRunningBots() {
   }
 }
 
+/* ---------------- 侧栏区块折叠 ---------------- */
+// 三个区块（Bots / 小组 / 群聊）各自可折，状态记在 localStorage：收起来的那几类
+// 下次打开还是收着的。标题行整行可点，只有 + 不算（那是新建）。
+
+const SIDE_FOLD_KEY = "multibot.side.folds";
+
+function sideFoldMap() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SIDE_FOLD_KEY) || "{}");
+    return raw && typeof raw === "object" ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function setSideFold(key, folded) {
+  const label = document.querySelector(`.side-label[data-fold="${key}"]`);
+  const body = document.querySelector(`[data-fold-body="${key}"]`);
+  if (!label || !body) return;
+  label.classList.toggle("folded", Boolean(folded));
+  const caret = label.querySelector(".side-caret");
+  if (caret) caret.setAttribute("aria-expanded", folded ? "false" : "true");
+  body.hidden = Boolean(folded);
+  try {
+    const map = sideFoldMap();
+    map[key] = Boolean(folded);
+    localStorage.setItem(SIDE_FOLD_KEY, JSON.stringify(map));
+  } catch {
+    /* 私隐模式下写不进去：只在这一屏有效，别为了记账把侧栏弄坏 */
+  }
+  syncFoldDots();
+}
+
+/* 收起之后，标题行得顶上那几列看不见的红点：把每个区块的未读加起来挂到标题上。
+   归谁的账按"这一行平时挂在哪个区块"算 —— 小组里的工位虽然后端按 bot 记，
+   但它平时出现在小组下面，就算小组的。 */
+function foldDotTotals() {
+  const inCrew = crewMemberIds();
+  const totals = { bots: 0, crews: 0, groups: 0 };
+  for (const [key, row] of Object.entries(state.unread || {})) {
+    const n = Number(row && row.count) || 0;
+    if (!n) continue;
+    const cut = key.indexOf(":");
+    const kind = cut < 0 ? key : key.slice(0, cut);
+    const ident = cut < 0 ? "" : key.slice(cut + 1);
+    if (kind === "group") totals.groups += n;
+    else if (kind === "bot") totals[inCrew.has(ident) ? "crews" : "bots"] += n;
+  }
+  return totals;
+}
+
+/* 只在收起时显示：展开着的时候自己那一行有红点，标题上再来一个就成了两处。
+   没有数量就直接藏起来，不占位（展开/收起的行宽不跳）。 */
+function syncFoldDots() {
+  const totals = foldDotTotals();
+  for (const label of document.querySelectorAll(".side-label[data-fold]")) {
+    const dot = label.querySelector(".side-unread");
+    if (!dot) continue;
+    const n = totals[label.dataset.fold] || 0;
+    const show = label.classList.contains("folded") && n > 0;
+    dot.hidden = !show;
+    dot.textContent = n > 99 ? "99+" : String(n);
+    dot.title = show ? `${n} 条未读` : "";
+  }
+}
+
+function initSideFolds() {
+  const saved = sideFoldMap();
+  for (const label of document.querySelectorAll(".side-label[data-fold]")) {
+    const key = label.dataset.fold;
+    setSideFold(key, Boolean(saved[key]));
+    label.addEventListener("click", (e) => {
+      if (e.target.closest(".side-add")) return; // + 是新建，不是折叠
+      setSideFold(key, !label.classList.contains("folded"));
+    });
+  }
+}
+
 /* ---------------- 启动 ---------------- */
 
 (async function boot() {
+  initSideFolds();
   syncChips();
   syncSend();
   autoGrow();

@@ -7,6 +7,7 @@ fn main() {
             "check_update",
             "download_update",
             "install_update",
+            "set_unread",
         ])),
     )
     .expect("tauri-build 失败");

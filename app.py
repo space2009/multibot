@@ -48,6 +48,7 @@ from core.connectors import ConnectorStore, attach_connector_routes  # noqa: E40
 from core.crews import CrewStore, attach_crew_routes  # noqa: E402
 from core.cli_install import InstallManager, attach_cli_install_routes  # noqa: E402
 from core.messages import MessageStore, attach_message_routes  # noqa: E402
+from core.notify import NotifyStore, attach_notify_routes  # noqa: E402
 from core.workers import WorkerRuntime  # noqa: E402
 from core.workers.routes import attach_worker_routes  # noqa: E402
 
@@ -138,6 +139,12 @@ def build_app() -> FastAPI:
     messages = MessageStore(state / "messages.json")
     chat.messages = messages
     chat.inbox_provider = messages.inbox_text
+    # 人这一侧的未读台账：哪个会话有新东西、几条。前端画红点、壳刷托盘都读它。
+    notify = NotifyStore(
+        state / "notify.json",
+        name_of=lambda bid: str((bot_store.get(bid) or {}).get("name") or ""),
+    )
+    chat.notify = notify
     # 上一个后端留下的 worker 都是孤儿：先杀进程树再收账，别让它们继续改文件。
     workers.startup_reconcile()
     # 把 multibot 命令写到状态目录，对话回合的 CLI 靠 PATH 找到它拿 spawn/reply 这批工具。
@@ -158,6 +165,7 @@ def build_app() -> FastAPI:
         bots=bot_store.list,
         home_resolver=bot_store.home_of,
     )
+    groups.notify = notify
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -276,6 +284,8 @@ def build_app() -> FastAPI:
     # 会话历史是给模型看的话，消息是给调度看的台账。
     attach_message_routes(app, store=messages, bots=bot_store.list, token=workers.token)
     app.state.messages = messages
+    attach_notify_routes(app, notify=notify)
+    app.state.notify = notify
 
     @app.get("/healthz", name="healthz")
     def healthz() -> dict[str, object]:
@@ -307,7 +317,7 @@ def build_app() -> FastAPI:
         地址里带上文件修改时间，改一次就换一个 URL，不可能再命中旧缓存。
         """
         html = (WEB / "index.html").read_text(encoding="utf-8")
-        for asset in ("style.css", "app.js"):
+        for asset in ("style.css", "app.js", "notify.js"):
             path = WEB / asset
             if path.is_file():
                 stamp = int(path.stat().st_mtime)
