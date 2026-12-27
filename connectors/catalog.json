@@ -1,5 +1,5 @@
 {
-  "version": "1.0.3",
+  "version": "1.0.4",
   "connectors": [
     {
       "id": "jimeng",
@@ -175,16 +175,16 @@
     {
       "id": "bailian",
       "name": "阿里百炼",
-      "version": "1.1.0",
-      "summary": "通义万相 / 千问图像 / 图生视频（可带口播音频驱动口型），异步任务制",
+      "version": "1.2.0",
+      "summary": "通义万相 / 千问图像 / 图生视频（可带口播音频驱动口型）/ 参考生视频（锁角色与音色，自演音轨），异步任务制",
       "kind": "http",
       "manifest": {
         "schemaVersion": 1,
         "id": "bailian",
         "name": "阿里百炼",
         "vendor": "阿里云",
-        "version": "1.1.0",
-        "summary": "通义万相 / 千问图像 / 图生视频（可带口播音频驱动口型），异步任务制",
+        "version": "1.2.0",
+        "summary": "通义万相 / 千问图像 / 图生视频（可带口播音频驱动口型）/ 参考生视频（锁角色与音色，自演音轨），异步任务制",
         "kind": "http",
         "auth": {
           "type": "apikey",
@@ -257,6 +257,18 @@
               "X-DashScope-OssResourceResolve": "enable"
             },
             "timeout": 120
+          },
+          {
+            "id": "r2v",
+            "title": "参考生视频（参考角色图锁脸 + 参考音色，一镜一人说话，自演音轨）",
+            "readonly": false,
+            "method": "POST",
+            "path": "/services/aigc/video-generation/video-synthesis",
+            "headers": {
+              "X-DashScope-Async": "enable",
+              "X-DashScope-OssResourceResolve": "enable"
+            },
+            "timeout": 180
           },
           {
             "id": "upload",

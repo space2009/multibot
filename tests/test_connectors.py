@@ -527,8 +527,8 @@ srv.shutdown()
 store9 = make_store(base / "ninth")
 rows9 = {r["id"]: r for r in store9.catalog()["connectors"]}
 check("内置清单含即梦/方舟/百炼", {"jimeng", "ark", "bailian"}.issubset(set(rows9)), str(list(rows9)))
-check("百炼是异步动作集（含图生视频与上传）", rows9.get("bailian", {}).get("actions") ==
-      ["wanx", "wanx26", "qwen", "task", "i2v", "upload"], str(rows9.get("bailian", {}).get("actions")))
+check("百炼是异步动作集（含图生视频、参考生视频与上传）", rows9.get("bailian", {}).get("actions") ==
+      ["wanx", "wanx26", "qwen", "task", "i2v", "r2v", "upload"], str(rows9.get("bailian", {}).get("actions")))
 check("百炼要 key", rows9.get("bailian", {}).get("authType") == "apikey", str(rows9.get("bailian", {}).get("authType")))
 ding = rows9.get("dingtalk", {})
 check("钉钉走 oauth2（不是点一下已授权）", ding.get("authType") == "oauth2", str(ding.get("authType")))

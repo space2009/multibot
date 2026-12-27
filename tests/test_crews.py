@@ -129,6 +129,31 @@ def test_remove_whole_crew(tmp: Path) -> None:
     assert crews.preset("video6") is not None
 
 
+def test_drama_preset_installs_with_own_slots(tmp: Path) -> None:
+    """漫剧是另一套预设：6 个工位，有「角色」没有「配音」，音轨口径写在质检里。"""
+    crews, _bots = _rig(tmp)
+    preset = crews.install("drama7")
+    assert preset["id"] == "drama7"
+    assert [s["key"] for s in preset["slots"]] == [
+        "director",
+        "casting",
+        "visual",
+        "subtitle",
+        "editor",
+        "qc",
+    ]
+    shorts = [s["short"] for s in preset["slots"]]
+    assert "角色" in shorts and "配音" not in shorts, shorts
+    slots = {s["key"]: s for s in preset["slots"]}
+    # 画面这一棒要外部通道（任一条就绪即可）
+    assert "bailian" in slots["visual"]["requiresConnectors"]
+    # 音轨口径必须落在质检里：模型自演，不许混源
+    assert "音轨混源" in slots["qc"]["task"]
+    assert "self_play" in slots["director"]["task"]
+    # 剪辑这一棒不许照抄口播组的 -an
+    assert "-an" in slots["editor"]["task"]
+
+
 def test_ensure_preset_gives_slots_for_editor(tmp: Path) -> None:
     """建组弹窗要工位表：清单行只有概览，ensure_preset 得把包里的 slots 拿出来。"""
     crews, _bots = _rig(tmp)
