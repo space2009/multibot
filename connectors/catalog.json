@@ -1,5 +1,5 @@
 {
-  "version": "2.1.0",
+  "version": "2.2.0",
   "connectors": [
     {
       "id": "jimeng",
@@ -35,6 +35,39 @@
           "path": true
         },
         "skill": "# 即梦（dreamina-canvas）\n\n命令是 `dreamina-canvas`，所有子命令都支持 `--format json`。\n\n- 查账号与积分：`dreamina-canvas auth account --format json`\n- 列可用图片模型：`dreamina-canvas model ls --type image`\n- 建图节点并跑：`dreamina-canvas node create image --project-id <ID> --model <模型> --ratio <比例> --resolution <清晰度> --count <张数> --prompt \"<提示词>\" --run --non-interactive --format json`\n- 等任务：`dreamina-canvas operation wait <submitId> --project-id <ID> --format json`\n- 下产物：`dreamina-canvas resource download <资源ID> --project-id <ID> --output <本机路径> --format json`\n\n登录、积分、会员都由 CLI 自己管，报错原文直接回给派单方，不要自己编错误码。\n"
+      }
+    },
+    {
+      "id": "ego",
+      "name": "EGO 浏览器",
+      "version": "1.0.0",
+      "summary": "自带登录态的浏览器通道：AI 在自己的 Space 里操作网页，登录墙和验证码交给你",
+      "kind": "cli",
+      "manifest": {
+        "schemaVersion": 2,
+        "id": "ego",
+        "name": "EGO 浏览器",
+        "vendor": "Citro Labs",
+        "version": "1.0.0",
+        "summary": "自带登录态的浏览器通道：AI 在自己的 Space 里操作网页，登录墙和验证码交给你",
+        "kind": "cli",
+        "entry": {
+          "cmd": "ego-browser",
+          "external": true
+        },
+        "auth": {
+          "type": "cli",
+          "status": {
+            "argv": [
+              "skill"
+            ]
+          },
+          "hint": "先装 ego(lite)：https://lite.ego.app/download （Windows 目前是公测版）。装完在它里面导入 Chrome/Edge 的登录态，回这里点「连接」。它没有账号体系，站点登录都在浏览器里做，AI 用的是你已登录的那个会话；遇到验证码它会停下来叫你。"
+        },
+        "inject": {
+          "path": true
+        },
+        "skill": "# EGO 浏览器（ego-browser）\n\n浏览器通道：AI 用你已经登录的 ego(lite) 浏览器干活，在自己独占的 Space 里跑，不抢用户的标签页和鼠标。\n\n## 先确认运行时\n- `ego-browser skill`：打印本机这一版的使用指南。**写任何浏览器脚本前先跑一次**，命令与参数以它打印的为准（版本会变）。\n- 本机没有 `ego-browser` 就是没装 ego(lite)：先把浏览器装上（SDK 随浏览器一起装），再回来点「连接」。\n\n## Space 归属\n- 一个工位固定一个 Space：`taskSpace(\"<crew>-<slot>\")`；同一工位跨派单续用，不要每次新建。\n- 续跑拿数字 ID：`taskSpace(<spaceId>)`，再 `task.page(\"p1\")`。\n- 收尾必须 `await task.finish({ keep: [] })`；只有用户明确要求保留结果页，才把那个 page label 放进 keep。\n\n## 读—做—验\n1. 先 `await page.snapshot()` 看页面；`page.snapshot({ scope: \"full_page\" })` 才覆盖整页，视口之外的内容不能当作不存在。\n2. 对快照里认得出的控件调 `page.fill(sel, text)` / `page.click(sel)`。\n3. `await page.waitForSelector(\"text=...\")` 等到目标状态，再 `page.evaluate()` 读结果。\n4. 点击回执只说明发出去了，不代表保存成功：要读回记录或下载到的文件才算完成。\n\n## 需要人时\n- 登录、验证码、二次验证、浏览器权限弹窗：`await task.handOff()` 结束本次调用，并说清要用户做什么。\n- 用户确认后用 `takeOverTaskSpace(<spaceId>)` 接回同一个 Space 继续；不要新建 Space 掩盖失败。\n\n## 脚本约定\n- 脚本走标准输入：`ego-browser nodejs`；Windows PowerShell 用单引号 here-string 管道喂进去。\n- 运行时不继承 shell 环境变量，工作目录也不是当前目录：读配置、写产物一律用绝对路径。\n- 上传：`page.setInputFiles(sel, [\"<绝对路径>\"])`；下载先 `page.waitForEvent(\"download\")` 再点击，`await download.saveAs(\"<绝对路径>\")`。\n- 只认本机 guide 里列的方法；Playwright 的 `locator()` / `getByRole()` 在这里不能直接套用。\n- 密码、cookie、验证码不许写进对话和产物。\n"
       }
     },
     {
