@@ -343,7 +343,21 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     print("\n== 八、一键连接：一个按钮走完 ==")
 
     # 8.1 没落包 → 自动落包 → 跑它自己的登录 → 自己变 ready
-    store6, _ = make_store(root6, [inline(cli_entry("one_click", login=LOGIN_URL))], tag="e1")
+    # 替身 CLI 照真机逻辑：登录态由它自己的 status 自报（JSON authenticated），不是看退出码
+    marker = root6 / "logged-in.flag"
+    login_py = (
+        "import pathlib, time;"
+        "print('open https://login.example.com/auth now', flush=True);"
+        f"pathlib.Path(r'{marker}').write_text('1');"
+        "time.sleep(0.5)"
+    )
+    status_py = (
+        "import json, pathlib;"
+        f"print(json.dumps({{'ok': True, 'data': {{'authenticated': pathlib.Path(r'{marker}').exists()}}}}))"
+    )
+    store6, _ = make_store(
+        root6, [inline(cli_entry("one_click", status=status_py, login=login_py))], tag="e1"
+    )
     started = store6.connect_start("one_click")
     check("点连接先回开始", started.get("stage") == "start", str(started))
     check("连接中算可用", store6.usable(store6.status("one_click")), store6.status("one_click"))
@@ -351,6 +365,20 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     check("一条链自己连上", done.get("stage") == "ready", str(done)[:300])
     check("连上报 ready", done.get("status") == "ready", str(done)[:200])
     check("登录地址没丢", "login.example.com" in str(done.get("url") or ""), str(done)[:200])
+
+    # 8.1b 本机早就授权过（比如在豆包里登过，凭据是同一份）：接上就行，不再 init 一遍
+    store6b, _ = make_store(
+        root6,
+        [inline(cli_entry(
+            "already", status="import json; print(json.dumps({'ok': True, 'data': {'authenticated': True}}))",
+            login="import sys; print('已初始化', flush=True); sys.exit(1)",
+        ))],
+        tag="e1b",
+    )
+    store6b.connect_start("already")
+    done = wait_stage(store6b, "already", ("ready", "failed", "need_program", "manual"))
+    check("已授权过就直接 ready", done.get("stage") == "ready", str(done)[:300])
+    check("已授权不再跑登录", str(done.get("url") or "") == "", str(done)[:200])
 
     # 8.2 缺程序、又没声明安装命令：不是死状态，但要说清得人自己装一次
     store7, _ = make_store(

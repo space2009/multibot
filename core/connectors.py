@@ -66,6 +66,35 @@ def _no_window() -> dict[str, Any]:
     return {"startupinfo": info, "creationflags": subprocess.CREATE_NO_WINDOW}
 
 
+def _spawn(exe: str, argv: list[str]) -> list[str]:
+    """命令行的真实可执行体：Windows 上 .cmd/.bat 得交给 cmd /c 跑。
+
+    npm 装的全局命令在 PATH 上是一个 .cmd 壳，CreateProcess 直接按名单找
+    "doudian-open-cli" 会撞到同名的无扩展名脚本、跑不起来。这里统一收口。
+    """
+    if os.name == "nt" and Path(exe).suffix.lower() in (".cmd", ".bat"):
+        comspec = os.environ.get("COMSPEC") or "cmd.exe"
+        return [comspec, "/c", exe, *argv]
+    return [exe, *argv]
+
+
+def _json_body(text: str) -> dict[str, Any] | None:
+    """CLI 的 stdout 里挑出那份 JSON；夹了日志也认。"""
+    text = (text or "").strip()
+    if not text:
+        return None
+    for chunk in (text, text[text.find("{"): text.rfind("}") + 1] if "{" in text else ""):
+        if not chunk:
+            continue
+        try:
+            body = json.loads(chunk)
+        except ValueError:
+            continue
+        if isinstance(body, dict):
+            return body
+    return None
+
+
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
@@ -439,11 +468,11 @@ class ConnectorStore:
             return hit[1] == "1"
         entry = manifest.get("entry") or {}
         base = str(spec.get("cmd") or entry.get("cmd") or "")
-        command = [base] + argv
-        ok = False
+        exe = shutil.which(base) or base
+        logged: bool | None = None
         try:
             proc = subprocess.run(  # noqa: S603 - 命令来自清单，不是用户输入拼出来的
-                command,
+                _spawn(exe, argv),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -452,11 +481,27 @@ class ConnectorStore:
                 stdin=subprocess.DEVNULL,
                 **_no_window(),
             )
-            ok = proc.returncode == 0
+            body = _json_body(proc.stdout or "") or _json_body(proc.stderr or "")
         except (OSError, subprocess.SubprocessError):
-            ok = False
-        self._status_cache[key] = (now, "1" if ok else "0")
-        return ok
+            body = None
+            proc = None
+
+        # 有 JSON 就按它自报的字段判，别拿退出码猜：抖店这类 CLI 未登录也退出 0。
+        if isinstance(body, dict):
+            data = body.get("data") if isinstance(body.get("data"), dict) else {}
+            for holder in (data, body):
+                value = holder.get("authenticated")
+                if isinstance(value, bool):
+                    logged = value
+                    break
+            if logged is None:
+                identity = body.get("identity")
+                if isinstance(identity, dict) and identity.get("kind"):
+                    logged = True
+        if logged is None:
+            logged = bool(proc is not None and proc.returncode == 0)
+        self._status_cache[key] = (now, "1" if logged else "0")
+        return logged
 
     def status(self, cid: str) -> str:
         """not_installed / cli_missing / installed / connecting / ready。
@@ -781,7 +826,7 @@ class ConnectorStore:
         self.login_cancel(handle)
         try:
             proc = subprocess.Popen(  # noqa: S603 - 命令来自清单
-                [exe] + argv[1:],
+                _spawn(exe, argv[1:]),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
@@ -1026,6 +1071,11 @@ class ConnectorStore:
             slot["stage"] = "checking"
             if str(auth.get("type") or "") == "key":
                 slot["stage"] = "ready" if self.status(cid) == "ready" else "need_key"
+                return
+            # 本机已经有授权（比如在豆包里登过，凭据是同一份）就直接接上，别再 init 一遍
+            if self.cli_logged_in(cid, manifest):
+                slot["stage"] = "ready"
+                self._audit(cid, "connect", "already")
                 return
             if self.login_argv(cid, manifest):
                 res = self.login_start(cid)
