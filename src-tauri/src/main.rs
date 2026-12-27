@@ -361,8 +361,8 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 // 窗口一藏起来，webview 的定时器就被浏览器节流，"有消息了"这件事不能指望它来报。
 
 const NOTIFY_POLL: Duration = Duration::from_secs(5);
-/// 跟界面里的 --danger 同一个色：红点看着是一套。
-const UNREAD_RGB: [u8; 3] = [0xA8, 0x54, 0x48];
+/// 跟界面里的 --danger 同一个色（#FF3B30）：徽标和界面看着是一套。
+const UNREAD_RGB: [u8; 3] = [0xFF, 0x3B, 0x30];
 
 /// 一个实心圆当图标。托盘只有 16px、任务栏叠加图标也是十几像素，
 /// 现场画比多打两张 png 省事（省一份资源，也省一个解码依赖）。
