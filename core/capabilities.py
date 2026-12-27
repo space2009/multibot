@@ -26,6 +26,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 import urllib.request
 import zipfile
 from datetime import datetime
@@ -203,11 +204,53 @@ class CapabilityStore:
     # ---------------------------------------------------------------- 商店
 
     def _read_catalog(self) -> tuple[list[dict[str, Any]], str]:
-        """拉官方清单；读不到就回空表 + 原因，本地已装的照旧列出。"""
+        """拉官方清单；拉不到就用上次存下的那份，本地已装的照旧列出。
+
+        商店打开时不能干等网络：上次拉成功的那份 JSON 落盘缓存 6 小时，
+        这段时间直接用它，省得每次点开都卡在远程请求上。
+        """
+        cache = self.root / "catalog.cache.json"
+        saved = self._cached_raw(cache)
+        if saved is not None and time.time() - saved[0] < 6 * 3600:
+            rows, _ = self._parse_catalog(saved[1])
+            if rows:
+                return rows, ""
         try:
-            raw = _read_remote(DEFAULT_CATALOG, timeout=20)
+            raw = _read_remote(DEFAULT_CATALOG, timeout=8)
         except (OSError, ValueError) as exc:
+            if saved is not None:
+                rows, _ = self._parse_catalog(saved[1])
+                if rows:
+                    return rows, ""
             return [], f"清单读取失败：{exc}"
+        self._save_cache(cache, raw)
+        return self._parse_catalog(raw)
+
+    @staticmethod
+    def _cached_raw(cache: Path) -> tuple[float, str] | None:
+        try:
+            blob = json.loads(cache.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(blob, dict):
+            return None
+        raw, at = blob.get("raw"), blob.get("at")
+        if not isinstance(raw, str) or not isinstance(at, (int, float)):
+            return None
+        return float(at), raw
+
+    @staticmethod
+    def _save_cache(cache: Path, raw: str) -> None:
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(
+                json.dumps({"at": time.time(), "raw": raw}, ensure_ascii=False), encoding="utf-8"
+            )
+        except OSError:
+            pass
+
+    @staticmethod
+    def _parse_catalog(raw: str) -> tuple[list[dict[str, Any]], str]:
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
