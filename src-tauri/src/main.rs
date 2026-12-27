@@ -387,6 +387,111 @@ fn dot_image(size: u32, rgb: [u8; 3]) -> Image<'static> {
     Image::new_owned(rgba, size, size)
 }
 
+/// 3x5 点阵数字：任务栏 / 托盘角标上要能看出「几条」，只画个圆点太含糊。
+const GLYPHS: [[u8; 5]; 10] = [
+    [0b111, 0b101, 0b101, 0b101, 0b111],
+    [0b010, 0b110, 0b010, 0b010, 0b111],
+    [0b111, 0b001, 0b111, 0b100, 0b111],
+    [0b111, 0b001, 0b111, 0b001, 0b111],
+    [0b101, 0b101, 0b111, 0b001, 0b001],
+    [0b111, 0b100, 0b111, 0b001, 0b111],
+    [0b111, 0b100, 0b111, 0b101, 0b111],
+    [0b111, 0b001, 0b010, 0b010, 0b010],
+    [0b111, 0b101, 0b111, 0b101, 0b111],
+    [0b111, 0b101, 0b111, 0b001, 0b111],
+];
+
+/// 未读数角标：红底圆 + 白字，最多两位（再多也就是「99」，角标放不下三位）。
+fn badge_image(size: u32, total: i64, rgb: [u8; 3]) -> Image<'static> {
+    let mut img = dot_image(size, rgb);
+    let mut rgba = img.rgba().to_vec();
+    let (w, h) = (img.width(), img.height());
+    let text: Vec<usize> = if total > 99 {
+        "99".chars().filter_map(|c| c.to_digit(10)).map(|d| d as usize).collect()
+    } else {
+        total.to_string().chars().filter_map(|c| c.to_digit(10)).map(|d| d as usize).collect()
+    };
+    if text.is_empty() {
+        return Image::new_owned(rgba, w, h);
+    }
+    // 一个字 3 列宽、字间空 1 列；缩放取能塞进圆里的最大值
+    let cols = text.len() as f32 * 3.0 + (text.len() as f32 - 1.0);
+    let scale = ((w as f32 * 0.78 / cols).min(h as f32 * 0.5 / 5.0)).floor().max(1.0);
+    let block_w = cols * scale;
+    let block_h = 5.0 * scale;
+    let x0 = (w as f32 - block_w) / 2.0;
+    let y0 = (h as f32 - block_h) / 2.0 + scale * 0.3; // 视觉上略微下压一点，看着居中
+    for (n, digit) in text.iter().enumerate() {
+        let gx = x0 + n as f32 * 4.0 * scale;
+        for row in 0..5 {
+            let bits = GLYPHS[*digit][row];
+            for col in 0..3 {
+                if bits & (0b100 >> col) == 0 {
+                    continue;
+                }
+                let px = (gx + col as f32 * scale).round() as u32;
+                let py = (y0 + row as f32 * scale).round() as u32;
+                for dy in 0..scale as u32 {
+                    for dx in 0..scale as u32 {
+                        let (x, y) = (px + dx, py + dy);
+                        if x >= w || y >= h {
+                            continue;
+                        }
+                        let i = ((y * w + x) * 4) as usize;
+                        rgba[i] = 255;
+                        rgba[i + 1] = 255;
+                        rgba[i + 2] = 255;
+                        rgba[i + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+    img = Image::new_owned(rgba, w, h);
+    img
+}
+
+/// 托盘图标本身不动，只在右上角搭一个小红点：一看就知道「有事」，又还认得出是哪个 app。
+fn tray_icon_with_dot(app: &AppHandle, total: i64) -> Option<Image<'static>> {
+    let base = app.default_window_icon()?;
+    let (w, h) = (base.width(), base.height());
+    let mut rgba = base.rgba().to_vec();
+    if total <= 0 {
+        return Some(Image::new_owned(rgba, w, h));
+    }
+    let d = (w.min(h) as f32 * 0.46).max(8.0);
+    let cx = w as f32 - d / 2.0 - 1.0;
+    let cy = d / 2.0 + 1.0;
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let cover = (d / 2.0 + 0.5 - dist).clamp(0.0, 1.0);
+            if cover <= 0.0 {
+                continue;
+            }
+            let i = ((y * w + x) * 4) as usize;
+            // 红点先描一圈底（白色 1px），压在图标上也分得清边界
+            let ring = (d / 2.0 + 2.0 - dist).clamp(0.0, 1.0);
+            let (src, a) = if cover < 0.6 {
+                ([222u8, 222, 222], ring * 0.9)
+            } else {
+                (UNREAD_RGB, cover)
+            };
+            let ba = rgba[i + 3] as f32 / 255.0;
+            let na = a + ba * (1.0 - a);
+            if na > 0.0 {
+                for c in 0..3 {
+                    rgba[i + c] = ((src[c] as f32 * a + rgba[i + c] as f32 * ba * (1.0 - a)) / na) as u8;
+                }
+                rgba[i + 3] = (na * 255.0) as u8;
+            }
+        }
+    }
+    Some(Image::new_owned(rgba, w, h))
+}
+
 /// 读那本账。读不到（后端还在起 / 刚重启 / 还没人说过话）就当 0。
 fn notify_items(app: &AppHandle) -> Vec<serde_json::Value> {
     let path = app_data_dir(app).join("state").join("notify.json");
@@ -439,8 +544,9 @@ fn newest_preview(app: &AppHandle) -> String {
 #[cfg(windows)]
 fn paint_taskbar_badge(app: &AppHandle, total: i64) {
     if let Some(window) = app.get_webview_window("main") {
-        // Windows 上 set_badge_count 不可用，任务栏只有「叠加图标」这一条路
-        let icon = (total > 0).then(|| dot_image(16, UNREAD_RGB));
+        // Windows 上 set_badge_count 不可用，任务栏只有「叠加图标」这一条路。
+        // 画 32px 交给系统缩，比直接画 16px 数字清楚。
+        let icon = (total > 0).then(|| badge_image(32, total, UNREAD_RGB));
         let _ = window.set_overlay_icon(icon);
     }
 }
@@ -456,12 +562,7 @@ fn apply_unread(app: &AppHandle, total: i64) {
             "多 Bot 协作".to_string()
         }));
         // 有未读就把托盘图标换成红点：托盘是常驻的，它得能一眼看出有没有事
-        let icon = if total > 0 {
-            Some(dot_image(16, UNREAD_RGB))
-        } else {
-            app.default_window_icon().cloned()
-        };
-        if let Some(icon) = icon {
+        if let Some(icon) = tray_icon_with_dot(app, total) {
             let _ = tray.set_icon(Some(icon));
         }
     }

@@ -234,10 +234,11 @@ body::after {
 .side-r { display: flex; align-items: center; gap: 4px; }
 /* 折叠后的聚合红点：收起时才知道里面有几条没看，位置在箭头左边、+ 再左边 */
 .side-unread {
-  min-width: 18px; height: 18px; padding: 0 5px;
-  border-radius: 9px; background: var(--danger); color: #fff;
-  font-size: 11px; font-weight: 600; line-height: 18px; text-align: center;
-  font-variant-numeric: tabular-nums; letter-spacing: 0;
+  min-width: 17px; height: 17px; padding: 0 4.5px;
+  border-radius: 999px; background: var(--danger); color: #fff;
+  font-size: 10.5px; font-weight: 700; line-height: 17px; text-align: center;
+  font-variant-numeric: tabular-nums; letter-spacing: -.2px;
+  box-shadow: 0 0 0 2px var(--surface), 0 1px 2px rgba(28, 26, 22, .18);
 }
 .side-unread[hidden] { display: none; }
 .side-add {
@@ -320,10 +321,11 @@ body::after {
 /* 未读：人没当场看到的那些。位置在名字右边、折叠箭头左边，不压住「配置」。
    两位数也不撑破行：min-width 撑成准圆，超三位才用 99+。 */
 .bot .unread {
-  flex: 0 0 auto; min-width: 18px; height: 18px; padding: 0 5px;
-  border-radius: 9px; background: var(--danger); color: #fff;
-  font-size: 11px; font-weight: 600; line-height: 18px; text-align: center;
-  font-variant-numeric: tabular-nums; letter-spacing: 0;
+  flex: 0 0 auto; min-width: 17px; height: 17px; padding: 0 4.5px;
+  border-radius: 999px; background: var(--danger); color: #fff;
+  font-size: 10.5px; font-weight: 700; line-height: 17px; text-align: center;
+  font-variant-numeric: tabular-nums; letter-spacing: -.2px;
+  box-shadow: 0 0 0 2px var(--surface), 0 1px 2px rgba(28, 26, 22, .18);
   animation: unreadIn var(--d-base) var(--e-spring);
 }
 @keyframes unreadIn { from { transform: scale(.6); opacity: 0; } to { transform: none; opacity: 1; } }
