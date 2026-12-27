@@ -77,7 +77,8 @@ try:
     listing = req(port, "/ai/connectors")
     rows = {r["id"]: r for r in listing["connectors"]}
     check("清单八条都在", EXPECT.issubset(set(rows)), str(sorted(rows)))
-    check("八条全是 v2.0.0", all(rows[i]["version"] == "2.0.0" for i in EXPECT), str({i: rows[i]["version"] for i in EXPECT}))
+    check("八条版本都在 2.x", all(str(rows[i]["version"]).startswith("2.") for i in EXPECT),
+          str({i: rows[i]["version"] for i in EXPECT}))
     check("初始都没装", all(rows[i]["status"] == "not_installed" for i in EXPECT),
           str({i: rows[i]["status"] for i in EXPECT}))
     check("只有千川是 mcp、其余是 cli",
@@ -124,6 +125,8 @@ try:
     check("代跑接口已经删了", gone.get("_status") in (404, 405), str(gone)[:120])
     code = req(port, "/ai/connectors/auth/code", {"id": "qianchuan", "code": "x"})
     check("粘 code 的路子已经删了", code.get("_status") in (404, 405), str(code)[:120])
+    check("一键连接端点活着", req(port, "/ai/connectors/connect/poll?id=ghost").get("ok") is True, "")
+    check("一键连接认不出 id 回 404", req(port, "/ai/connectors/connect", {"id": "ghost"}).get("_status") == 404, "")
 
     # ---- 断开：包、Key、状态一起收
     removed = req(port, "/ai/connectors/remove", {"id": "qianchuan"})

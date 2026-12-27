@@ -325,6 +325,76 @@ check("kind 只有 cli/mcp", KINDS == ("cli", "mcp"), str(KINDS))
 check("auth 只剩 cli/key", AUTH_TYPES == ("cli", "key"), str(AUTH_TYPES))
 check("状态五档", STATUSES == ("not_installed", "cli_missing", "installed", "connecting", "ready"), str(STATUSES))
 
+
+def wait_stage(store: ConnectorStore, cid: str, goals: tuple[str, ...], timeout: float = 12.0) -> dict:
+    """等一键连接走到某个阶段（后台线程在跑，这里只是轮询）。"""
+    end = time.time() + timeout
+    last: dict = {}
+    while time.time() < end:
+        last = store.connect_poll(cid)
+        if str(last.get("stage")) in goals:
+            return last
+        time.sleep(0.2)
+    return last
+
+
+with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    root6 = Path(tmp)
+    print("\n== 八、一键连接：一个按钮走完 ==")
+
+    # 8.1 没落包 → 自动落包 → 跑它自己的登录 → 自己变 ready
+    store6, _ = make_store(root6, [inline(cli_entry("one_click", login=LOGIN_URL))], tag="e1")
+    started = store6.connect_start("one_click")
+    check("点连接先回开始", started.get("stage") == "start", str(started))
+    check("连接中算可用", store6.usable(store6.status("one_click")), store6.status("one_click"))
+    done = wait_stage(store6, "one_click", ("ready", "failed", "need_program", "manual"))
+    check("一条链自己连上", done.get("stage") == "ready", str(done)[:300])
+    check("连上报 ready", done.get("status") == "ready", str(done)[:200])
+    check("登录地址没丢", "login.example.com" in str(done.get("url") or ""), str(done)[:200])
+
+    # 8.2 缺程序、又没声明安装命令：不是死状态，但要说清得人自己装一次
+    store7, _ = make_store(
+        root6,
+        [inline({**cli_entry("no_recipe"), "entry": {"cmd": "mb-no-such-cli-xyz", "external": True}})],
+        tag="e2",
+    )
+    store7.connect_start("no_recipe")
+    done = wait_stage(store7, "no_recipe", ("need_program", "failed", "ready"))
+    check("缺程序且没安装命令 → need_program", done.get("stage") == "need_program", str(done)[:300])
+    check("提示里点名到底缺哪个命令", "mb-no-such-cli-xyz" in str(done.get("error") or ""), str(done.get("error"))[:200])
+
+    # 8.3 缺程序、连接器自带官方安装命令：连接就把它装上
+    if os.name == "nt":
+        bindir = root6 / "fakebin"
+        bindir.mkdir()
+        script = root6 / "install.ps1"
+        fake_cmd = bindir / "mb-fakecli.cmd"
+        script.write_text(
+            "$ErrorActionPreference='Stop'\r\n"
+            f"Set-Content -LiteralPath '{fake_cmd}' -Value \"@echo off`r`nexit /b 0\" -Encoding ASCII\r\n",
+            encoding="utf-8",
+        )
+        os.environ["PATH"] = str(bindir) + os.pathsep + os.environ.get("PATH", "")
+        entry = {**cli_entry("auto_install", status=""), "entry": {
+            "cmd": "mb-fakecli", "external": True,
+            "install": {"kind": "ps1", "url": script.as_uri()},
+        }}
+        store8, _ = make_store(root6, [inline(entry)], tag="e3")
+        store8.install("auto_install")
+        check("装之前是本机没这个命令", store8.status("auto_install") == "cli_missing", store8.status("auto_install"))
+        store8.connect_start("auto_install")
+        done = wait_stage(store8, "auto_install", ("ready", "failed", "need_program", "manual"), timeout=90)
+        check("连接自己把它装上了", fake_cmd.exists(), str(done)[:300])
+        check("装完自己判成已连接", done.get("stage") == "ready", str(done)[:300])
+        check("装完状态不再是缺程序", store8.status("auto_install") == "ready", store8.status("auto_install"))
+
+    # 8.4 取消：把登录进程收掉，不留半截
+    store9, _ = make_store(root6, [inline(cli_entry("cancel_me", status="", login=LOGIN_URL))], tag="e4")
+    store9.connect_start("cancel_me")
+    wait_stage(store9, "cancel_me", ("login", "ready"), timeout=6)
+    store9.connect_cancel("cancel_me")
+    check("取消后不再算连接中", store9.status("cancel_me") in ("installed", "ready"), store9.status("cancel_me"))
+
 print()
 if FAILS:
     print(f"{len(FAILS)} 条失败：{FAILS}")

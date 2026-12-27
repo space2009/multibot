@@ -292,6 +292,17 @@ body::after {
   font-variant-numeric: tabular-nums;
 }
 
+/* 未读：人没当场看到的那些。位置在名字右边、折叠箭头左边，不压住「配置」。
+   两位数也不撑破行：min-width 撑成准圆，超三位才用 99+。 */
+.bot .unread {
+  flex: 0 0 auto; min-width: 18px; height: 18px; padding: 0 5px;
+  border-radius: 9px; background: var(--danger); color: #fff;
+  font-size: 11px; font-weight: 600; line-height: 18px; text-align: center;
+  font-variant-numeric: tabular-nums; letter-spacing: 0;
+  animation: unreadIn var(--d-base) var(--e-spring);
+}
+@keyframes unreadIn { from { transform: scale(.6); opacity: 0; } to { transform: none; opacity: 1; } }
+
 .bot-more {
   width: 22px; height: 22px; flex: 0 0 22px; border: 0; border-radius: 6px;
   background: transparent; display: grid; place-items: center;
@@ -1527,6 +1538,8 @@ select {
 [data-theme="dark"] .conn-badge.on { color: #7fd0a1; }
 [data-theme="dark"] .conn-badge.wait { background: rgba(255, 255, 255, .08); }
 .conn-meta { margin: 4px 0 0; font-size: 12px; color: var(--ink-3); }
+/* 列表里就一行进度：装程序 / 等扫码 / 没连上的原因，都收在这一行里 */
+.conn-line { margin: 4px 0 0; font-size: 12.5px; line-height: 1.5; color: var(--ink-2); }
 
 /* 详情：返回 → 概述 → 账号 → 动作 → 调用记录 */
 .conn-detail { display: flex; flex-direction: column; gap: 12px; align-items: flex-start; }

@@ -52,6 +52,9 @@ const state = {
   workerText: {},
   // 后端认的「这一轮在跑」的 bot id：/ai/bots 的 running。切走也准。
   runningBots: new Set(),
+  // 人这一侧的未读：键是 "bot:<id>" / "group:<id>"，值是 { count, preview, at, name }。
+  // 只有一处来源（/ai/notify），notify.js 每 5 秒刷一次，这里只负责画。
+  unread: {},
   // 按 cliId 缓存探测器结果：模型清单要 spawn 一次 CLI，不能每敲一下就探
   options: {},
   optionsAt: {},
@@ -569,6 +572,19 @@ async function toggleWorkerOutput(row) {
   if (state.workerOpen === row.id) renderBots();
 }
 
+/* 未读红点：数据只有 /ai/notify 一处（notify.js 每 5 秒一刷）。没有就返回 null，
+   行结构跟以前完全一样 —— 不为一个空 span 改动布局。 */
+function unreadBadge(kind, id) {
+  const row = state.unread[`${kind}:${id}`];
+  const n = Number(row && row.count) || 0;
+  if (!n) return null;
+  const badge = document.createElement("span");
+  badge.className = "unread";
+  badge.textContent = n > 99 ? "99+" : String(n);
+  badge.title = String((row && row.preview) || "");
+  return badge;
+}
+
 function renderBots() {
   const list = $("#botList");
   list.innerHTML = "";
@@ -609,6 +625,8 @@ function renderBots() {
     const folded = workersFolded(bot.id);
 
     li.append(av, txt);
+    const badge = unreadBadge("bot", bot.id);
+    if (badge) li.append(badge);
     if (workers.length) {
       // 有子行才给折叠箭头：没有 worker 的 bot 行跟原来一模一样。
       const fold = document.createElement("button");
@@ -746,7 +764,10 @@ function renderGroups() {
       '<svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor">' +
       '<circle cx="2.6" cy="7" r="1.15"/><circle cx="7" cy="7" r="1.15"/><circle cx="11.4" cy="7" r="1.15"/></svg>';
 
-    li.append(av, txt, more);
+    li.append(av, txt);
+    const badge = unreadBadge("group", group.id);
+    if (badge) li.append(badge);
+    li.append(more);
 
     li.addEventListener("click", (e) => {
       if (e.target.closest(".bot-more")) return;
@@ -788,6 +809,7 @@ async function loadGroups() {
 async function selectGroup(groupId) {
   state.currentGroupId = groupId;
   state.currentId = null;
+  if (typeof notifyRead === "function") notifyRead("group", groupId);
   await enterConversation();
 }
 
@@ -864,6 +886,7 @@ async function loadGroupMessages() {
 async function selectBot(botId) {
   state.currentId = botId;
   state.currentGroupId = null;
+  if (typeof notifyRead === "function") notifyRead("bot", botId);
   await enterConversation();
 }
 
@@ -4015,18 +4038,17 @@ $("#btnCaps").addEventListener("click", () => openCapStore());
 
 // 「技能 = 怎么做，连接 = 连哪里」。同一个弹窗两个 tab，不另开入口。
 // 连接器只做连接：凭证、登录态都在第三方 CLI / 官方 MCP 那边，这里只显示「通了没」。
+// 界面上只有一个按钮「连接」：装程序、开登录页、等授权全在这一下里走完。
 const CONN_STATUS = {
-  not_installed: ["未连接", "off"],
-  installed: ["待登录", "wait"],
-  connecting: ["连接中", "busy"],
   ready: ["已连接", "on"],
-  cli_missing: ["缺程序", "warn"],
+  connecting: ["连接中", "busy"],
 };
 
 const connState = {
   rows: [],
   busy: "",
-  detail: "",
+  progress: {},
+  openedFor: "",
   loaded: false,
   tab: (() => {
     try {
@@ -4052,7 +4074,7 @@ function setCapTab(tab) {
 }
 
 function connBadge(status) {
-  const [text, tone] = CONN_STATUS[status] || CONN_STATUS.not_installed;
+  const [text, tone] = CONN_STATUS[status] || ["未连接", "off"];
   const spin = status === "connecting" ? `<i class="conn-spin"></i>` : "";
   return `<span class="conn-badge ${tone}">${spin}${escapeHtml(text)}</span>`;
 }
@@ -4060,8 +4082,7 @@ function connBadge(status) {
 function connCountText() {
   if (!connState.rows.length) return "";
   const ready = connState.rows.filter((r) => r.status === "ready").length;
-  const installed = connState.rows.filter((r) => r.installed).length;
-  return `${ready}/${installed}`;
+  return `${ready}/${connState.rows.length}`;
 }
 
 async function loadConns() {
@@ -4079,8 +4100,42 @@ async function loadConns() {
   }
 }
 
+function connLine(row) {
+  const p = connState.progress[row.id] || {};
+  const stage = String(p.stage || "");
+  if (row.status === "ready") return "";
+  if (stage === "pack") return "正在装这个连接器…";
+  if (stage === "install") {
+    const cmd = (row.runtime || {}).cmd || "";
+    return `正在装它自己的程序${cmd ? `（${cmd}）` : ""}，可能要一两分钟…`;
+  }
+  if (stage === "login") {
+    if (p.qr) return `二维码在 ${p.qr}，扫一下就好`;
+    if (p.url) return "等你在浏览器里确认…";
+    return "等你在它弹出的窗口里确认…";
+  }
+  if (stage === "need_key") return "填一下它的 Key 就能用";
+  if (stage === "need_program") return p.error || "这条没给安装命令，得在它自己的页面装一次";
+  if (stage === "manual") return "它的登录在它自己的客户端里，登完再点一次「连接」";
+  if (stage === "failed" || stage === "cancelled") return p.error || "没连上，再点一次「连接」";
+  if (row.status === "connecting") return "连接中…";
+  return "";
+}
+
+function connActions(row) {
+  if (row.status === "ready") {
+    return `<button type="button" class="btn tiny ghost" data-act="remove">断开</button>`;
+  }
+  if (row.status === "connecting") {
+    return `<button type="button" class="btn tiny ghost" data-act="cancel">取消</button>`;
+  }
+  if (row.authType === "key") {
+    return `${connInputs(row.authFields)}<button type="button" class="btn tiny primary" data-act="auth-save">连接</button>`;
+  }
+  return `<button type="button" class="btn tiny primary" data-act="connect">连接</button>`;
+}
+
 function renderConns() {
-  connState.detail = "";
   const box = $("#connList");
   if (!connState.rows.length) {
     box.innerHTML = `<div class="empty"><span>清单里暂时没有可连接的通道。清单读不到时会退到程序自带的那份。</span></div>`;
@@ -4088,131 +4143,16 @@ function renderConns() {
   }
   box.innerHTML = connState.rows
     .map((row) => {
-      let action = "";
-      if (!row.installed) {
-        action = `<button type="button" class="btn tiny primary" data-act="connect">连接</button>`;
-      } else if (row.status === "connecting") {
-        action = `<button type="button" class="btn tiny" data-act="detail">看进度</button>
-          <button type="button" class="btn tiny ghost" data-act="login-cancel">取消</button>`;
-      } else if (row.status === "ready") {
-        action = `<button type="button" class="btn tiny" data-act="detail">管理</button>
-          <button type="button" class="btn tiny ghost" data-act="remove">断开</button>`;
-      } else {
-        action = `<button type="button" class="btn tiny primary" data-act="detail">去登录</button>
-          <button type="button" class="btn tiny ghost" data-act="remove">断开</button>`;
-      }
-      const runtime = row.runtime || {};
-      const meta = [
-        row.kind,
-        runtime.cmd ? `命令 ${runtime.cmd}${runtime.found ? "" : "（找不到）"}` : "",
-        row.mcp ? "MCP Server" : "",
-        row.accountLabel ? `账号 ${row.accountLabel}` : "",
-        row.orphan ? "清单已下架" : "",
-      ]
-        .filter(Boolean)
-        .join(" · ");
+      const line = connLine(row);
       return `<div class="cap-store-row conn-row" data-id="${escapeHtml(row.id)}">
         <div class="cap-store-main">
-          <div class="cap-store-title">${escapeHtml(row.name)}<em>v${escapeHtml(row.version)}</em>${connBadge(row.status)}</div>
-          <p class="cap-store-sum">${escapeHtml(row.summary || "（没写简介）")}</p>
-          <p class="conn-meta">${escapeHtml(meta)}</p>
+          <div class="cap-store-title">${escapeHtml(row.name)}${connBadge(row.status)}</div>
+          ${line ? `<p class="conn-line">${escapeHtml(line)}</p>` : ""}
         </div>
-        <div class="cap-store-actions">${action}</div>
+        <div class="cap-store-actions">${connActions(row)}</div>
       </div>`;
     })
     .join("");
-  const hot = connState.rows.find((r) => r.status === "connecting");
-  if (hot && !connPollTimer) connPollStart(hot.id);
-  if (!hot) connPollStop();
-}
-
-async function openConnDetail(id) {
-  const row = connState.rows.find((r) => r.id === id);
-  if (!row) return;
-  connState.detail = id;
-  const box = $("#connList");
-  box.innerHTML = `<div class="empty"><span>正在读取「${escapeHtml(row.name)}」…</span></div>`;
-  let audit = [];
-  try {
-    audit = (await api(`/ai/connectors/audit?id=${encodeURIComponent(id)}&limit=20`)).rows || [];
-  } catch (_) {
-    audit = [];
-  }
-  const runtime = row.runtime || {};
-  let skill = "";
-  try {
-    skill = ((await api(`/ai/connectors/env?id=${encodeURIComponent(id)}`)) || {}).skill || "";
-  } catch (_) {
-    skill = "";
-  }
-  const account = connAccount(row);
-  const logs = audit.length
-    ? audit
-        .slice()
-        .reverse()
-        .map(
-          (r) =>
-            `<div class="conn-log-row"><span>${escapeHtml(r.ts || "")}</span><span>${escapeHtml(r.action || "")}</span><em class="${r.code && r.code !== "ok" ? "bad" : "ok"}">${escapeHtml(r.code || "ok")}</em></div>`,
-        )
-        .join("")
-    : `<p class="conn-kv"><span>最近</span><b>还没有记录</b></p>`;
-
-  box.innerHTML = `<div class="conn-detail">
-    <button type="button" class="tiny-btn" data-act="back">← 返回列表</button>
-    <h3>${escapeHtml(row.name)} <em>v${escapeHtml(row.installedVersion || row.version)}</em> ${connBadge(row.status)}</h3>
-    <p class="note muted">${escapeHtml(row.summary || "")}</p>
-    <section>
-      <h4>概览</h4>
-      <p class="conn-kv"><span>类型</span><b>${escapeHtml(row.kind)}</b></p>
-      ${runtime.cmd ? `<p class="conn-kv"><span>命令</span><b>${escapeHtml(runtime.cmd)} ${runtime.found ? "✓ 在" : "✗ 找不到"}</b></p>` : ""}
-      ${row.mcp ? `<p class="conn-kv"><span>MCP</span><b>${escapeHtml(row.mcp)}</b></p>` : ""}
-    </section>
-    <section>
-      <h4>账号</h4>
-      ${account}
-    </section>
-    <section>
-      <h4>能力说明（连接器自带，引擎不解析）</h4>
-      ${skill
-        ? `<pre class="conn-skill">${escapeHtml(skill.slice(0, 3000))}</pre>`
-        : `<p class="conn-kv"><span>说明</span><b>没带</b></p>`}
-    </section>
-    <section>
-      <h4>记录</h4>
-      ${logs}
-    </section>
-  </div>`;
-  if (row.status === "connecting" && !connPollTimer) connPollStart(id);
-}
-
-function connAccount(row) {
-  const runtime = row.runtime || {};
-  const fields = row.authFields || [];
-  if (row.status === "cli_missing") {
-    return `<p class="conn-kv"><span>状态</span><b>缺程序</b></p>
-      <p class="note warn-text">本机找不到命令 <code>${escapeHtml(runtime.cmd || "")}</code>。这条的登录和调用都在它自己那边，先把它装上，回来这里会自动变「已连接」。</p>`;
-  }
-  if (row.status === "connecting") {
-    return `<p class="conn-kv"><span>状态</span><b>连接中</b></p>
-      <p class="note muted">已经在帮你跑它自己的登录命令：浏览器 / 二维码由它出，登完自动变「已连接」，这个窗口不用关。</p>
-      <div class="conn-field-actions"><button type="button" class="btn tiny ghost" data-act="login-cancel">取消</button></div>`;
-  }
-  if (row.authType === "key") {
-    const done = row.status === "ready";
-    return `<p class="conn-kv"><span>状态</span><b>${done ? "已保存" : "还没填 Key"}</b></p>
-      ${connInputs(fields)}
-      <p class="note muted">${escapeHtml(row.authHint || "Key 只存进本机凭证库，不入日志。")}</p>
-      <div class="conn-field-actions">
-        <button type="button" class="btn tiny primary" data-act="auth-save">${done ? "换一个 Key" : "保存 Key"}</button>
-      </div>`;
-  }
-  const done = row.status === "ready";
-  return `<p class="conn-kv"><span>状态</span><b>${done ? "已登录" : "还没登录"}</b></p>
-    <p class="note muted">${escapeHtml(row.authHint || "登录在它自己的客户端里，MultiBot 不碰你的账号。")}</p>
-    <div class="conn-field-actions">
-      <button type="button" class="btn tiny primary" data-act="login-start">${done ? "重新登录" : "连接"}</button>
-      <button type="button" class="btn tiny ghost" data-act="check">检查</button>
-    </div>`;
 }
 
 function connInputs(fields) {
@@ -4225,7 +4165,7 @@ function connInputs(fields) {
     .join("");
 }
 
-/* 连接中：每 2 秒问一次后端「回调到了没」，到了就自己变已连接，人不用再点任何按钮。 */
+/* 连接中：每 2 秒问一次后端进度（装程序 → 登录），到位就自己变已连接。 */
 let connPollTimer = 0;
 
 function connPollStop() {
@@ -4240,17 +4180,39 @@ function connPollStart(id) {
   connPollTimer = setInterval(async () => {
     let res = {};
     try {
-      res = await api(`/ai/connectors/auth/poll?id=${encodeURIComponent(id)}`);
+      res = await api(`/ai/connectors/connect/poll?id=${encodeURIComponent(id)}`);
     } catch (_) {
       return; // 后端一时没应答就下一轮再看，别打断人扫码
     }
-    if (res.status === "connecting") return;
-    connPollStop();
-    await loadConns();
-    if (connState.detail === id) await openConnDetail(id);
-    if (res.status === "ready") toast("已经连上");
-    else if (res.status === "installed") toast("登录没完成：再点一次「连接」");
-    else if (res.ok === false) toast(`没连上：${res.reason || res.error || ""}`);
+    const stage = String(res.stage || "");
+    connState.progress[id] = {
+      stage,
+      error: String(res.error || ""),
+      url: String(res.url || ""),
+      qr: String(res.qr || ""),
+    };
+    if (res.url && connState.openedFor !== id) {
+      connState.openedFor = id;
+      window.open(res.url, "_blank", "noopener");
+      toast("登录页已打开");
+    }
+    renderConns();
+    if (stage === "ready" || res.status === "ready") {
+      connPollStop();
+      const row = connState.rows.find((r) => r.id === id);
+      $("#connNote").textContent = `「${row?.name || id}」已连接`;
+      await loadConns();
+      toast(`已连接「${row?.name || id}」`);
+      return;
+    }
+    if (["failed", "need_program", "manual", "cancelled"].includes(stage)) {
+      connPollStop();
+      await loadConns();
+      const row = connState.rows.find((r) => r.id === id);
+      const why = String(res.error || "");
+      $("#connNote").textContent = why || `「${row?.name || id}」还没连上：再点一次「连接」`;
+      if (why) toast(why);
+    }
   }, 2000);
 }
 
@@ -4262,74 +4224,32 @@ async function connAction(id, act, extra = {}) {
   connState.busy = id;
   try {
     if (act === "connect") {
+      connState.openedFor = "";
+      connState.progress[id] = { stage: "pack" };
+      renderConns();
       note.textContent = `正在连接「${row.name}」…`;
-      await post("/ai/connectors/install", { id });
-      await loadConns();
-      const fresh = connState.rows.find((r) => r.id === id);
-      const st = String(fresh?.status || "");
-      if (st === "cli_missing") {
-        note.textContent = `「${row.name}」连上了，但本机缺命令 ${(fresh?.runtime || {}).cmd || ""}：装上它才真能用`;
-        toast(`缺程序：${(fresh?.runtime || {}).cmd || ""}`);
-      } else if (st === "ready") {
-        note.textContent = `「${row.name}」已连接`;
-        toast(`已连接「${row.name}」`);
-      } else {
-        note.textContent = `「${row.name}」已连上清单，去登录一次就成了`;
-        await openConnDetail(id);
-        if (row.authType === "cli") {
-          try {
-            await connAction(id, "login-start");
-          } catch (_) {
-            note.textContent = `「${row.name}」已连上清单；它的登录要去它自己的客户端做，回来点「检查」`;
-          }
-        }
-        return;
-      }
-      await openConnDetail(id);
-    } else if (act === "remove") {
-      await post("/ai/connectors/remove", { id });
-      await loadConns();
-      toast(`已断开「${row.name}」`);
+      const started = await post("/ai/connectors/connect", { id });
+      if (started.ok === false) throw new Error(started.reason || "起不了连接流程");
+      connPollStart(id);
     } else if (act === "auth-save") {
       const res = await post("/ai/connectors/auth", { id, fields: extra.fields || {} });
       if (res.ok === false) throw new Error(res.error?.message || "Key 没存上");
       await loadConns();
-      toast(`「${row.name}」Key 已存本机`);
-      await openConnDetail(id);
-    } else if (act === "login-start") {
-      const started = await post("/ai/connectors/auth/start", { id });
-      if (started.ok === false) {
-        const why = String(started.reason || started.error?.message || "起不了登录命令");
-        if (why.includes("没有可自动执行的登录命令")) {
-          note.textContent = why;
-          toast("这条要在它自己的客户端登录");
-          await openConnDetail(id);
-          return;
-        }
-        throw new Error(why);
-      }
-      if (started.url) window.open(started.url, "_blank", "noopener");
-      note.textContent = started.url
-        ? `已在浏览器打开「${row.name}」登录页，登完自动变已连接`
-        : started.qr
-          ? `「${row.name}」二维码已出：${started.qr}`
-          : `「${row.name}」登录命令已启动，按它的提示完成授权`;
-      toast(started.url ? "登录页已打开" : "登录命令已启动");
-      await loadConns();
-      await openConnDetail(id);
-      connPollStart(id);
-    } else if (act === "check") {
-      note.textContent = `正在问「${row.name}」自己的登录状态…`;
-      const res = await api(`/ai/connectors/check?id=${encodeURIComponent(id)}`);
-      await loadConns();
-      await openConnDetail(id);
-      toast(res.status === "ready" ? `「${row.name}」已登录` : `「${row.name}」还没登录`);
-    } else if (act === "login-cancel") {
+      connState.progress[id] = {};
+      note.textContent = `「${row.name}」Key 已存本机`;
+      toast(`已连接「${row.name}」`);
+    } else if (act === "cancel") {
       connPollStop();
-      await post("/ai/connectors/auth/cancel", { id });
+      connState.progress[id] = { stage: "cancelled" };
+      await post("/ai/connectors/connect/cancel", { id });
       await loadConns();
-      await openConnDetail(id);
-      toast(`已取消「${row.name}」的登录`);
+      toast(`已取消「${row.name}」`);
+    } else if (act === "remove") {
+      connPollStop();
+      connState.progress[id] = {};
+      await post("/ai/connectors/remove", { id });
+      await loadConns();
+      toast(`已断开「${row.name}」`);
     }
   } catch (err) {
     note.textContent = `操作失败：${err.message}`;
@@ -4350,16 +4270,8 @@ $("#connList").addEventListener("click", async (e) => {
   if (!btn) return;
   const act = btn.dataset.act;
   const row = btn.closest(".cap-store-row");
-  const id = row?.dataset.id || connState.detail;
+  const id = row?.dataset.id;
   if (!id) return;
-  if (act === "back") {
-    renderConns();
-    return;
-  }
-  if (act === "detail") {
-    await openConnDetail(id);
-    return;
-  }
   if (act === "remove") {
     const item = connState.rows.find((r) => r.id === id);
     askConfirm(

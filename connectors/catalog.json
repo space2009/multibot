@@ -1,5 +1,5 @@
 {
-  "version": "2.0.0",
+  "version": "2.1.0",
   "connectors": [
     {
       "id": "jimeng",
@@ -22,7 +22,12 @@
         "auth": {
           "type": "cli",
           "status": {
-            "argv": ["auth", "account", "--format", "json"]
+            "argv": [
+              "auth",
+              "account",
+              "--format",
+              "json"
+            ]
           },
           "hint": "即梦的登录在 dreamina-canvas 自己的客户端里做。装好它、在里面登录一次，回这里点「检查」即可；积分/会员也在它那边扣。"
         },
@@ -35,7 +40,7 @@
     {
       "id": "douyin",
       "name": "抖音",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "summary": "抖音开放平台官方 CLI：扫码登录，账号信息与接口调用都在 douyin-open-cli 里",
       "kind": "cli",
       "manifest": {
@@ -43,20 +48,33 @@
         "id": "douyin",
         "name": "抖音",
         "vendor": "抖音开放平台",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "summary": "抖音开放平台官方 CLI：扫码登录，账号信息与接口调用都在 douyin-open-cli 里",
         "kind": "cli",
         "entry": {
           "cmd": "douyin-open-cli",
-          "external": true
+          "external": true,
+          "install": {
+            "kind": "ps1",
+            "url": "https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/install.ps1",
+            "args": [
+              "-AddToPath"
+            ]
+          }
         },
         "auth": {
           "type": "cli",
           "login": {
-            "argv": ["auth", "login"]
+            "argv": [
+              "auth",
+              "login"
+            ]
           },
           "status": {
-            "argv": ["auth", "status"]
+            "argv": [
+              "auth",
+              "status"
+            ]
           },
           "hint": "点「连接」会跑官方 CLI 的 auth login，出二维码图，用抖音 App 扫一下即可。官方登录态只有 1 天，过期重扫。"
         },
@@ -69,7 +87,7 @@
     {
       "id": "doudian",
       "name": "抖店",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "summary": "抖店开放平台官方 CLI：选账号确认授权，接口按 path 直接调",
       "kind": "cli",
       "manifest": {
@@ -77,20 +95,33 @@
         "id": "doudian",
         "name": "抖店",
         "vendor": "抖店开放平台",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "summary": "抖店开放平台官方 CLI：选账号确认授权，接口按 path 直接调",
         "kind": "cli",
         "entry": {
           "cmd": "doudian-open-cli",
-          "external": true
+          "external": true,
+          "install": {
+            "kind": "npm",
+            "package": "@bytedance/doudian-open-cli"
+          }
         },
         "auth": {
           "type": "cli",
           "login": {
-            "argv": ["init", "--kind", "authorized"]
+            "argv": [
+              "init",
+              "--kind",
+              "authorized"
+            ]
           },
           "status": {
-            "argv": ["auth", "status", "--output", "json"]
+            "argv": [
+              "auth",
+              "status",
+              "--output",
+              "json"
+            ]
           },
           "hint": "点「连接」会开浏览器让你登录抖店后台、勾选要授权的店铺再点确认（就是豆包那个体验）。不需要填 app_key / shop_id，也不用管签名。"
         },
@@ -103,7 +134,7 @@
     {
       "id": "feishu",
       "name": "飞书",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "summary": "飞书官方 CLI：消息、文档、多维表格、表格、幻灯片、日历、邮箱、任务、会议、知识库",
       "kind": "cli",
       "manifest": {
@@ -111,20 +142,34 @@
         "id": "feishu",
         "name": "飞书",
         "vendor": "飞书",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "summary": "飞书官方 CLI：消息、文档、多维表格、表格、幻灯片、日历、邮箱、任务、会议、知识库",
         "kind": "cli",
         "entry": {
           "cmd": "lark-cli",
-          "external": true
+          "external": true,
+          "install": {
+            "kind": "npx",
+            "package": "@larksuite/cli@latest",
+            "args": [
+              "install"
+            ]
+          }
         },
         "auth": {
           "type": "cli",
           "login": {
-            "argv": ["auth", "login", "--recommend"]
+            "argv": [
+              "auth",
+              "login",
+              "--recommend"
+            ]
           },
           "status": {
-            "argv": ["auth", "status"]
+            "argv": [
+              "auth",
+              "status"
+            ]
           },
           "hint": "第一次用要先跑一次 `lark-cli config init`（引导建或绑一个自建应用），再点连接做用户授权。授权完 AI 就能以你的身份读日程、消息、文档。"
         },
@@ -137,7 +182,7 @@
     {
       "id": "dingtalk",
       "name": "钉钉",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "summary": "钉钉官方 CLI（dws）：扫码登录后建应用、配权限、发消息都在命令行里",
       "kind": "cli",
       "manifest": {
@@ -145,20 +190,30 @@
         "id": "dingtalk",
         "name": "钉钉",
         "vendor": "钉钉",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "summary": "钉钉官方 CLI（dws）：扫码登录后建应用、配权限、发消息都在命令行里",
         "kind": "cli",
         "entry": {
           "cmd": "dws",
-          "external": true
+          "external": true,
+          "install": {
+            "kind": "ps1",
+            "url": "https://raw.githubusercontent.com/DingTalk-Real-AI/dingtalk-workspace-cli/main/scripts/install.ps1"
+          }
         },
         "auth": {
           "type": "cli",
           "login": {
-            "argv": ["auth", "login"]
+            "argv": [
+              "auth",
+              "login"
+            ]
           },
           "status": {
-            "argv": ["auth", "status"]
+            "argv": [
+              "auth",
+              "status"
+            ]
           },
           "hint": "点「连接」会跑 dws auth login，扫码/浏览器授权由它自己完成；不需要填 AppKey/AppSecret。"
         },
@@ -171,7 +226,7 @@
     {
       "id": "ark",
       "name": "火山方舟",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "summary": "火山方舟官方 CLI（arkcli）：模型调用、接入点管理、内容生成、用量账单",
       "kind": "cli",
       "manifest": {
@@ -179,20 +234,31 @@
         "id": "ark",
         "name": "火山方舟",
         "vendor": "火山引擎",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "summary": "火山方舟官方 CLI（arkcli）：模型调用、接入点管理、内容生成、用量账单",
         "kind": "cli",
         "entry": {
           "cmd": "arkcli",
-          "external": true
+          "external": true,
+          "install": {
+            "kind": "npm",
+            "package": "@volcengine/ark-cli"
+          }
         },
         "auth": {
           "type": "cli",
           "login": {
-            "argv": ["auth", "login", "volc-sso"]
+            "argv": [
+              "auth",
+              "login",
+              "volc-sso"
+            ]
           },
           "status": {
-            "argv": ["auth", "status"]
+            "argv": [
+              "auth",
+              "status"
+            ]
           },
           "hint": "点「连接」走火山 SSO 浏览器登录。装完可以用 `arkcli +connect` 把方舟能力装进 worker。"
         },
@@ -205,7 +271,7 @@
     {
       "id": "bailian",
       "name": "阿里百炼",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "summary": "阿里百炼官方 CLI（bl）：通义万相出图、图生视频（带口播驱动口型）、参考生视频、任务与产物",
       "kind": "cli",
       "manifest": {
@@ -213,20 +279,33 @@
         "id": "bailian",
         "name": "阿里百炼",
         "vendor": "阿里云",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "summary": "阿里百炼官方 CLI（bl）：通义万相出图、图生视频（带口播驱动口型）、参考生视频、任务与产物",
         "kind": "cli",
         "entry": {
           "cmd": "bl",
-          "external": true
+          "external": true,
+          "install": {
+            "kind": "ps1",
+            "url": "https://bailian.aliyun.com/cli/install.ps1"
+          }
         },
         "auth": {
           "type": "cli",
           "login": {
-            "argv": ["auth", "login", "--oauth"]
+            "argv": [
+              "auth",
+              "login",
+              "--oauth"
+            ]
           },
           "status": {
-            "argv": ["auth", "status", "--output", "json"]
+            "argv": [
+              "auth",
+              "status",
+              "--output",
+              "json"
+            ]
           },
           "hint": "点「连接」走百炼内置 OAuth（浏览器），换回 STS 后控制台与 OpenAPI 都通。也可以自己在终端 `bl auth login --api-key <Key>`。"
         },

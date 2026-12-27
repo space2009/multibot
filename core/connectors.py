@@ -30,6 +30,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.request
@@ -178,6 +179,8 @@ class ConnectorStore:
         self.catalog_url = catalog_url or DEFAULT_CATALOG
         # 登录子进程活在内存里：进程一退就中断，不留半截。
         self._login: dict[str, dict[str, Any]] = {}
+        # 一键连接的进度（装程序 → 登录），同样只在内存里。
+        self._connect: dict[str, dict[str, Any]] = {}
         # CLI 的 status 结果缓存：列表一次要问七八条，不能每次都起进程。
         self._status_cache: dict[str, tuple[float, str]] = {}
 
@@ -451,6 +454,8 @@ class ConnectorStore:
         / key 型则是声明的字段都齐了。
         """
         handle = _conn_id(cid)
+        if str((self._connect.get(handle) or {}).get("stage") or "") in ("start", "pack", "install"):
+            return "connecting"
         manifest = self.manifest(handle)
         if manifest is None:
             return "not_installed"
@@ -848,6 +853,216 @@ class ConnectorStore:
             except Exception:  # noqa: BLE001
                 pass
 
+    # ------------------------------------------------------------ 一键连接
+    #
+    # 界面上只有「连接」一个按钮，这条链自己走完：落包 → 缺程序就按连接器声明的
+    # 官方安装命令装 → 跑它自己的登录 → 轮询到登录态。人只在浏览器/扫码里点一下。
+
+    def _program_missing(self, manifest: Mapping[str, Any]) -> bool:
+        runtime = self._runtime(manifest)
+        return bool(runtime) and not runtime.get("found")
+
+    def _install_spec(self, manifest: Mapping[str, Any]) -> dict[str, Any]:
+        return dict(((manifest.get("entry") or {}).get("install") or {}))
+
+    def _run_install(self, manifest: Mapping[str, Any], slot: dict[str, Any]) -> bool:
+        """按连接器自己声明的官方方式装它的 CLI；输出收进 slot["tail"] 供界面显示。"""
+        spec = self._install_spec(manifest)
+        kind = str(spec.get("kind") or "")
+        argv: list[str] = []
+        tmp = ""
+        if kind == "npm":
+            package = str(spec.get("package") or "")
+            npm = shutil.which("npm.cmd") or shutil.which("npm")
+            if not package or not npm:
+                slot["error"] = "本机没有 npm，装不了 " + (package or "这个命令")
+                return False
+            extra = [str(a) for a in (spec.get("args") or [])]
+            if os.name == "nt":
+                argv = ["cmd", "/c", npm, "install", "-g", package, *extra]
+            else:
+                argv = [npm, "install", "-g", package, *extra]
+        elif kind == "npx":
+            # 官方只给了 npx 跑一次的安装方式（如飞书 @larksuite/cli），照它来。
+            package = str(spec.get("package") or "")
+            npx = shutil.which("npx.cmd") or shutil.which("npx")
+            if not package or not npx:
+                slot["error"] = "本机没有 npx，装不了 " + (package or "这个命令")
+                return False
+            extra = [str(a) for a in (spec.get("args") or [])]
+            if os.name == "nt":
+                argv = ["cmd", "/c", npx, "-y", package, *extra]
+            else:
+                argv = [npx, "-y", package, *extra]
+        elif kind == "ps1":
+            url = str(spec.get("url") or "")
+            if os.name != "nt" or not url:
+                slot["error"] = "这个安装命令只支持 Windows PowerShell"
+                return False
+            fd, tmp = tempfile.mkstemp(prefix="mb-conn-", suffix=".ps1")
+            os.close(fd)
+            try:
+                with urllib.request.urlopen(url, timeout=60) as resp, open(tmp, "wb") as fh:  # noqa: S310
+                    shutil.copyfileobj(resp, fh)
+            except OSError as exc:
+                slot["error"] = f"下载安装脚本失败：{exc}"
+                return False
+            argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", tmp,
+                    *[str(a) for a in (spec.get("args") or [])]]
+        else:
+            slot["error"] = "这条连接器没声明安装方式"
+            return False
+
+        try:
+            proc = subprocess.Popen(  # noqa: S603 - 命令来自清单，不是用户输入拼出来的
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=str(Path.home()),
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                slot.setdefault("lines", []).append(line.rstrip())
+                del slot["lines"][:-40]
+            code = proc.wait(timeout=600)
+        except (OSError, subprocess.SubprocessError) as exc:
+            slot["error"] = f"安装命令没跑起来：{exc}"
+            return False
+        finally:
+            if tmp:
+                Path(tmp).unlink(missing_ok=True)
+        if code != 0:
+            slot["error"] = f"安装命令退出码 {code}"
+            return False
+        return True
+
+    def _adopt_bin_dir(self, manifest: Mapping[str, Any]) -> None:
+        """装完的新目录不在当前进程的 PATH 里（第三方只改用户 PATH）：把它接上。"""
+        cmd = str((self._runtime(manifest) or {}).get("cmd") or "")
+        if not cmd or shutil.which(cmd):
+            return
+        for raw in ("%APPDATA%\\npm", "%LOCALAPPDATA%\\douyin-open-cli\\bin",
+                    "%USERPROFILE%\\.local\\bin", "%LOCALAPPDATA%\\Microsoft\\WindowsApps"):
+            folder = Path(os.path.expandvars(raw))
+            if not folder.is_dir():
+                continue
+            names = [cmd + ext for ext in (".exe", ".cmd", ".bat")] if os.name == "nt" else [cmd]
+            if any((folder / name).exists() for name in names):
+                os.environ["PATH"] = str(folder) + os.pathsep + os.environ.get("PATH", "")
+                return
+
+    def connect_start(self, cid: str) -> dict[str, Any]:
+        """点「连接」：落包 → 缺程序就装 → 跑它自己的登录，全程后台走。"""
+        handle = _conn_id(cid)
+        if not any(r["id"] == handle for r in self.catalog()["connectors"]):
+            raise KeyError(f"没有装这个连接器：{handle}")
+        self.login_cancel(handle)
+        slot: dict[str, Any] = {"stage": "start", "lines": [], "error": "", "url": "", "qr": "", "at": _now()}
+        self._connect[handle] = slot
+        threading.Thread(
+            target=self._connect_run, args=(handle,), daemon=True, name=f"conn-connect-{handle}"
+        ).start()
+        self._audit(handle, "connect", "started")
+        return {"ok": True, "id": handle, "stage": "start"}
+
+    def _connect_run(self, cid: str) -> None:
+        slot = self._connect.get(cid) or {}
+        if not slot:
+            return
+        try:
+            row = next((r for r in self.catalog()["connectors"] if r["id"] == cid), None)
+            if row is None:
+                slot["stage"] = "failed"
+                slot["error"] = "清单里没有这条连接器"
+                return
+            if not row.get("installed") or row.get("update"):
+                slot["stage"] = "pack"
+                self.install(cid)
+                self._audit(cid, "connect.pack", "ok")
+            manifest = self.manifest(cid)
+            if manifest is None:
+                slot["stage"] = "failed"
+                slot["error"] = "包没落下来"
+                return
+            if self._program_missing(manifest):
+                cmd = str((self._runtime(manifest) or {}).get("cmd") or "")
+                if not self._install_spec(manifest):
+                    slot["stage"] = "need_program"
+                    slot["error"] = f"本机没有 {cmd}，这条没给安装命令，得在它自己的页面装一次"
+                    self._audit(cid, "connect", "need_program")
+                    return
+                slot["stage"] = "install"
+                self._audit(cid, "install.cli", "started")
+                ok = self._run_install(manifest, slot)
+                self.invalidate(cid)
+                if ok and self._program_missing(manifest):
+                    self._adopt_bin_dir(manifest)
+                    self.invalidate(cid)
+                if not ok or self._program_missing(manifest):
+                    slot["stage"] = "failed"
+                    slot["error"] = slot.get("error") or f"装 {cmd} 之后还是找不到它"
+                    self._audit(cid, "install.cli", "failed")
+                    return
+                self.invalidate(cid)
+                self._audit(cid, "install.cli", "ok")
+            auth = manifest.get("auth") or {}
+            slot["stage"] = "checking"
+            if str(auth.get("type") or "") == "key":
+                slot["stage"] = "ready" if self.status(cid) == "ready" else "need_key"
+                return
+            if self.login_argv(cid, manifest):
+                res = self.login_start(cid)
+                slot.update(stage="login", url=res.get("url") or "",
+                            qr=res.get("qr") or "", tail=res.get("tail") or "")
+                return
+            # 没声明登录命令：只能问它自己登没登
+            slot["stage"] = "ready" if self.check(cid).get("status") == "ready" else "manual"
+        except Exception as exc:  # noqa: BLE001 - 整条链失败要如实回给界面
+            slot["stage"] = "failed"
+            slot["error"] = str(exc)
+
+    def connect_poll(self, cid: str) -> dict[str, Any]:
+        handle = _conn_id(cid)
+        slot = self._connect.get(handle)
+        if slot is None:
+            return {"ok": True, "id": handle, "stage": "", "status": self.status(handle)}
+        stage = str(slot.get("stage") or "")
+        if stage == "login":
+            res = self.login_poll(handle)
+            for key in ("url", "qr", "tail"):
+                if res.get(key):
+                    slot[key] = res[key]
+            if res.get("status") != "connecting":
+                if res.get("status") == "ready":
+                    slot["stage"] = "ready"
+                else:
+                    slot["stage"] = "failed"
+                    slot["error"] = "登录没完成：再点一次「连接」"
+        elif stage == "install":
+            slot["stage"] = "install"
+        return {
+            "ok": True,
+            "id": handle,
+            "stage": str(slot.get("stage") or ""),
+            "status": self.status(handle),
+            "url": str(slot.get("url") or ""),
+            "qr": str(slot.get("qr") or ""),
+            "error": str(slot.get("error") or ""),
+            "tail": "\n".join((slot.get("lines") or [])[-6:]) or str(slot.get("tail") or ""),
+        }
+
+    def connect_cancel(self, cid: str) -> dict[str, Any]:
+        handle = _conn_id(cid)
+        self.login_cancel(handle)
+        slot = self._connect.get(handle)
+        if slot is not None and slot.get("stage") in ("start", "install", "login"):
+            slot["stage"] = "cancelled"
+        return {"ok": True, "id": handle, "status": self.status(handle)}
+
     def check(self, cid: str) -> dict[str, Any]:
         """只问一次它自己的 status，结果写进缓存。这不是连通性探测。"""
         handle = _conn_id(cid)
@@ -1094,6 +1309,25 @@ def attach_connector_routes(app: Any, *, store: ConnectorStore) -> None:
                                                   label=str(payload.get("label") or ""))}
         except (ValueError, KeyError) as exc:
             return _bad(exc)
+
+    @app.post("/ai/connectors/connect", name="conn.connect")
+    def conn_connect(payload: dict[str, Any]) -> Any:
+        """界面上唯一那个按钮：缺程序就先装程序，再跑它自己的登录。"""
+        try:
+            return store.connect_start(str(payload.get("id") or ""))
+        except (ValueError, KeyError) as exc:
+            return _bad(exc, 404)
+
+    @app.get("/ai/connectors/connect/poll", name="conn.connect.poll")
+    def conn_connect_poll(id: str = "") -> Any:
+        return store.connect_poll(id)
+
+    @app.post("/ai/connectors/connect/cancel", name="conn.connect.cancel")
+    def conn_connect_cancel(payload: dict[str, Any]) -> Any:
+        try:
+            return store.connect_cancel(str(payload.get("id") or ""))
+        except (ValueError, KeyError) as exc:
+            return _bad(exc, 404)
 
     @app.post("/ai/connectors/auth/start", name="conn.auth.start")
     def conn_auth_start(payload: dict[str, Any]) -> Any:
