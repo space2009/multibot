@@ -517,7 +517,7 @@ class CrewStore:
             return ""
 
     def _conn_usable(self, cid: str) -> bool:
-        """口径跟连接器自己的 usable() 一致：ready 和 configured（存了 Key 还没真调）都算能调。"""
+        """口径跟连接器自己的 usable() 一致：ready 与 connecting 才算能调（装了没登录不算）。"""
         if self.connectors is None:
             return False
         try:

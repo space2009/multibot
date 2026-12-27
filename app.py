@@ -141,6 +141,8 @@ def build_app() -> FastAPI:
     # 上一个后端留下的 worker 都是孤儿：先杀进程树再收账，别让它们继续改文件。
     workers.startup_reconcile()
     # 把 multibot 命令写到状态目录，对话回合的 CLI 靠 PATH 找到它拿 spawn/reply 这批工具。
+    # 连接器注入同一处交给它：已连接的第三方命令/Key/MCP 配置就是这么到 worker 手上的。
+    chat.connector_env_provider = connectors.all_env
     try:
         chat.tools_bin = workers.write_tool_shims()
         chat.worker_api = workers.api_base()

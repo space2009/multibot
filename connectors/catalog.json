@@ -1,699 +1,277 @@
 {
-  "version": "1.0.4",
+  "version": "2.0.0",
   "connectors": [
     {
       "id": "jimeng",
       "name": "即梦",
-      "version": "1.0.0",
-      "summary": "即梦画布：图片/视频/音频生成，账号授权 + 积分制",
+      "version": "2.0.0",
+      "summary": "即梦画布：出图、出片、等任务、下产物。登录与积分都在 dreamina-canvas 自己那边",
       "kind": "cli",
       "manifest": {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "id": "jimeng",
         "name": "即梦",
         "vendor": "即梦AI",
-        "version": "1.0.0",
-        "summary": "即梦画布：图片/视频/音频生成，账号授权 + 积分制",
+        "version": "2.0.0",
+        "summary": "即梦画布：出图、出片、等任务、下产物。登录与积分都在 dreamina-canvas 自己那边",
         "kind": "cli",
-        "auth": {
-          "type": "cli",
-          "hint": "先装 dreamina-canvas 并在它里面登录，再回这里点「验证」跑一次 account",
-          "verifyAction": "account"
-        },
-        "runtime": {
-          "requires": "none",
-          "isolated": true
-        },
         "entry": {
           "cmd": "dreamina-canvas",
           "external": true
         },
-        "actions": [
-          {
-            "id": "account",
-            "title": "查账号与积分",
-            "readonly": true,
-            "timeout": 60,
-            "argv": [
-              "auth",
-              "account",
-              "--format",
-              "json"
-            ]
-          },
-          {
-            "id": "models",
-            "title": "列可用图片模型",
-            "readonly": true,
-            "timeout": 120,
-            "argv": [
-              "model",
-              "ls",
-              "--type",
-              "image"
-            ]
-          },
-          {
-            "id": "image",
-            "title": "出图（画布节点）",
-            "readonly": false,
-            "timeout": 600,
-            "argv": [
-              "node",
-              "create",
-              "image",
-              "--project-id",
-              "{project}",
-              "--mode",
-              "{mode}",
-              "--model",
-              "{model}",
-              "--ratio",
-              "{ratio}",
-              "--resolution",
-              "{resolution}",
-              "--count",
-              "{count}",
-              "--prompt",
-              "{prompt}",
-              "--run",
-              "--non-interactive",
-              "--format",
-              "json"
-            ]
-          },
-          {
-            "id": "wait",
-            "title": "等待生成完成",
-            "readonly": true,
-            "timeout": 900,
-            "argv": [
-              "operation",
-              "wait",
-              "{submit}",
-              "--project-id",
-              "{project}",
-              "--format",
-              "json"
-            ]
-          },
-          {
-            "id": "download",
-            "title": "下载产物",
-            "readonly": true,
-            "timeout": 600,
-            "argv": [
-              "resource",
-              "download",
-              "{resource}",
-              "--project-id",
-              "{project}",
-              "--output",
-              "{out}",
-              "--format",
-              "json"
-            ]
-          }
-        ],
-        "errors": {
-          "需要登录": "AUTH_EXPIRED",
-          "登录": "AUTH_EXPIRED",
-          "积分": "QUOTA",
-          "会员": "PERM_DENIED"
-        }
-      }
-    },
-    {
-      "id": "ark",
-      "name": "火山方舟",
-      "version": "1.0.0",
-      "summary": "Seedream 图片生成，按量计费，独立 API Key",
-      "kind": "http",
-      "manifest": {
-        "schemaVersion": 1,
-        "id": "ark",
-        "name": "火山方舟",
-        "vendor": "火山引擎",
-        "version": "1.0.0",
-        "summary": "Seedream 图片生成，按量计费，独立 API Key",
-        "kind": "http",
         "auth": {
-          "type": "apikey",
-          "header": "Authorization",
-          "prefix": "Bearer ",
-          "fields": [
-            {
-              "key": "api_key",
-              "label": "API Key",
-              "secret": true
-            }
-          ]
-        },
-        "runtime": {
-          "requires": "none"
-        },
-        "entry": {
-          "baseUrl": "https://ark.cn-beijing.volces.com/api/v3"
-        },
-        "actions": [
-          {
-            "id": "image",
-            "title": "图片生成（images/generations）",
-            "readonly": false,
-            "method": "POST",
-            "path": "/images/generations",
-            "timeout": 180
-          }
-        ],
-        "errors": {
-          "Throttling": "RATE_LIMIT",
-          "quota": "QUOTA",
-          "AuthenticationError": "AUTH_EXPIRED"
-        }
-      }
-    },
-    {
-      "id": "bailian",
-      "name": "阿里百炼",
-      "version": "1.2.0",
-      "summary": "通义万相 / 千问图像 / 图生视频（可带口播音频驱动口型）/ 参考生视频（锁角色与音色，自演音轨），异步任务制",
-      "kind": "http",
-      "manifest": {
-        "schemaVersion": 1,
-        "id": "bailian",
-        "name": "阿里百炼",
-        "vendor": "阿里云",
-        "version": "1.2.0",
-        "summary": "通义万相 / 千问图像 / 图生视频（可带口播音频驱动口型）/ 参考生视频（锁角色与音色，自演音轨），异步任务制",
-        "kind": "http",
-        "auth": {
-          "type": "apikey",
-          "header": "Authorization",
-          "prefix": "Bearer ",
-          "fields": [
-            {
-              "key": "api_key",
-              "label": "DashScope API Key",
-              "secret": true
-            }
-          ]
-        },
-        "runtime": {
-          "requires": "none"
-        },
-        "entry": {
-          "baseUrl": "https://dashscope.aliyuncs.com/api/v1"
-        },
-        "actions": [
-          {
-            "id": "wanx",
-            "title": "提交任务（通义万相 wan2.5 及以下）",
-            "readonly": false,
-            "method": "POST",
-            "path": "/services/aigc/text2image/image-synthesis",
-            "headers": {
-              "X-DashScope-Async": "enable"
-            },
-            "timeout": 120
+          "type": "cli",
+          "status": {
+            "argv": ["auth", "account", "--format", "json"]
           },
-          {
-            "id": "wanx26",
-            "title": "提交任务（通义万相 wan2.6 系列）",
-            "readonly": false,
-            "method": "POST",
-            "path": "/services/aigc/multimodal-generation/generation",
-            "headers": {
-              "X-DashScope-Async": "enable"
-            },
-            "timeout": 120
-          },
-          {
-            "id": "qwen",
-            "title": "提交任务（千问图像 qwen-image 系列）",
-            "readonly": false,
-            "method": "POST",
-            "path": "/services/aigc/image-generation/generation",
-            "headers": {
-              "X-DashScope-Async": "enable"
-            },
-            "timeout": 120
-          },
-          {
-            "id": "task",
-            "title": "查任务（拿图/片 URL）",
-            "readonly": true,
-            "method": "GET",
-            "path": "/tasks/{task_id}",
-            "timeout": 60
-          },
-          {
-            "id": "i2v",
-            "title": "图生视频（可带口播音频驱动口型）",
-            "readonly": false,
-            "method": "POST",
-            "path": "/services/aigc/video-generation/video-synthesis",
-            "headers": {
-              "X-DashScope-Async": "enable",
-              "X-DashScope-OssResourceResolve": "enable"
-            },
-            "timeout": 120
-          },
-          {
-            "id": "r2v",
-            "title": "参考生视频（参考角色图锁脸 + 参考音色，一镜一人说话，自演音轨）",
-            "readonly": false,
-            "method": "POST",
-            "path": "/services/aigc/video-generation/video-synthesis",
-            "headers": {
-              "X-DashScope-Async": "enable",
-              "X-DashScope-OssResourceResolve": "enable"
-            },
-            "timeout": 180
-          },
-          {
-            "id": "upload",
-            "title": "上传本机文件换 48 小时临时 URL",
-            "readonly": false,
-            "uploadStyle": "dashscope",
-            "policyUrl": "https://dashscope.aliyuncs.com/api/v1/uploads",
-            "model": "wan2.6-i2v-flash",
-            "expiresIn": 172800,
-            "timeout": 300
-          }
-        ],
-        "errors": {
-          "Arrearage": "QUOTA",
-          "AllocationQuota": "QUOTA",
-          "Throttling": "RATE_LIMIT",
-          "InvalidApiKey": "AUTH_EXPIRED",
-          "DataInspectionFailed": "PERM_DENIED",
-          "does not support synchronous": "UPSTREAM"
-        }
-      }
-    },
-    {
-      "id": "dingtalk",
-      "name": "钉钉",
-      "version": "1.0.0",
-      "summary": "钉钉扫码授权（OAuth2），连完能读你自己的通讯录信息",
-      "kind": "http",
-      "manifest": {
-        "schemaVersion": 1,
-        "id": "dingtalk",
-        "name": "钉钉",
-        "vendor": "钉钉",
-        "version": "1.0.0",
-        "summary": "钉钉扫码授权（OAuth2），连完能读你自己的通讯录信息",
-        "kind": "http",
-        "auth": {
-          "type": "oauth2",
-          "authorizeUrl": "https://login.dingtalk.com/oauth2/auth",
-          "tokenUrl": "https://api.dingtalk.com/v1.0/oauth2/userAccessToken",
-          "scope": "openid corpid",
-          "extraAuthParams": {
-            "prompt": "consent"
-          },
-          "redirectPort": 17655,
-          "redirectPath": "/cb",
-          "codeParam": "authCode",
-          "tokenBody": "json",
-          "tokenGrant": "authorization_code",
-          "tokenMap": {
-            "access": "accessToken",
-            "refresh": "refreshToken",
-            "expire": "expireIn"
-          },
-          "tokenHeader": "x-acs-dingtalk-access-token",
-          "tokenPrefix": "",
-          "verifyAction": "me",
-          "clientIdKey": "client_id",
-          "clientSecretKey": "client_secret",
-          "fields": [
-            {
-              "key": "client_id",
-              "label": "AppKey（Client ID）"
-            },
-            {
-              "key": "client_secret",
-              "label": "AppSecret（Client Secret）",
-              "secret": true
-            }
-          ],
-          "hint": "先到钉钉开发者后台建企业内部应用，把 AppKey/AppSecret 填进来；重定向 URL 登记 http://127.0.0.1:17655/cb"
+          "hint": "即梦的登录在 dreamina-canvas 自己的客户端里做。装好它、在里面登录一次，回这里点「检查」即可；积分/会员也在它那边扣。"
         },
-        "runtime": {
-          "requires": "none"
+        "inject": {
+          "path": true
         },
-        "entry": {
-          "baseUrl": "https://api.dingtalk.com"
-        },
-        "actions": [
-          {
-            "id": "me",
-            "title": "查我自己的通讯录信息",
-            "readonly": true,
-            "method": "GET",
-            "path": "/v1.0/contact/users/me",
-            "timeout": 60
-          }
-        ],
-        "errors": {
-          "Forbidden.AccessDenied": "PERM_DENIED",
-          "InvalidAuthentication": "AUTH_EXPIRED",
-          "Throttling": "RATE_LIMIT"
-        }
-      }
-    },
-    {
-      "id": "feishu",
-      "name": "飞书",
-      "version": "1.0.0",
-      "summary": "飞书自建应用：App ID/Secret 直连，查企业信息、发消息",
-      "kind": "http",
-      "manifest": {
-        "schemaVersion": 1,
-        "id": "feishu",
-        "name": "飞书",
-        "vendor": "飞书",
-        "version": "1.0.0",
-        "summary": "飞书自建应用：App ID/Secret 直连，查企业信息、发消息",
-        "kind": "http",
-        "auth": {
-          "type": "app_cred",
-          "tokenUrl": "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
-          "tokenBody": "json",
-          "tokenKeys": {
-            "id": "app_id",
-            "secret": "app_secret"
-          },
-          "tokenMap": {
-            "access": [
-              "access_token",
-              "tenant_access_token"
-            ],
-            "expire": [
-              "expire",
-              "expires_in"
-            ]
-          },
-          "tokenHeader": "Authorization",
-          "tokenPrefix": "Bearer ",
-          "verifyAction": "tenant",
-          "fields": [
-            {
-              "key": "app_id",
-              "label": "App ID"
-            },
-            {
-              "key": "app_secret",
-              "label": "App Secret",
-              "secret": true
-            }
-          ],
-          "hint": "飞书开发者后台建自建应用，把 App ID / App Secret 填进来。tenant_access_token 两小时过期，引擎自己续；能做什么取决于你在后台开的权限。"
-        },
-        "runtime": {
-          "requires": "none"
-        },
-        "entry": {
-          "baseUrl": "https://open.feishu.cn"
-        },
-        "actions": [
-          {
-            "id": "tenant",
-            "title": "查企业信息",
-            "readonly": true,
-            "method": "GET",
-            "path": "/open-apis/tenant/v2/tenant/query",
-            "timeout": 60
-          },
-          {
-            "id": "send",
-            "title": "发消息给某个会话",
-            "readonly": false,
-            "method": "POST",
-            "path": "/open-apis/im/v1/messages?receive_id_type={id_type}",
-            "timeout": 60
-          }
-        ],
-        "errors": {
-          "99991663": "AUTH_EXPIRED",
-          "99991661": "AUTH_EXPIRED",
-          "99991668": "AUTH_EXPIRED",
-          "99991400": "RATE_LIMIT",
-          "230002": "PERM_DENIED"
-        }
+        "skill": "# 即梦（dreamina-canvas）\n\n命令是 `dreamina-canvas`，所有子命令都支持 `--format json`。\n\n- 查账号与积分：`dreamina-canvas auth account --format json`\n- 列可用图片模型：`dreamina-canvas model ls --type image`\n- 建图节点并跑：`dreamina-canvas node create image --project-id <ID> --model <模型> --ratio <比例> --resolution <清晰度> --count <张数> --prompt \"<提示词>\" --run --non-interactive --format json`\n- 等任务：`dreamina-canvas operation wait <submitId> --project-id <ID> --format json`\n- 下产物：`dreamina-canvas resource download <资源ID> --project-id <ID> --output <本机路径> --format json`\n\n登录、积分、会员都由 CLI 自己管，报错原文直接回给派单方，不要自己编错误码。\n"
       }
     },
     {
       "id": "douyin",
       "name": "抖音",
-      "version": "1.0.0",
-      "summary": "抖音开放平台网页应用：扫码授权，读账号公开信息",
-      "kind": "http",
+      "version": "2.0.0",
+      "summary": "抖音开放平台官方 CLI：扫码登录，账号信息与接口调用都在 douyin-open-cli 里",
+      "kind": "cli",
       "manifest": {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "id": "douyin",
         "name": "抖音",
         "vendor": "抖音开放平台",
-        "version": "1.0.0",
-        "summary": "抖音开放平台网页应用：扫码授权，读账号公开信息",
-        "kind": "http",
-        "auth": {
-          "type": "oauth2",
-          "manual": true,
-          "authorizeUrl": "https://open.douyin.com/platform/oauth/connect",
-          "tokenUrl": "https://open.douyin.com/oauth/access_token/",
-          "scope": "user_info",
-          "clientIdParam": "client_key",
-          "clientIdKey": "client_id",
-          "clientSecretKey": "client_secret",
-          "tokenKeys": {
-            "id": "client_key",
-            "secret": "client_secret"
-          },
-          "codeKey": "code",
-          "tokenBody": "json",
-          "tokenGrant": "authorization_code",
-          "tokenMap": {
-            "access": [
-              "data.access_token",
-              "access_token"
-            ],
-            "refresh": [
-              "data.refresh_token",
-              "refresh_token"
-            ],
-            "expire": [
-              "data.expires_in",
-              "expires_in"
-            ]
-          },
-          "tokenQuery": "access_token",
-          "redirectUriField": "redirect_uri",
-          "redirectUriLabel": "回调地址（抖音后台登记的那个 https 地址）",
-          "verifyAction": "userinfo",
-          "fields": [
-            {
-              "key": "client_id",
-              "label": "Client Key"
-            },
-            {
-              "key": "client_secret",
-              "label": "Client Secret",
-              "secret": true
-            },
-            {
-              "key": "redirect_uri",
-              "label": "回调地址（https，后台登记的）"
-            }
-          ],
-          "hint": "抖音只认后台登记过的 https 回调，所以流程是：填 Key/Secret/回调地址 → 点「打开授权页」扫码 → 从回调地址里把 code 复制回来贴进「授权码」。"
-        },
-        "runtime": {
-          "requires": "none"
-        },
+        "version": "2.0.0",
+        "summary": "抖音开放平台官方 CLI：扫码登录，账号信息与接口调用都在 douyin-open-cli 里",
+        "kind": "cli",
         "entry": {
-          "baseUrl": "https://open.douyin.com"
+          "cmd": "douyin-open-cli",
+          "external": true
         },
-        "actions": [
-          {
-            "id": "userinfo",
-            "title": "读账号公开信息",
-            "readonly": true,
-            "method": "GET",
-            "path": "/oauth/userinfo/",
-            "timeout": 60
-          }
-        ],
-        "errors": {
-          "10008": "AUTH_EXPIRED",
-          "2190008": "AUTH_EXPIRED",
-          "10006": "PERM_DENIED"
-        }
-      }
-    },
-    {
-      "id": "qianchuan",
-      "name": "巨量千川",
-      "version": "1.0.0",
-      "summary": "巨量引擎 OpenAPI：广告主授权后读账户信息",
-      "kind": "http",
-      "manifest": {
-        "schemaVersion": 1,
-        "id": "qianchuan",
-        "name": "巨量千川",
-        "vendor": "巨量引擎",
-        "version": "1.0.0",
-        "summary": "巨量引擎 OpenAPI：广告主授权后读账户信息",
-        "kind": "http",
         "auth": {
-          "type": "oauth2",
-          "manual": true,
-          "authorizeUrl": "https://open.oceanengine.com/audit/oauth.html",
-          "tokenUrl": "https://ad.oceanengine.com/open_api/oauth2/access_token/",
-          "clientIdParam": "app_id",
-          "clientIdKey": "client_id",
-          "clientSecretKey": "client_secret",
-          "tokenKeys": {
-            "id": "app_id",
-            "secret": "secret"
+          "type": "cli",
+          "login": {
+            "argv": ["auth", "login"]
           },
-          "codeKey": "auth_code",
-          "tokenBody": "json",
-          "tokenGrant": "auth_code",
-          "tokenMap": {
-            "access": [
-              "data.access_token",
-              "access_token"
-            ],
-            "refresh": [
-              "data.refresh_token",
-              "refresh_token"
-            ],
-            "expire": [
-              "data.expires_in",
-              "expires_in"
-            ]
+          "status": {
+            "argv": ["auth", "status"]
           },
-          "tokenQuery": "access_token",
-          "redirectUriField": "redirect_uri",
-          "redirectUriLabel": "回调地址（巨量后台登记的那个）",
-          "verifyAction": "advertiser",
-          "fields": [
-            {
-              "key": "client_id",
-              "label": "App ID"
-            },
-            {
-              "key": "client_secret",
-              "label": "Secret",
-              "secret": true
-            },
-            {
-              "key": "redirect_uri",
-              "label": "回调地址（后台登记的）"
-            }
-          ],
-          "hint": "巨量引擎后台建应用 → 填 App ID/Secret/回调地址 → 打开授权页让广告主授权 → 把回调里的 auth_code 贴回来。access_token 24 小时过期。"
+          "hint": "点「连接」会跑官方 CLI 的 auth login，出二维码图，用抖音 App 扫一下即可。官方登录态只有 1 天，过期重扫。"
         },
-        "runtime": {
-          "requires": "none"
+        "inject": {
+          "path": true
         },
-        "entry": {
-          "baseUrl": "https://api.oceanengine.com"
-        },
-        "actions": [
-          {
-            "id": "advertiser",
-            "title": "读广告主账户信息",
-            "readonly": true,
-            "method": "GET",
-            "path": "/open_api/2/advertiser/info/",
-            "timeout": 60
-          }
-        ],
-        "errors": {
-          "40001": "AUTH_NOT_READY",
-          "40100": "AUTH_EXPIRED",
-          "40105": "PERM_DENIED",
-          "50000": "RATE_LIMIT"
-        }
+        "skill": "# 抖音（douyin-open-cli）\n\n- 登录：`douyin-open-cli auth login`（出二维码 PNG，扫；`--begin/--complete` 可非阻塞分两步）\n- 查登录态：`douyin-open-cli auth status`\n- 调接口：按官方文档给的 path 走 CLI 的接口子命令；写入类要带 `--yes`，先 `--dry-run` 看一眼\n\n登录态由 CLI 自己持有，有效期 1 天，过期就重扫。\n"
       }
     },
     {
       "id": "doudian",
       "name": "抖店",
-      "version": "1.0.0",
-      "summary": "抖店开放平台自研应用：app_key/app_secret 签名直连",
-      "kind": "http",
+      "version": "2.0.0",
+      "summary": "抖店开放平台官方 CLI：选账号确认授权，接口按 path 直接调",
+      "kind": "cli",
       "manifest": {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "id": "doudian",
         "name": "抖店",
         "vendor": "抖店开放平台",
-        "version": "1.0.0",
-        "summary": "抖店开放平台自研应用：app_key/app_secret 签名直连",
-        "kind": "http",
+        "version": "2.0.0",
+        "summary": "抖店开放平台官方 CLI：选账号确认授权，接口按 path 直接调",
+        "kind": "cli",
+        "entry": {
+          "cmd": "doudian-open-cli",
+          "external": true
+        },
         "auth": {
-          "type": "app_cred",
-          "tokenStyle": "doudian",
-          "tokenUrl": "https://openapi-fxg.jinritemai.com/token/create",
-          "tokenMethod": "token.create",
-          "sign": "doudian",
-          "apiVersion": "2",
-          "appKeyField": "app_key",
-          "appSecretField": "app_secret",
-          "tokenMap": {
-            "access": [
-              "data.access_token",
-              "access_token"
-            ],
-            "expire": [
-              "data.expires_in",
-              "expires_in"
-            ]
+          "type": "cli",
+          "login": {
+            "argv": ["init", "--kind", "authorized"]
           },
-          "verifyAction": "shop",
+          "status": {
+            "argv": ["auth", "status", "--output", "json"]
+          },
+          "hint": "点「连接」会开浏览器让你登录抖店后台、勾选要授权的店铺再点确认（就是豆包那个体验）。不需要填 app_key / shop_id，也不用管签名。"
+        },
+        "inject": {
+          "path": true
+        },
+        "skill": "# 抖店（doudian-open-cli）\n\n- 授权：`doudian-open-cli init --kind authorized`（开浏览器登录 + 勾店确认）\n- 查登录态：`doudian-open-cli auth status --output json`\n- 调接口：`doudian-open-cli api GET|POST --path '/<接口路径>' --data '<JSON>'`，先加 `--dry-run` 预览方法/URL/query/body\n- 接口 path 与字段以官方接口文档中心为准；签名由 CLI 自己算，调用方不要附加 `sign`\n"
+      }
+    },
+    {
+      "id": "feishu",
+      "name": "飞书",
+      "version": "2.0.0",
+      "summary": "飞书官方 CLI：消息、文档、多维表格、表格、幻灯片、日历、邮箱、任务、会议、知识库",
+      "kind": "cli",
+      "manifest": {
+        "schemaVersion": 2,
+        "id": "feishu",
+        "name": "飞书",
+        "vendor": "飞书",
+        "version": "2.0.0",
+        "summary": "飞书官方 CLI：消息、文档、多维表格、表格、幻灯片、日历、邮箱、任务、会议、知识库",
+        "kind": "cli",
+        "entry": {
+          "cmd": "lark-cli",
+          "external": true
+        },
+        "auth": {
+          "type": "cli",
+          "login": {
+            "argv": ["auth", "login", "--recommend"]
+          },
+          "status": {
+            "argv": ["auth", "status"]
+          },
+          "hint": "第一次用要先跑一次 `lark-cli config init`（引导建或绑一个自建应用），再点连接做用户授权。授权完 AI 就能以你的身份读日程、消息、文档。"
+        },
+        "inject": {
+          "path": true
+        },
+        "skill": "# 飞书（lark-cli）\n\n官方开源 CLI，200+ 命令，覆盖消息 / 文档 / 多维表格 / 电子表格 / 幻灯片 / 日历 / 邮箱 / 任务 / 会议 / 知识库。\n\n- 首次配置应用：`lark-cli config init`（`--new` 可只输出授权链接）\n- 登录：`lark-cli auth login --recommend`；查状态：`lark-cli auth status`\n- 体检：`lark-cli doctor`\n- 例：`lark-cli calendar +agenda`；具体用法敲 `lark-cli <模块> --help`\n\n个人数据（日程、私信、收件箱）需要用户授权；只发消息/建文档不需要。\n"
+      }
+    },
+    {
+      "id": "dingtalk",
+      "name": "钉钉",
+      "version": "2.0.0",
+      "summary": "钉钉官方 CLI（dws）：扫码登录后建应用、配权限、发消息都在命令行里",
+      "kind": "cli",
+      "manifest": {
+        "schemaVersion": 2,
+        "id": "dingtalk",
+        "name": "钉钉",
+        "vendor": "钉钉",
+        "version": "2.0.0",
+        "summary": "钉钉官方 CLI（dws）：扫码登录后建应用、配权限、发消息都在命令行里",
+        "kind": "cli",
+        "entry": {
+          "cmd": "dws",
+          "external": true
+        },
+        "auth": {
+          "type": "cli",
+          "login": {
+            "argv": ["auth", "login"]
+          },
+          "status": {
+            "argv": ["auth", "status"]
+          },
+          "hint": "点「连接」会跑 dws auth login，扫码/浏览器授权由它自己完成；不需要填 AppKey/AppSecret。"
+        },
+        "inject": {
+          "path": true
+        },
+        "skill": "# 钉钉（dws）\n\n- 登录：`dws auth login`；查状态与组织：`dws auth status`\n- 建应用：`dws dev app create --name \"<名字>\"`；查凭证：`dws dev app credentials get --unified-app-id <ID>`\n- 配权限：`dws dev app permission add --scope-values <权限点>`\n- 消息、日程、文档等按 `dws <模块> --help` 里的子命令用\n\n登录态和刷新令牌由 CLI 自己维护。\n"
+      }
+    },
+    {
+      "id": "ark",
+      "name": "火山方舟",
+      "version": "2.0.0",
+      "summary": "火山方舟官方 CLI（arkcli）：模型调用、接入点管理、内容生成、用量账单",
+      "kind": "cli",
+      "manifest": {
+        "schemaVersion": 2,
+        "id": "ark",
+        "name": "火山方舟",
+        "vendor": "火山引擎",
+        "version": "2.0.0",
+        "summary": "火山方舟官方 CLI（arkcli）：模型调用、接入点管理、内容生成、用量账单",
+        "kind": "cli",
+        "entry": {
+          "cmd": "arkcli",
+          "external": true
+        },
+        "auth": {
+          "type": "cli",
+          "login": {
+            "argv": ["auth", "login", "volc-sso"]
+          },
+          "status": {
+            "argv": ["auth", "status"]
+          },
+          "hint": "点「连接」走火山 SSO 浏览器登录。装完可以用 `arkcli +connect` 把方舟能力装进 worker。"
+        },
+        "inject": {
+          "path": true
+        },
+        "skill": "# 火山方舟（arkcli）\n\n- 登录：`arkcli auth login volc-sso`（无浏览器环境用 `--no-browser`）；查状态：`arkcli auth status`\n- 把能力装进 Agent：`arkcli +connect`（卸载 `arkcli +connect uninstall`）\n- 模型与接入点：`arkcli resources list` / `arkcli resources resolve`\n- 快速试模型：`arkcli exp`\n\n计费按方舟账号走，Key/SSO 都由 CLI 自己管。\n"
+      }
+    },
+    {
+      "id": "bailian",
+      "name": "阿里百炼",
+      "version": "2.0.0",
+      "summary": "阿里百炼官方 CLI（bl）：通义万相出图、图生视频（带口播驱动口型）、参考生视频、任务与产物",
+      "kind": "cli",
+      "manifest": {
+        "schemaVersion": 2,
+        "id": "bailian",
+        "name": "阿里百炼",
+        "vendor": "阿里云",
+        "version": "2.0.0",
+        "summary": "阿里百炼官方 CLI（bl）：通义万相出图、图生视频（带口播驱动口型）、参考生视频、任务与产物",
+        "kind": "cli",
+        "entry": {
+          "cmd": "bl",
+          "external": true
+        },
+        "auth": {
+          "type": "cli",
+          "login": {
+            "argv": ["auth", "login", "--oauth"]
+          },
+          "status": {
+            "argv": ["auth", "status", "--output", "json"]
+          },
+          "hint": "点「连接」走百炼内置 OAuth（浏览器），换回 STS 后控制台与 OpenAPI 都通。也可以自己在终端 `bl auth login --api-key <Key>`。"
+        },
+        "inject": {
+          "path": true
+        },
+        "skill": "# 阿里百炼（bl）\n\n- 登录：`bl auth login --oauth`（或 `--console`、`--api-key <Key>`、Token Plan 用 `--config token-plan`）；查状态：`bl auth status --output json`\n- 装技能目录：`bl skill init`\n- 具体能力（通义万相出图、图生视频、参考生视频、任务查询、素材上传）按 `bl <模块> --help` 的子命令用\n\n汇报时只用 masked 字段，禁止回显完整凭据。\n"
+      }
+    },
+    {
+      "id": "qianchuan",
+      "name": "巨量千川",
+      "version": "2.0.0",
+      "summary": "巨量千川官方 MCP Server：账户、计划、素材、报表等工具，认证用开放平台 API Key",
+      "kind": "mcp",
+      "manifest": {
+        "schemaVersion": 2,
+        "id": "qianchuan",
+        "name": "巨量千川",
+        "vendor": "巨量引擎",
+        "version": "2.0.0",
+        "summary": "巨量千川官方 MCP Server：账户、计划、素材、报表等工具，认证用开放平台 API Key",
+        "kind": "mcp",
+        "entry": {
+          "url": "https://open.oceanengine.com/qianchuan/mcp",
+          "headers": {
+            "Access-Token": "${QIANCHUAN_API_KEY}",
+            "Content-Type": "application/json"
+          }
+        },
+        "auth": {
+          "type": "key",
           "fields": [
             {
-              "key": "app_key",
-              "label": "app_key（= app_id）"
-            },
-            {
-              "key": "app_secret",
-              "label": "app_secret",
+              "key": "QIANCHUAN_API_KEY",
+              "label": "API Key（巨量开放平台 API Key 管理页创建）",
               "secret": true
-            },
-            {
-              "key": "shop_id",
-              "label": "店铺 ID（多店授权时填）"
             }
           ],
-          "hint": "抖店要用自研应用（商家后台系统类目）+ 店铺授权，且每个请求都要 md5 签名。填 app_key/app_secret 后点「验证」跑一次店铺信息；签名按官方文档实现，但没在真实店铺上验过，第一次失败请把报错发回来。"
+          "hint": "到 open.oceanengine.com/api-key 建一个 API Key 填进来。千川的官方 Agent 通道是 MCP（StreamableHttp），没有官方 CLI；key 存好后这里会把它写进 worker 的 mcp 配置。"
         },
-        "runtime": {
-          "requires": "none"
+        "inject": {
+          "mcp": true
         },
-        "entry": {
-          "baseUrl": "https://openapi-fxg.jinritemai.com"
-        },
-        "actions": [
-          {
-            "id": "shop",
-            "title": "查店铺信息",
-            "readonly": true,
-            "apiMethod": "shop.getShopInfo",
-            "method": "GET",
-            "path": "/shop/getShopInfo",
-            "timeout": 60
-          }
-        ],
-        "errors": {
-          "40004": "AUTH_EXPIRED",
-          "40005": "PERM_DENIED",
-          "40002": "UPSTREAM"
-        }
+        "skill": "# 巨量千川（官方 MCP Server）\n\n地址 `https://open.oceanengine.com/qianchuan/mcp`，StreamableHttp，认证头 `Access-Token`（也支持 URL 上带 `?API_KEY=`）。\n\n- 常用工具：`advertiser_public_info_v2`（账户基础信息）、`oauth2_advertiser_get`（已授权账户列表）、`qianchuan_account_balance_get_v1`（余额）、`qianchuan_*` 系列（计划、素材、报表）\n- 工具全表见官方「千川 MCP 工具列表」文档\n\n调用由 MCP 客户端完成，本机只负责把 url 和 key 注入进去。\n"
       }
     }
   ]

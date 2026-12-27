@@ -394,9 +394,10 @@ def _do_ask(ns: argparse.Namespace) -> str:
 # ---------- 定义表：唯一的真相 ----------
 
 def _do_conn(ns: argparse.Namespace) -> str:
-    """外部通道：列哪条就绪、看某个连接器的动作、真调一个动作。
+    """连接器：这条线通了没、通了之后怎么用。
 
-    凭证在后端 vault 里，这里只传 id + 动作 + 参数，拿不到也传不出 key。
+    连接器只做连接：凭证与登录态都在第三方 CLI / 官方 MCP 那边。这里不代跑任何业务请求，
+    只告诉你「这条通了」「该敲哪个命令」「能力说明在哪」。
     """
     verb = str(ns.verb or "list").strip()
     if verb == "list":
@@ -406,87 +407,70 @@ def _do_conn(ns: argparse.Namespace) -> str:
         if not rows:
             why = (data or {}).get("error") if isinstance(data, dict) else ""
             raise ToolError(
-                "这台机器上还没有装任何连接器" + (f"（{why}）" if why else "")
-                + "：让主人去 能力商店 →「连接」接一个账号或 Key"
+                "这台机器上还没有连任何通道" + (f"（{why}）" if why else "")
+                + "：让主人去 能力商店 →「连接」，点一下要用的那条"
             )
-        usable = [r for r in rows if r.get("usable") or r.get("status") == "ready"]
         out = []
         for row in rows:
             status = str(row.get("status") or "")
             if status == "ready":
-                mark = "就绪"
-            elif status == "configured":
-                mark = "已配置(还没真调成功过)"
+                mark = "已连接"
             elif status == "connecting":
-                mark = "连接中(等浏览器里授权)"
+                mark = "连接中(浏览器/二维码那边还没完成)"
             elif status == "cli_missing":
                 cmd = str((row.get("runtime") or {}).get("cmd") or "")
                 mark = f"缺程序({cmd or '命令'} 不在本机)"
+            elif status == "installed":
+                mark = "还没登录"
             else:
-                mark = f"未就绪({status})"
-            out.append(
-                _line(mark, str(row.get("id")), str(row.get("kind") or ""),
-                      "动作：" + "/".join(row.get("actions") or []))
-            )
-        if not usable:
-            out.append("一条都没就绪：先让主人授权，别硬调。")
+                mark = status
+            out.append(_line(mark, str(row.get("id")), str(row.get("kind") or ""),
+                             str(row.get("summary") or "")[:40]))
+        if not any(r.get("usable") for r in rows):
+            out.append("一条都没连上：先让主人完成登录，别硬编。")
+        out.append("用法细节：conn show --id <连接器>")
         return "\n".join(out)
 
     cid = str(ns.id or "").strip()
     if not cid:
-        raise ToolError("要指定连接器：conn show --id <连接器>")
-    if verb == "show":
-        data = _call("GET", "/ai/connectors")
-        rows = data.get("connectors") or [] if isinstance(data, dict) else []
-        row = next((r for r in rows if isinstance(r, dict) and r.get("id") == cid), None)
-        if row is None:
-            raise ToolError(f"没有这个连接器：{cid}")
-        lines = [
-            _line(str(row.get("id")), "v" + str(row.get("version") or "")),
-            _line("状态", str(row.get("status") or ""), "·", "类型", str(row.get("kind") or "")),
-            _line("授权", str(row.get("authType") or "")),
-            _line("动作", "/".join(row.get("actions") or []) or "（无）"),
-            "",
-            "调用：conn call --id " + cid + " --action <动作> --args '<JSON>'",
-            "参数原样转给上游，具体字段看该平台文档。",
-        ]
-        return "\n".join(lines)
+        raise ToolError("要指定哪条：conn show --id <连接器>")
+    if verb == "env":
+        data = _call("GET", "/ai/connectors/env?id=" + cid)
+        env = (data or {}).get("env") or {}
+        if not env:
+            raise ToolError(f"「{cid}」没有可注入的变量（或还没连上）")
+        return "\n".join(f"{k}={_mask(v)}" for k, v in env.items())
 
-    if verb not in ("call", "upload"):
-        raise ToolError(f"不认识的用法：{verb}（能用的：list / show / call / upload）")
+    if verb != "show":
+        raise ToolError(f"不认识的用法：{verb}（能用的：list / show / env）")
 
-    action = str(ns.action or "").strip()
-    if not action:
-        raise ToolError("要指定动作：conn call --id <连接器> --action <动作>")
-    raw = str(ns.args or "").strip()
-    if ns.args_file:
-        try:
-            raw = Path(str(ns.args_file)).read_text(encoding="utf-8")
-        except OSError as exc:
-            raise ToolError(f"--args-file 读不出来：{exc}") from exc
-    payload = {}
-    if raw:
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise ToolError(f"--args 不是合法 JSON：{exc}") from exc
-        if not isinstance(payload, dict):
-            raise ToolError("--args 必须是一个 JSON 对象，例如 '{\"model\":\"...\"}'")
-    if ns.file:
-        payload["file"] = str(Path(str(ns.file)).resolve())
+    data = _call("GET", "/ai/connectors/env?id=" + cid)
+    env = (data or {}).get("env") or {}
+    skill = str((data or {}).get("skill") or "")
+    listing = _call("GET", "/ai/connectors")
+    rows = listing.get("connectors") or [] if isinstance(listing, dict) else []
+    row = next((r for r in rows if isinstance(r, dict) and r.get("id") == cid), None)
+    if row is None:
+        raise ToolError(f"没有这个连接器：{cid}")
+    lines = [
+        _line(str(row.get("id")), "v" + str(row.get("installedVersion") or row.get("version") or "")),
+        _line("状态", str(row.get("status") or ""), "·", "类型", str(row.get("kind") or "")),
+    ]
+    cmd = str((row.get("runtime") or {}).get("cmd") or "")
+    if cmd:
+        lines.append(_line("命令", cmd, "·", "在本机" if (row.get("runtime") or {}).get("found") else "找不到"))
+    if env:
+        lines.append(_line("注入变量", "/".join(k for k in env if k != "PATH")))
+    lines.append("")
+    lines.append(skill.strip() or "（这条连接器没带能力说明）")
+    return "\n".join(lines)
 
-    result = _call(
-        "POST", "/ai/connectors/call", {"id": cid, "action": action, "args": payload}, timeout=900
-    )
-    if not isinstance(result, dict):
-        return str(result)
-    if result.get("ok") is False:
-        err = result.get("error") or {}
-        return f"error {err.get('code') or 'UPSTREAM'}：{str(err.get('message') or '')[:600]}"
-    data = result.get("data")
-    if isinstance(data, dict) and data.get("stdout"):
-        return _line("ok", f"{cid}.{action}", str(data["stdout"]).strip()[:6000])
-    return _line("ok", f"{cid}.{action}", json.dumps(data, ensure_ascii=False)[:6000])
+
+def _mask(value: str) -> str:
+    text = str(value or "")
+    if len(text) <= 8:
+        return text
+    return text[:4] + "…" + text[-4:]
 
 
 # scope: bot = 只有 bot（depth 0）；worker = 只有 worker（depth>=1）
@@ -672,19 +656,13 @@ SPECS: list[dict[str, Any]] = [
         "name": "conn",
         "scope": "bot",
         "also": "worker",
-        "usage": "conn list | conn show --id <连接器> | conn call --id <连接器> --action <动作> "
-                 "[--args '<JSON>' | --args-file <路径>] [--file <本机文件>] | "
-                 "conn upload --id <连接器> --action <上传动作> --file <本机文件>",
-        "summary": "用外部通道干活（即梦/方舟/百炼等）：先 list 看哪条就绪，再 call 真跑一个动作；"
-                   "upload 把本机文件换成云端 URL（模型只认 URL）。凭证在后端，不用也不许传 key",
+        "usage": "conn list | conn show --id <连接器> | conn env --id <连接器>",
+        "summary": "看外部通道连上了没、该怎么用：list 列哪条通了，show 给出该敲的命令与能力说明，"
+                   "env 看这条连接注入的变量名。真正干活直接敲第三方 CLI / 调官方 MCP，链路不经过我们",
         "args": [
-            ("verb", {"nargs": "?", "default": "list", "choices": ["list", "show", "call", "upload"],
+            ("verb", {"nargs": "?", "default": "list", "choices": ["list", "show", "env"],
                       "help": "默认 list"}),
-            ("--id", {"help": "连接器 id，例如 ark / bailian / jimeng"}),
-            ("--action", {"help": "动作名，list 里能看到"}),
-            ("--args", {"help": "动作参数，一段 JSON 对象"}),
-            ("--args-file", {"help": "参数放在文件里；prompt 很长时用这个，别跟 shell 引号较劲"}),
-            ("--file", {"help": "本机文件绝对路径：upload 用，或补进 --args 的 file 字段"}),
+            ("--id", {"help": "连接器 id，例如 ark / bailian / jimeng / qianchuan"}),
         ],
         "run": _do_conn,
     },

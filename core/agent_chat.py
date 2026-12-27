@@ -805,6 +805,9 @@ class AgentChatService:
         heartbeat_sec: float | None = None,
     ) -> None:
         self.project_root = Path(project_root)
+        # 连接器注入：已就绪的第三方 CLI / Key / MCP 配置（由 ConnectorStore.all_env 给）。
+        # 只做注入，引擎不替它发任何请求。
+        self.connector_env_provider: Callable[[], dict[str, str]] | None = None
         # 对话附件落在这里：Agent 拿绝对路径自己去读，不靠 CLI 的多模态参数。
         self.uploads_dir = self.project_root / UPLOADS_DIR
         self.sessions_path = Path(sessions_path)
@@ -1735,10 +1738,29 @@ class AgentChatService:
             "MULTIBOT_WORKER_CHAT": chat_id,
             "MULTIBOT_WORKER_DEPTH": str(int(depth or 0)),
         }
+        # 连接器注入：第三方命令靠 PATH 找（shim 目录），Key/MCP 配置靠环境变量交给它。
+        # 注入失败不该挡住这一轮对话——缺通道就让它自己回话说缺什么。
+        extra: dict[str, str] = {}
+        if self.connector_env_provider is not None:
+            try:
+                extra = {str(k): str(v) for k, v in (self.connector_env_provider() or {}).items()}
+            except Exception:  # noqa: BLE001 - 连接器坏了不影响对话
+                logger.warning("连接器注入失败", exc_info=True)
+                extra = {}
+        conn_path = extra.pop("PATH", "")
         # 工具命令靠 PATH 找到：装到 PATH 最前面，子进程里直接敲 multibot。
+        parts: list[str] = []
+        for piece in (conn_path or "").split(os.pathsep):
+            if piece and piece not in parts:
+                parts.append(piece)
         if self.tools_bin:
-            current = os.environ.get("PATH") or ""
-            env["PATH"] = f"{self.tools_bin}{os.pathsep}{current}" if current else str(self.tools_bin)
+            parts.append(str(self.tools_bin))
+        current = os.environ.get("PATH") or ""
+        if current:
+            parts.append(current)
+        if parts:
+            env["PATH"] = os.pathsep.join(dict.fromkeys(parts))
+        env.update({k: v for k, v in extra.items() if k != "PATH"})
         return env
 
     async def _run_turn(

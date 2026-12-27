@@ -1,10 +1,12 @@
-"""预设连接器（飞书/抖音/千川/抖店）真后端冒烟。
+"""预设小组冒烟：话术直连第三方 + 缺通道只提醒不拦建组。
 
-起真后端 + 指本地 catalog.json，验四件事：
-1. 清单里 8 条全在，新增四条状态是 not_installed；
-2. 装完是 installed；
-3. 抖音这种 manual 的，没填回调地址点连接要被拒（不许假装起流程）；
-4. 飞书填假 App ID 会真的去打 open.feishu.cn，失败要停 configured 并带回报错。
+起真后端 + 指本地连接器清单，验四件事：
+1. 预设话术里不再出现「引擎代跑」那套（conn call / conn upload / --action）；
+2. 一条连接器都没连时，建组照样成功，missingConnectors 点名 jimeng/ark/bailian；
+3. 「装了」不等于「连上了」：装完没登录仍算缺件，状态从 not_installed 往前走一步；
+4. 预设详情里画面工位声明了 requiresConnectors。
+
+用法：py -3.12 tests/smoke_presets_live.py
 """
 from __future__ import annotations
 
@@ -45,15 +47,24 @@ def req(port: int, path: str, payload: dict | None = None) -> dict:
     if data:
         r.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(r, timeout=60) as resp:
+        with urllib.request.urlopen(r, timeout=120) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", "replace")
         try:
-            return json.loads(body)
+            got = json.loads(body)
         except Exception:  # noqa: BLE001
-            return {"detail": body, "_status": exc.code}
+            got = {"detail": body}
+        got["_status"] = exc.code
+        return got
 
+
+# ---- 一、先静态查话术：引擎不再代跑
+for name in ("video6", "drama7"):
+    raw = (ROOT / "capabilities" / "crew-presets" / name / "preset.json").read_text(encoding="utf-8")
+    bad = [w for w in ("conn call", "conn upload", "--action") if w in raw]
+    check(f"{name} 话术里没有引擎代跑那套", not bad, str(bad))
+    check(f"{name} 话术里点了第三方命令", "dreamina-canvas" in raw or "arkcli" in raw or "bl" in raw, "")
 
 data_dir = Path(tempfile.mkdtemp(prefix="multibot-presets-"))
 port = free_port()
@@ -74,37 +85,31 @@ try:
     else:
         raise SystemExit("后端没起来")
 
-    rows = {r["id"]: r for r in req(port, "/ai/connectors")["connectors"]}
-    check("清单八条都在", {"jimeng", "ark", "bailian", "dingtalk", "feishu", "douyin", "qianchuan", "doudian"}
-          .issubset(set(rows)), str(list(rows)))
-    check("新增四条初始是 not_installed",
-          all(rows[i]["status"] == "not_installed" for i in ("feishu", "douyin", "qianchuan", "doudian")),
-          str({i: rows[i]["status"] for i in ("feishu", "douyin", "qianchuan", "doudian")}))
+    preset = req(port, "/ai/crews/preset?id=video6")
+    slots = (preset.get("preset") or {}).get("slots") or []
+    visual = next((s for s in slots if s.get("key") == "visual"), {})
+    check("预设详情拿得到工位表", len(slots) >= 6, str(len(slots)))
+    check("画面工位声明要哪几条通道", set(visual.get("requiresConnectors") or []) == {"jimeng", "ark", "bailian"},
+          str(visual.get("requiresConnectors")))
 
-    for cid in ("feishu", "douyin", "qianchuan", "doudian"):
-        req(port, "/ai/connectors/install", {"id": cid})
-    rows = {r["id"]: r for r in req(port, "/ai/connectors")["connectors"]}
-    check("四条都装得上", all(rows[i]["status"] == "installed"
-                              for i in ("feishu", "douyin", "qianchuan", "doudian")),
-          str({i: rows[i]["status"] for i in ("feishu", "douyin", "qianchuan", "doudian")}))
-    check("抖音标了 manual（界面才知道要粘码）", rows["douyin"].get("authManual") is True, str(rows["douyin"].get("authManual")))
-    check("飞书是 app_cred", rows["feishu"].get("authType") == "app_cred", str(rows["feishu"].get("authType")))
-    check("抖店字段里有 shop_id", any(f.get("key") == "shop_id" for f in rows["doudian"].get("authFields") or []), "")
+    made = req(port, "/ai/crews", {"presetId": "video6", "name": "冒烟组"})
+    crew = made.get("crew") or {}
+    missing = (crew.get("missingConnectors") or {}).get("visual") or []
+    check("一条连接器都没连也能建组", made.get("ok") is True, str(made)[:200])
+    check("建组后点名画面工位缺哪几条通道", set(missing) == {"jimeng", "ark", "bailian"}, str(missing))
+    check("成员全铺出来了", len(crew.get("members") or []) >= 6, str(len(crew.get("members") or [])))
 
-    # manual 没填回调地址：点连接必须被拒，不许起流程
-    r = req(port, "/ai/connectors/auth/start", {"id": "douyin"})
-    check("抖音没凭证点连接被拒", r.get("ok") is False or "detail" in r, str(r))
-    req(port, "/ai/connectors/auth", {"id": "douyin", "fields": {"client_id": "k", "client_secret": "s"}})
-    r = req(port, "/ai/connectors/auth/start", {"id": "douyin"})
-    check("抖音只有凭证、没回调地址也要拒", r.get("ok") is False, str(r))
-    check("拒的理由点名回调地址", "回调" in json.dumps(r, ensure_ascii=False), str(r))
+    req(port, "/ai/connectors/install", {"id": "jimeng"})
+    jimeng = next((r for r in req(port, "/ai/connectors")["connectors"] if r["id"] == "jimeng"), {})
+    made2 = req(port, "/ai/crews", {"presetId": "video6", "name": "冒烟组2"})
+    crew2 = made2.get("crew") or {}
+    missing2 = (crew2.get("missingConnectors") or {}).get("visual") or []
+    check("「装了」不等于「连上了」：装完还没登录就仍算缺", "jimeng" in missing2, str(missing2))
+    check("装完状态从 not_installed 往前走一步", jimeng.get("status") in ("installed", "cli_missing", "ready"), str(jimeng.get("status")))
+    check("缺件清单一律从连接器状态推、不看装没装", {"ark", "bailian"}.issubset(set(missing2)), str(missing2))
 
-    # 飞书假凭证：真去请求 open.feishu.cn，失败要停在 configured 并报错
-    r = req(port, "/ai/connectors/auth", {"id": "feishu", "fields": {"app_id": "cli_fake", "app_secret": "fake"}})
-    got = req(port, "/ai/connectors").get("connectors") or []
-    feishu = [x for x in got if x["id"] == "feishu"][0]
-    check("飞书假凭证不会变 ready", feishu["status"] != "ready", feishu["status"])
-    check("飞书失败有报错带回来", bool(r.get("error") or feishu.get("lastError")), str(r)[:200])
+    gone = req(port, "/ai/connectors/call", {"id": "jimeng", "action": "image"})
+    check("连接器代跑接口确实没了", gone.get("_status") in (404, 405), str(gone)[:120])
 finally:
     proc.terminate()
     try:
