@@ -56,6 +56,16 @@ _URL_RE = re.compile(r"https?://[^\s\"'<>）)]+")
 _QR_RE = re.compile(r'"?qr[_-]?image[_-]?path"?\s*[:=]\s*"?([^"\n,}]+)')
 
 
+def _no_window() -> dict[str, Any]:
+    """Windows 上别给子进程弹黑框：npm 安装、CLI 登录、status 全在后台跑。"""
+    if os.name != "nt":
+        return {}
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = 0  # SW_HIDE
+    return {"startupinfo": info, "creationflags": subprocess.CREATE_NO_WINDOW}
+
+
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
@@ -440,6 +450,7 @@ class ConnectorStore:
                 errors="replace",
                 timeout=25,
                 stdin=subprocess.DEVNULL,
+                **_no_window(),
             )
             ok = proc.returncode == 0
         except (OSError, subprocess.SubprocessError):
@@ -778,6 +789,7 @@ class ConnectorStore:
                 encoding="utf-8",
                 errors="replace",
                 cwd=str(Path.home()),
+                **_no_window(),
             )
         except OSError as exc:
             raise ValueError(f"起不了登录命令：{exc}") from exc
@@ -923,6 +935,7 @@ class ConnectorStore:
                 encoding="utf-8",
                 errors="replace",
                 cwd=str(Path.home()),
+                **_no_window(),
             )
             assert proc.stdout is not None
             for line in proc.stdout:
