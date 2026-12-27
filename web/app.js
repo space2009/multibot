@@ -4079,12 +4079,6 @@ function connBadge(status) {
   return `<span class="conn-badge ${tone}">${spin}${escapeHtml(text)}</span>`;
 }
 
-function connCountText() {
-  if (!connState.rows.length) return "";
-  const ready = connState.rows.filter((r) => r.status === "ready").length;
-  return `${ready}/${connState.rows.length}`;
-}
-
 async function loadConns() {
   const note = $("#connNote");
   note.textContent = "正在读取连接器…";
@@ -4092,8 +4086,7 @@ async function loadConns() {
     const data = await api("/ai/connectors");
     connState.rows = data.connectors || [];
     connState.loaded = true;
-    note.textContent = data.error ? data.error : `共 ${connState.rows.length} 个连接器`;
-    $("#connCount").textContent = connCountText();
+    note.textContent = data.error ? data.error : "";
     renderConns();
   } catch (err) {
     note.textContent = `读取失败：${err.message}`;
