@@ -4652,9 +4652,9 @@ function initSideFolds() {
 // 三个入口开的是同一个面板，只是预设筛选不同；产品下拉从库里读，不写死在代码里。
 
 const ASSET_DOMAINS = {
-  product: { label: "产品资产", note: "以产品为维度：产品卡 · 说明书 · 动作参考", kind: "" },
-  talent: { label: "形象资产", note: "达人 / 数字人 / 漫剧角色：形象卡与参考形象", kind: "image" },
-  knowledge: { label: "知识库", note: "口播稿 · 直播话术 · 剧本 · 钩子 · 规程", kind: "text" },
+  product: { label: "产品资产", note: "以产品为维度：产品卡 · 说明书 · 动作参考", kind: "", dir: "产品资产" },
+  talent: { label: "形象资产", note: "达人 / 数字人 / 漫剧角色：形象卡与参考形象", kind: "image", dir: "形象资产" },
+  knowledge: { label: "知识库", note: "口播稿 · 直播话术 · 剧本 · 钩子 · 规程", kind: "text", dir: "知识库" },
 };
 
 const ASSET_STATUS_TEXT = { draft: "草稿", approved: "已通过", rejected: "已打回" };
@@ -4662,8 +4662,65 @@ const ASSET_KIND_TEXT = { video: "视频", image: "图片", audio: "音频", tex
 
 const assetState = {
   domain: "product", q: "", product: "", kind: "", status: "",
-  rows: [], total: 0, products: [], busy: false,
+  dir: "", library: null, rows: [], total: 0, products: [], busy: false,
 };
+
+/* 文件树：只缓存展开过的层，点开才去问后端（库可能很大，一次全读回来是自杀） */
+const assetTree = { nodes: new Map(), open: new Set([""]) };
+
+async function loadTree(rel, force) {
+  if (!force && assetTree.nodes.has(rel)) return assetTree.nodes.get(rel);
+  const data = await api("/ai/library/tree" + (rel ? "?path=" + encodeURIComponent(rel) : ""));
+  assetTree.nodes.set(rel, data);
+  return data;
+}
+
+function treeRowHtml(rel, name, depth, opts) {
+  const pad = 8 + depth * 14;
+  const open = assetTree.open.has(rel);
+  const active = assetState.dir === rel ? " on" : "";
+  const caret = opts.hasKids ? `<span class="asset-caret">${open ? "▾" : "▸"}</span>` : `<span class="asset-caret"></span>`;
+  const badge = opts.badge || "";
+  const tail = opts.tail || "";
+  return `<div class="asset-node${active}" data-rel="${escapeHtml(rel)}" data-kind="${opts.kind || "dir"}"
+      data-id="${escapeHtml(opts.id || "")}" style="padding-left:${pad}px">
+      ${caret}<span class="asset-node-name">${escapeHtml(name)}</span>${badge}${tail}</div>`;
+}
+
+async function treeChildHtml(rel, depth) {
+  let data = null;
+  try {
+    data = await loadTree(rel);
+  } catch (_) {
+    return "";
+  }
+  const parts = [];
+  for (const d of data.dirs || []) {
+    const childRel = rel ? `${rel}/${d.name}` : d.name;
+    parts.push(treeRowHtml(childRel, d.name, depth, { hasKids: true, kind: "dir" }));
+    if (assetTree.open.has(childRel)) parts.push(await treeChildHtml(childRel, depth + 1));
+  }
+  for (const f of data.files || []) {
+    const badge = f.in_db ? "" : `<span class="asset-badge">未入库</span>`;
+    parts.push(treeRowHtml(`${rel}|${f.path}`, f.name, depth, {
+      hasKids: false, kind: "file", id: f.id, badge, tail: "",
+    }));
+  }
+  return parts.join("");
+}
+
+async function paintAssetTree() {
+  const box = $("#assetTree");
+  if (!box) return;
+  try {
+    if (!assetState.library) assetState.library = await api("/ai/library");
+  } catch (_) {
+    assetState.library = assetState.library || null;
+  }
+  box.innerHTML = `<div class="asset-tree-root">${
+    escapeHtml((assetState.library && assetState.library.root) || "资产库")
+  }</div>` + await treeChildHtml("", 0);
+}
 
 function assetPaneOpen() {
   const pane = $("#assetPane");
@@ -4688,6 +4745,8 @@ function paintAssetNav() {
 function paintAssetHint() {
   const meta = ASSET_DOMAINS[assetState.domain];
   const bits = [meta.note, `${assetState.total} 条`];
+  if (assetState.dir && assetState.dir !== meta.dir) bits.unshift(assetState.dir.replace(/\//g, "\\"));
+  else if (!assetState.dir) bits.unshift("全部");
   if (assetState.product) bits.push("产品 " + assetProductName(assetState.product));
   if (assetState.q) bits.push(`含「${assetState.q}」`);
   $("#assetHint").textContent = bits.join(" · ");
@@ -4772,6 +4831,10 @@ async function openAssets(domain) {
   assetState.status = "";
   assetState.rows = [];
   assetState.total = 0;
+  // 选哪个 tab 就在树里站到对应分支上：树和列表说同一件事
+  assetState.dir = ASSET_DOMAINS[assetState.domain].dir;
+  assetTree.open.add("");
+  assetTree.open.add(assetState.dir);
   $("#assetQ").value = "";
   $("#assetKind").value = assetState.kind;
   $("#assetStatus").value = "";
@@ -4783,6 +4846,7 @@ async function openAssets(domain) {
   paintAssetHint();
   await loadAssetCounts();
   await loadAssets();
+  await paintAssetTree();
 }
 
 /* 回到任何会话都要退出资产库：否则消息区留着，看着像点错了 */
@@ -4909,20 +4973,40 @@ async function revealAsset() {
   }
 }
 
+function assetMatchQ(row, q) {
+  if (!q) return true;
+  const t = q.toLowerCase();
+  const text = [row.path, row.text, row.id].join(" ").toLowerCase();
+  if (text.includes(t)) return true;
+  return (row.tags || []).some((tag) => String(tag.name || "").toLowerCase().includes(t));
+}
+
 async function loadAssets() {
-  if (assetState.busy) return;  assetState.busy = true;
+  if (assetState.busy) return;
+  assetState.busy = true;
   $("#assetGrid").innerHTML = `<div class="empty" style="grid-column:1/-1"><span>读取中…</span></div>`;
   try {
-    const p = new URLSearchParams();
-    if (assetState.q) p.set("q", assetState.q);
-    if (assetState.product) p.set("product_id", assetState.product);
-    else if (assetState.domain === "product") p.set("has_product", "1");
-    if (assetState.kind) p.set("kind", assetState.kind);
-    if (assetState.status) p.set("status", assetState.status);
-    p.set("limit", "120");
-    const data = await api("/ai/assets/list?" + p.toString());
-    assetState.rows = data.rows || [];
-    assetState.total = Number(data.total) || 0;
+    if (assetState.dir) {
+      // 树里选中了某个目录：右边就是"这个目录里有什么"，筛选在本地过一遍
+      const data = await api("/ai/assets/in_dir?recursive=1&dir=" + encodeURIComponent(assetState.dir));
+      let rows = data.rows || [];
+      if (assetState.q) rows = rows.filter((r) => assetMatchQ(r, assetState.q));
+      if (assetState.kind) rows = rows.filter((r) => (r.kind || "file") === assetState.kind);
+      if (assetState.status) rows = rows.filter((r) => (r.status || "draft") === assetState.status);
+      assetState.rows = rows;
+      assetState.total = rows.length;
+    } else {
+      const p = new URLSearchParams();
+      if (assetState.q) p.set("q", assetState.q);
+      if (assetState.product) p.set("product_id", assetState.product);
+      else if (assetState.domain === "product") p.set("has_product", "1");
+      if (assetState.kind) p.set("kind", assetState.kind);
+      if (assetState.status) p.set("status", assetState.status);
+      p.set("limit", "120");
+      const data = await api("/ai/assets/list?" + p.toString());
+      assetState.rows = data.rows || [];
+      assetState.total = Number(data.total) || 0;
+    }
     renderAssets();
   } catch (err) {
     $("#assetGrid").innerHTML = `<div class="err" style="grid-column:1/-1">读资产列表失败：${escapeHtml(err.message)}</div>`;
@@ -4941,6 +5025,35 @@ function bindAssetPane() {
       const row = e.target instanceof Element ? e.target.closest("[data-asset-domain]") : null;
       if (!row) return;
       openAssets(row.dataset.assetDomain);
+    });
+  }
+  const tree = $("#assetTree");
+  if (tree) {
+    tree.addEventListener("click", async (e) => {
+      const node = e.target instanceof Element ? e.target.closest(".asset-node") : null;
+      if (!node) return;
+      if (node.dataset.kind === "file") {
+        const id = node.dataset.id || "";
+        if (id) openAssetView(id);
+        else toast("这个文件还没入库：用标题行右侧的 + 把所在目录收进来，它就有状态了");
+        return;
+      }
+      const rel = node.dataset.rel || "";
+      if (assetTree.open.has(rel)) assetTree.open.delete(rel);
+      else assetTree.open.add(rel);
+      assetState.dir = rel;
+      await loadAssets();
+      await paintAssetTree();
+    });
+  }
+  const rootBtn = $("#btnAssetRoot");
+  if (rootBtn) {
+    rootBtn.addEventListener("click", async () => {
+      try {
+        await post("/ai/library/reveal", { rel: assetState.dir });
+      } catch (err) {
+        toast(`打不开文件管理器：${err.message}`);
+      }
     });
   }
   const tabs = $("#assetTabs");

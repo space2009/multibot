@@ -143,7 +143,7 @@ def main() -> int:
                 " 'draft', 0, 'now', 'now', null)")
     con.commit()
     con.close()
-    old_store = AssetsStore(old)
+    old_store = AssetsStore(old, legacy_db=old / "assets" / "assets.db")
     old_store.patch("a_old", product_id="p_demo_0001")
     assert old_store.get("a_old")["product_id"] == "p_demo_0001"
     assert old_store.count() == 1
@@ -183,6 +183,43 @@ def main() -> int:
     brands = store.brands()["rows"]
     assert brands[0]["brand_id"] == "b01" and len(brands[0]["products"]) == 2, brands
     print("17 rehome + 品牌视图 OK", moved, [p["product_id"] for p in brands[0]["products"]])
+
+    # 18. 库树：骨架一次建全，品牌/产品目录跟着建出来，树读磁盘、小文件认得账本
+    for rel in ("产品资产", "形象资产/达人", "形象资产/数字人", "形象资产/漫剧角色",
+                "知识库/口播稿", "知识库/直播话术", "知识库/剧本库",
+                "知识库/公司规程/员工手册", "知识库/公司规程/岗位SOP", "成片"):
+        assert (tmp / rel).is_dir(), rel
+    assert (tmp / "_sys" / "assets.db").is_file()
+    pdir = tmp / "产品资产" / "瑜然美" / "氨甲环酸美白淡斑霜"
+    for rel in ("说明书", "包装静态图/外包装", "包装静态图/内包装", "动作参考/开盒",
+                "动作参考/开盖", "动作参考/开盒出料", "辅助参考/文字层平面图", "辅助参考/大小参照图", "卖点"):
+        assert (pdir / rel).is_dir(), rel
+    top = store.tree("")
+    top_names = [d["name"] for d in top["dirs"] if d["name"] != "media"]
+    assert top_names == ["产品资产", "形象资产", "知识库", "成片"], top_names
+    assert all(d["name"] != "_sys" for d in top["dirs"]), "账本目录不进树"
+    lv2 = store.tree("产品资产")
+    assert [d["name"] for d in lv2["dirs"]] == ["瑜然美"], lv2["dirs"]
+    lv3 = store.tree("产品资产/瑜然美")
+    assert [d["name"] for d in lv3["dirs"]] == ["氨甲环酸美白淡斑霜", "烟酰胺精华"], lv3["dirs"]
+    copy = pdir / "包装静态图" / "外包装" / "外包装.png"
+    copy.write_bytes(b"\x89PNG-fake" * 20)
+    store.ingest(path=str(copy), kind="image", product_id="b01-P0001")
+    leaf = store.tree("产品资产/瑜然美/氨甲环酸美白淡斑霜/包装静态图/外包装")
+    assert leaf["files"] and leaf["files"][0]["in_db"] and leaf["files"][0]["id"], leaf["files"]
+    assert store.tree("产品资产/瑜然美/氨甲环酸美白淡斑霜/包装静态图/外包装")["rel"].startswith("产品资产/")
+    print("18 库树 OK", [d["name"] for d in top["dirs"]], leaf["files"][0]["name"])
+
+    # 19. 文件躺在产品卡目录里，入库不问产品也认得出是谁的；in_dir 递归列名
+    other = pdir / "卖点" / "成分.png"
+    other.write_bytes(b"\x89PNG-sellpoint" * 20)
+    got = store.ingest(path=str(other), kind="image")
+    assert got["product_id"] == "b01-P0001", got
+    inside = store.in_dir("产品资产/瑜然美/氨甲环酸美白淡斑霜", recursive=True)
+    assert inside["total"] >= 2, inside["total"]
+    assert all(r.get("name") for r in inside["rows"]), inside["rows"]
+    assert any(r["rel"].endswith("卖点/成分.png") for r in inside["rows"]), inside["rows"]
+    print("19 目录自动归户 OK", got["product_id"], inside["total"], "条")
 
     print("\nALL PASS")
     return 0

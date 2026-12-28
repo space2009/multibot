@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -61,6 +62,57 @@ DEFAULT_KINDS: dict[str, str] = {
 
 VIDEO_KINDS = {"video"}
 AUDIO_KINDS = {"audio"}
+
+# 库内骨架（按画板那张树：三个分支）。系统另外要两个：成片（产物落点）与 _sys（账本/缩略图）。
+# 名字就是给人看的目录名，不带 01_/02_ 这类编号。
+LIBRARY_DIRS: tuple[str, ...] = (
+    "产品资产",
+    "形象资产/达人",
+    "形象资产/数字人",
+    "形象资产/漫剧角色",
+    "知识库/口播稿",
+    "知识库/直播话术",
+    "知识库/剧本库",
+    "知识库/公司规程/员工手册",
+    "知识库/公司规程/岗位SOP",
+    "成片",
+    "_sys/thumb",
+    "_sys/proxy",
+    "_sys/trash",
+)
+
+# 每个产品卡下面固定这几格：包装图、动作参考、卖点、说明书。空着也比后面乱建好。
+PRODUCT_DIRS: tuple[str, ...] = (
+    "说明书",
+    "包装静态图/外包装",
+    "包装静态图/内包装",
+    "动作参考/开盒",
+    "动作参考/开盖",
+    "动作参考/开盒出料",
+    "辅助参考/文字层平面图",
+    "辅助参考/大小参照图",
+    "卖点",
+)
+
+_BAD_DIR_CHARS = '<>:"/\\|?*'
+
+# 固定骨架按画板顺序排，别让中文按码点乱序（"成片"会跑到"知识库"前面）。
+_DIR_ORDER = {name: i for i, name in enumerate(
+    ["产品资产", "形象资产", "达人", "数字人", "漫剧角色", "知识库",
+     "口播稿", "直播话术", "剧本库", "公司规程", "员工手册", "岗位SOP", "成片"])}
+
+
+def safe_dir(name: str) -> str:
+    """目录名用品牌/产品自己的名字，只把 Windows 不允许的字符换掉。"""
+    text = "".join("_" if ch in _BAD_DIR_CHARS else ch for ch in str(name or "").strip())
+    return text.strip(" .") or "_"
+
+
+def ensure_library_tree(root: str | Path) -> Path:
+    base = Path(root)
+    for rel in LIBRARY_DIRS:
+        (base / rel).mkdir(parents=True, exist_ok=True)
+    return base
 
 # 编号只认形状，不认内容：b01、b07… 与 b01-P0003。号由后端发，人不用编。
 _BRAND_ID_RE = re.compile(r"b(\d+)")
@@ -462,14 +514,44 @@ def _unjson(text: str | None, default: Any = None) -> Any:
 
 
 class AssetsStore:
-    """素材索引。一个 sqlite 文件，谁都能查，谁都不独占。"""
+    """资产管理：库根就是一个普通文件夹，账本在它自己的 `_sys` 里。
 
-    def __init__(self, data_dir: str | Path) -> None:
-        base = Path(data_dir) / "assets"
-        base.mkdir(parents=True, exist_ok=True)
-        self.base = base
-        self.db = base / "assets.db"
-        self.thumb_dir = base / "thumbs"
+    库长这样（设计第五节的树，靠脚本建，不靠人记）：
+
+        01_产品/  02_形象/  03_知识库/  04_成片/
+        _sys/ assets.db   thumb/   proxy/   trash/
+
+    账本跟着库走，所以"备份"就是拷这一个文件夹、"换机器"就是把这一个文件夹带走；
+    素材仍然不搬（原位索引），只是系统自己产的东西从此只落在这棵树里。
+    """
+
+    def __init__(self, library_root: str | Path, *,
+                 legacy_db: str | Path | None = None,
+                 legacy_thumbs: str | Path | None = None) -> None:
+        root = Path(library_root)
+        sys_dir = root / "_sys"
+        ensure_library_tree(root)
+        sys_dir.mkdir(parents=True, exist_ok=True)
+        self.library = root
+        self.base = sys_dir
+        self.db = sys_dir / "assets.db"
+        self.thumb_dir = sys_dir / "thumb"
+        # 老版本账本在 <数据目录>/assets 下：库根换成大硬盘后，账本跟着搬一次，
+        # 只搬账本与缩略图，素材一条不动（路径本来就是原位的）。
+        if legacy_db and not self.db.exists():
+            old = Path(legacy_db)
+            if old.is_file():
+                try:
+                    shutil.copy2(old, self.db)
+                except OSError:
+                    pass
+        if legacy_thumbs and not self.thumb_dir.exists():
+            old_t = Path(legacy_thumbs)
+            if old_t.is_dir():
+                try:
+                    shutil.copytree(old_t, self.thumb_dir)
+                except OSError:
+                    pass
         with self._conn() as conn:
             conn.executescript(SCHEMA)
             self._migrate(conn)
@@ -512,6 +594,17 @@ class AssetsStore:
         return conn
 
     # -- 写入 ---------------------------------------------------------------
+    def product_of_path(self, path: str | Path) -> str:
+        """文件在产品卡目录里躺着，就按目录认它属于哪个产品（`产品资产\\品牌\\产品名\\…`）。"""
+        try:
+            rel = Path(str(path)).resolve().relative_to(self.library.resolve())
+        except (ValueError, OSError):
+            return ""
+        parts = rel.parts
+        if len(parts) >= 3 and parts[0] == "产品资产":
+            return self.resolve_product(parts[2])
+        return ""
+
     def ingest(
         self,
         *,
@@ -537,10 +630,11 @@ class AssetsStore:
         ``thumb`` 默认关：扫目录时逐条抽帧太慢，交给 ``ensure_thumb`` 按需生成。
         """
         # 归户传产品名也认：落库统一成产品号（认不出来的老值原样保留）
-        product_id = self.resolve_product(product_id) if product_id else ""
         p = Path(str(path)).expanduser()
         if not p.is_file():
             raise FileNotFoundError(str(path))
+        # 文件已经躺在 产品资产\<品牌>\<产品名>\ 里，就不必再问它是哪个产品
+        product_id = self.resolve_product(product_id) if product_id else self.product_of_path(p)
         fp = _fingerprint(p)
         now = _now()
         record = {
@@ -774,16 +868,30 @@ class AssetsStore:
                      (bid, name, "active", _now()))
         return conn.execute("select brand_id, name from brand where brand_id = ?", (bid,)).fetchone()
 
+    def brand_dir(self, brand_name: str) -> Path:
+        return self.library / "产品资产" / safe_dir(brand_name)
+
+    def product_dir(self, brand_name: str, product_name: str) -> Path:
+        return self.brand_dir(brand_name) / safe_dir(product_name)
+
+    def ensure_product_dirs(self, brand_name: str, product_name: str) -> Path:
+        """新产品一建立，产品卡那几格目录就跟着建出来（空着也比后面乱建好）。"""
+        base = self.product_dir(brand_name, product_name)
+        for rel in PRODUCT_DIRS:
+            (base / rel).mkdir(parents=True, exist_ok=True)
+        return base
+
     def create_brand(self, name: str) -> dict[str, Any]:
         name = str(name or "").strip()
         if not name:
             raise ValueError("品牌名不能空")
         with self._conn() as conn:
             row = self._brand_row(conn, name)
-            if row is not None:
-                return {"brand_id": row["brand_id"], "name": row["name"], "existed": True}
-            row = self._ensure_brand(conn, name)
-            return {"brand_id": row["brand_id"], "name": row["name"], "existed": False}
+            existed = row is not None
+            row = row or self._ensure_brand(conn, name)
+        self.brand_dir(str(row["name"])).mkdir(parents=True, exist_ok=True)
+        return {"brand_id": row["brand_id"], "name": row["name"], "existed": existed,
+                "dir": str(self.brand_dir(str(row["name"])))}
 
     def create_product(self, *, brand: str, name: str, category: str = "") -> dict[str, Any]:
         """建一个产品号。品牌不存在就顺手建（品牌只是数据，多一个不算错）。"""
@@ -796,20 +904,21 @@ class AssetsStore:
                                " where brand_id = ? and lower(name) = lower(?)",
                                (brow["brand_id"], name)).fetchone()
             if hit is not None:
-                return {"product_id": hit["product_id"], "name": hit["name"],
-                        "brand_id": brow["brand_id"], "brand_name": brow["name"], "existed": True}
-            n = 0
-            for (pid,) in conn.execute("select product_id from product where brand_id = ?",
-                                       (brow["brand_id"],)).fetchall():
-                m = _PRODUCT_ID_RE.fullmatch(str(pid or ""))
-                if m:
-                    n = max(n, int(m.group(2)))
-            pid = f"{brow['brand_id']}-P{n + 1:04d}"
-            conn.execute("insert into product (product_id, brand_id, name, category, status, created_at)"
-                         " values (?,?,?,?,?,?)",
-                         (pid, brow["brand_id"], name, category or None, "active", _now()))
-            return {"product_id": pid, "name": name, "brand_id": brow["brand_id"],
-                    "brand_name": brow["name"], "existed": False}
+                pid, pname, existed = hit["product_id"], hit["name"], True
+            else:
+                n = 0
+                for (old,) in conn.execute("select product_id from product where brand_id = ?",
+                                           (brow["brand_id"],)).fetchall():
+                    m = _PRODUCT_ID_RE.fullmatch(str(old or ""))
+                    if m:
+                        n = max(n, int(m.group(2)))
+                pid, pname, existed = f"{brow['brand_id']}-P{n + 1:04d}", name, False
+                conn.execute("insert into product (product_id, brand_id, name, category, status, created_at)"
+                             " values (?,?,?,?,?,?)",
+                             (pid, brow["brand_id"], pname, category or None, "active", _now()))
+        folder = self.ensure_product_dirs(str(brow["name"]), pname)
+        return {"product_id": pid, "name": pname, "brand_id": brow["brand_id"],
+                "brand_name": brow["name"], "existed": existed, "dir": str(folder)}
 
     def resolve_product(self, token: str) -> str:
         """把「人说的话」换成产品号：认编码、认产品名、认「品牌-产品名」。
@@ -974,6 +1083,103 @@ class AssetsStore:
         finally:
             conn.close()
 
+    # -- 库根与文件树 -------------------------------------------------------
+    def library_info(self) -> dict[str, Any]:
+        """库在哪、账本在哪、还剩多少空间。UI 顶上那一行就用它。"""
+        root = self.library
+        out: dict[str, Any] = {"root": str(root), "db": str(self.db), "exists": root.is_dir()}
+        try:
+            usage = shutil.disk_usage(str(root))
+            out["free"] = int(usage.free)
+            out["total"] = int(usage.total)
+        except OSError:
+            pass
+        return out
+
+    def tree(self, path: str = "") -> dict[str, Any]:
+        """看一层目录：磁盘上真实有什么，配上账本里的状态。
+
+        树读磁盘、不读账本——没入库的文件照样看得见，这才是"管文件"；
+        它只是没有 id 与状态（``in_db=false``）。路径只认库内，出库一律拒。
+        """
+        root = self.library.resolve()
+        target = (root / path).resolve() if path else root
+        if target != root and root not in target.parents:
+            raise ValueError("路径不在资产库里")
+        if not target.is_dir():
+            raise NotADirectoryError(str(target))
+        dirs, files = [], []
+        with os.scandir(target) as it:
+            for e in it:
+                if e.name.startswith(".") or e.name == "_sys":
+                    continue
+                if e.is_dir():
+                    dirs.append({"name": e.name, "path": str(Path(e.path))})
+                else:
+                    try:
+                        size = e.stat().st_size
+                    except OSError:
+                        size = 0
+                    files.append({"name": e.name, "path": str(Path(e.path)), "bytes": size,
+                                  "kind": DEFAULT_KINDS.get(Path(e.name).suffix.lower(), "file")})
+        dirs.sort(key=lambda d: (_DIR_ORDER.get(d["name"], len(_DIR_ORDER)), d["name"]))
+        files.sort(key=lambda f: f["name"])
+        known = self._by_paths([f["path"] for f in files])
+        for f in files:
+            hit = known.get(f["path"]) or {}
+            f["id"] = hit.get("id", "")
+            f["status"] = hit.get("status", "")
+            f["product_id"] = hit.get("product_id") or ""
+            f["in_db"] = bool(hit)
+        rel = "" if target == root else str(target.relative_to(root)).replace(os.sep, "/")
+        parent = "" if not rel else str(Path(rel).parent).replace(os.sep, "/")
+        return {"root": str(root), "path": str(target), "rel": rel,
+                "parent": "" if parent in (".", "") else parent,
+                "dirs": dirs, "files": files}
+
+    def _by_paths(self, paths: Iterable[str]) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        items = [str(p) for p in paths]
+        if not items:
+            return out
+        conn = self._conn()
+        try:
+            for i in range(0, len(items), 400):
+                chunk = items[i:i + 400]
+                marks = ",".join("?" * len(chunk))
+                for r in conn.execute(
+                        f"select id, path, status, product_id, kind from asset where path in ({marks})",
+                        chunk).fetchall():
+                    out[str(r["path"])] = dict(r)
+        finally:
+            conn.close()
+        return out
+
+    def in_dir(self, dir: str, *, recursive: bool = False, limit: int = 400) -> dict[str, Any]:
+        """树里点中一个目录，右边卡片就列直接躺在它里面的素材。
+
+        ``dir`` 给相对库根的路径（`产品资产/瑜然美/…`）就行，前端不用拼盘符。
+        """
+        raw = Path(str(dir or "."))
+        base = str((raw if raw.is_absolute() else (self.library / raw)).resolve())
+        conn = self._conn()
+        try:
+            rows = conn.execute(
+                "select * from asset a where a.path = ? or a.path like ? order by a.path",
+                (base, base + os.sep + "%")).fetchall()
+            picked = [self._row(r, conn=conn) for r in rows
+                      if recursive or str(Path(str(r["path"])).parent) == base]
+        finally:
+            conn.close()
+        for row in picked:
+            if not row.get("name"):
+                row["name"] = Path(str(row.get("path") or "")).name
+            try:
+                row["rel"] = str(Path(str(row.get("path") or "")).relative_to(self.library.resolve()).as_posix())
+            except (ValueError, OSError):
+                row["rel"] = ""
+        return {"dir": base, "total": len(picked), "rows": picked[:int(limit)]}
+
     def links(self, asset_id: str) -> dict[str, Any]:
         conn = self._conn()
         try:
@@ -1115,6 +1321,34 @@ def attach_asset_routes(app, *, store: AssetsStore) -> None:
         except KeyError:
             raise HTTPException(status_code=404,
                                 detail={"code": "no_product", "msg": "目标产品号不存在，先建产品"})
+
+    @app.post("/ai/library/reveal")
+    def library_reveal(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        rel = str(payload.get("rel") or "")
+        target = (store.library / rel) if rel else store.library
+        if not target.exists():
+            raise HTTPException(status_code=404, detail={"code": "no_dir", "msg": "目录不在了"})
+        ok, msg = reveal_in_folder(target)
+        return {"ok": ok, "msg": msg, "path": str(target)}
+
+    @app.get("/ai/library")
+    def library_info() -> dict[str, Any]:
+        return store.library_info()
+
+    @app.get("/ai/library/tree")
+    def library_tree(path: str = "") -> dict[str, Any]:
+        try:
+            return store.tree(path)
+        except ValueError:
+            raise HTTPException(status_code=400,
+                                detail={"code": "out_of_library", "msg": "路径不在资产库里"})
+        except NotADirectoryError:
+            raise HTTPException(status_code=404, detail={"code": "no_dir", "msg": "目录不存在"})
+
+    @app.get("/ai/assets/in_dir")
+    def assets_in_dir(dir: str = "", recursive: bool = False,
+                      limit: int = Query(400, ge=1, le=2000)) -> dict[str, Any]:
+        return store.in_dir(dir, recursive=recursive, limit=limit)
 
     @app.get("/ai/assets/{asset_id}")
     def get_asset(asset_id: str) -> dict[str, Any]:

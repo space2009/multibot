@@ -28,10 +28,24 @@ from fastapi.staticfiles import StaticFiles
 ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 DATA = Path(os.environ.get("MULTIBOT_DATA") or (ROOT / "data"))
 WEB = ROOT / "web"
-# 产物根：系统自己生产的东西（编导稿/配音/生图/镜头/字幕/成片）只有一个落点，
-# 和账本同在数据目录下，备份就是拷 data/assets + data/media 两处。
-# 换盘、指到 NAS 用 MULTIBOT_MEDIA 覆盖，代码里不认第二个位置。
-MEDIA = Path(os.environ.get("MULTIBOT_MEDIA") or (DATA / "media"))
+# 资产库根：库不是缓存，是这台机器上所有素材的家——一个普通文件夹，能整体拷走、能放 NAS。
+# 目录树按画板那张（产品资产 / 形象资产 / 知识库），系统自己再加两块：成片（产物落点）、_sys（账本）。
+# 默认挑数据盘（有 D 用 D、再 E），都没有才退回数据目录；换位置用 MULTIBOT_LIBRARY。
+def _default_library() -> Path:
+    for letter in ("D", "E"):
+        drive = Path(f"{letter}:\\")
+        try:
+            if drive.exists():
+                return drive / "MultiBot资产库"
+        except OSError:
+            continue
+    return DATA / "资产库"
+
+
+LIBRARY = Path(os.environ.get("MULTIBOT_LIBRARY") or _default_library())
+os.environ.setdefault("MULTIBOT_LIBRARY", str(LIBRARY))
+# 产物落点：库里唯一的成片/素材出口，不许再散在 bot 家目录。
+MEDIA = LIBRARY / "成片"
 
 from core.agent_bots import AgentBotStore, attach_bot_routes  # noqa: E402
 from core.agent_chat import (  # noqa: E402
@@ -47,7 +61,11 @@ from core.agent_groups import (  # noqa: E402
     attach_group_routes,
 )
 from core.agent_options import attach_agent_options_routes  # noqa: E402
-from core.assets import AssetsStore, attach_asset_routes  # noqa: E402
+from core.assets import (  # noqa: E402
+    AssetsStore,
+    attach_asset_routes,
+    ensure_library_tree,
+)
 from core.capabilities import CapabilityStore, attach_capability_routes  # noqa: E402
 from core.connectors import ConnectorStore, attach_connector_routes, open_url  # noqa: E402
 from core.crews import CrewStore, attach_crew_routes  # noqa: E402
@@ -65,7 +83,8 @@ def build_app() -> FastAPI:
     state.mkdir(parents=True, exist_ok=True)
     # 家目录根：默认放在项目内 data/home，可用 MULTIBOT_HOME 换到别处。
     home_base = Path(os.environ.get("MULTIBOT_HOME") or (DATA / "home"))
-    # 产物根先建出来：生产组第一次出片时，路径已经在那儿，不用它自己猜。
+    # 库树先建出来：第一次启动就把三个分支 + 成片 + _sys 摆好，所有人照这一份写。
+    ensure_library_tree(LIBRARY)
     MEDIA.mkdir(parents=True, exist_ok=True)
     # 资产库规范：Bot 判断"什么素材放哪、怎么收"的唯一说明。放数据目录（可改、可热更），
     # 第一次启动从随包的那份铺过去；铺不上就退到随包那份的绝对路径，反正得有东西给它读。
@@ -102,7 +121,9 @@ def build_app() -> FastAPI:
     # 资产索引：底座里唯一一件"新东西"，而且是给所有插件用的地基。
     # 生产组要引用素材、审片要改状态、归因要回填表现、配方库要按表现排序，
     # 都查它一张表。做成插件就会各实现一套，最后互不相认。
-    assets = AssetsStore(DATA)
+    assets = AssetsStore(LIBRARY,
+                         legacy_db=DATA / "assets" / "assets.db",
+                         legacy_thumbs=DATA / "assets" / "thumbs")
 
     # 生产小组：预设包 + 一次铺出全部成员。宿主只认 preset.json，不认具体工位。
     # 传连接器进去只为「建完组问一句通道就绪没有」，缺件只提醒、不拦建组。

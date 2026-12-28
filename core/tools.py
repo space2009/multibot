@@ -541,7 +541,7 @@ def _do_assets(ns: argparse.Namespace) -> str:
         _call("PATCH", f"/ai/assets/{aid}", {"status": status})
     return _line("收了", aid or "？", "·", str(row.get("kind") or ""),
                  "·", str(row.get("bytes") or 0), "字节",
-                 "·", product or "未归产品",
+                 "·", str(row.get("product_id") or product or "未归产品"),
              ("（" + ("新建产品号 " if made_new else "已有产品号 ") + made + "）") if made else "",
                  ("· " + job) if job else "",
                  ("· 置 " + status) if status else "")

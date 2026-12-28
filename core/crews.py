@@ -588,8 +588,11 @@ class CrewStore:
             "",
             "## 产物目录（唯一落点，别写在自己家里）",
             "",
-            f"根：`{self.media_root}`；这一场用 `{self.media_root}\\<product_id>\\<job_id>\\`。",
-            "job 开工时定一次，全组照这一份写，别各存各的。",
+            f"库根：`{self.media_root.parent}`（账本在它的 `_sys` 里，别去动）。",
+            f"这一场落到：`{self.media_root}\\<产品名>\\<片型>\\v<n>\\`；"
+            "产品名照库里 products 的名字写，片型是 口播/剧情/混剪/IP，v 从 1 起、这场就是新的一个 v。",
+            "里头固定这几个名字，别改名：`video.mp4` `cover.jpg` `script.json` "
+            "`timing.json` `shots\\` `meta.json`。收工按这份扫一次就入库。",
             "槽位文件名、哪类素材算什么、收工怎么入库，全在资产库规范里，开工前读一遍：",
             f"`{os.environ.get('MULTIBOT_ASSET_SPEC') or 'docs/资产库规范.md'}`",
             "",

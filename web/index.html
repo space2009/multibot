@@ -248,11 +248,17 @@
             <option value="rejected">已打回</option>
           </select>
           <button type="button" id="btnAssetReload" class="btn tiny ghost">刷新</button>
+          <button type="button" id="btnAssetRoot" class="btn tiny ghost" title="在资源管理器里打开当前目录">库位置</button>
         </div>
       </div>
       <div class="asset-hint" id="assetHint"></div>
-      <div class="asset-grid" id="assetGrid"></div>
-      <div class="asset-foot" id="assetFoot"></div>
+      <div class="asset-main">
+        <aside class="asset-tree" id="assetTree" aria-label="资产库文件树"></aside>
+        <div class="asset-content">
+          <div class="asset-grid" id="assetGrid"></div>
+          <div class="asset-foot" id="assetFoot"></div>
+        </div>
+      </div>
     </div>
   </main>
 </div>
