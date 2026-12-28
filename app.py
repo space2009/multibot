@@ -43,6 +43,7 @@ from core.agent_groups import (  # noqa: E402
     attach_group_routes,
 )
 from core.agent_options import attach_agent_options_routes  # noqa: E402
+from core.assets import AssetsStore, attach_asset_routes  # noqa: E402
 from core.capabilities import CapabilityStore, attach_capability_routes  # noqa: E402
 from core.connectors import ConnectorStore, attach_connector_routes, open_url  # noqa: E402
 from core.crews import CrewStore, attach_crew_routes  # noqa: E402
@@ -78,6 +79,11 @@ def build_app() -> FastAPI:
         project_root=ROOT,
         catalog_url=str(os.environ.get("MULTIBOT_CONNECTOR_CATALOG") or ""),
     )
+
+    # 资产索引：底座里唯一一件"新东西"，而且是给所有插件用的地基。
+    # 生产组要引用素材、审片要改状态、归因要回填表现、配方库要按表现排序，
+    # 都查它一张表。做成插件就会各实现一套，最后互不相认。
+    assets = AssetsStore(DATA)
 
     # 生产小组：预设包 + 一次铺出全部成员。宿主只认 preset.json，不认具体工位。
     # 传连接器进去只为「建完组问一句通道就绪没有」，缺件只提醒、不拦建组。
@@ -286,6 +292,8 @@ def build_app() -> FastAPI:
     app.state.messages = messages
     attach_notify_routes(app, notify=notify)
     app.state.notify = notify
+    attach_asset_routes(app, store=assets)
+    app.state.assets = assets
 
     @app.get("/ai/open", name="shell.open")
     def open_external(url: str = "") -> dict[str, object]:
