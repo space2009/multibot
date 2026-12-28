@@ -956,7 +956,7 @@ class ConnectorStore:
         if not url or self._opened_url.get(handle) == url:
             return
         self._opened_url[handle] = url
-        _open_url(url)
+        open_url(url)
 
     def login_poll(self, cid: str) -> dict[str, Any]:
         handle = _conn_id(cid)
@@ -1436,13 +1436,13 @@ def _find_qr(lines: Iterable[str]) -> str:
     return ""
 
 
-def _open_url(url: str) -> bool:
+def open_url(url: str) -> bool:
     """让系统按默认浏览器打开链接。壳里的 window.open 不一定被放行，这条是确定的。"""
-    if not url.lower().startswith(("http://", "https://")):
+    if not url.lower().startswith(("http://", "https://", "mailto:")):
         return False
     try:
         if os.name == "nt":
-            os.startfile(url)  # noqa: S606 - 链接来自 CLI 自己的输出，且已限定 http(s)
+            os.startfile(url)  # noqa: S606 - 链接来自 CLI 输出或页面点击，且已限定协议
         else:
             subprocess.Popen(  # noqa: S603,S607 - 只开链接，不带其它参数
                 ["open" if sys.platform == "darwin" else "xdg-open", url],

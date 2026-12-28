@@ -115,6 +115,32 @@ async function api(path, options = {}) {
 const post = (path, body) =>
   api(path, { method: "POST", body: JSON.stringify(body || {}) });
 
+// 壳里的 WebView 不放行 <a target="_blank"> 的外部跳转（点了没反应），
+// 所以所有外部链接统一转给后端，由系统默认浏览器打开。
+document.addEventListener("click", async (e) => {
+  const el = e.target instanceof Element ? e.target.closest("a[href]") : null;
+  if (!el) return;
+  const href = el.getAttribute("href") || "";
+  if (href.startsWith("#")) return;
+  if (!/^(https?:|mailto:)/i.test(href)) return;
+  if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  e.stopPropagation();
+  try {
+    const res = await api(`/ai/open?url=${encodeURIComponent(href)}`);
+    if (res && res.ok) return;
+  } catch (_) {
+    /* 后端打不开就往下退 */
+  }
+  if (window.open(href, "_blank", "noopener")) return;
+  try {
+    await navigator.clipboard.writeText(href);
+    toast("已复制链接，粘到浏览器打开");
+  } catch (_) {
+    toast("链接打不开，先手动复制");
+  }
+});
+
 const initial = (name) => (String(name || "?").trim()[0] || "?").toUpperCase();
 
 function escapeHtml(text) {

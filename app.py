@@ -44,7 +44,7 @@ from core.agent_groups import (  # noqa: E402
 )
 from core.agent_options import attach_agent_options_routes  # noqa: E402
 from core.capabilities import CapabilityStore, attach_capability_routes  # noqa: E402
-from core.connectors import ConnectorStore, attach_connector_routes  # noqa: E402
+from core.connectors import ConnectorStore, attach_connector_routes, open_url  # noqa: E402
 from core.crews import CrewStore, attach_crew_routes  # noqa: E402
 from core.cli_install import InstallManager, attach_cli_install_routes  # noqa: E402
 from core.messages import MessageStore, attach_message_routes  # noqa: E402
@@ -286,6 +286,17 @@ def build_app() -> FastAPI:
     app.state.messages = messages
     attach_notify_routes(app, notify=notify)
     app.state.notify = notify
+
+    @app.get("/ai/open", name="shell.open")
+    def open_external(url: str = "") -> dict[str, object]:
+        """把链接交给系统默认浏览器/邮件客户端。
+
+        壳里的 WebView 没有「外部打开」权限，页面里的 <a target="_blank"> 点了没反应，
+        所以页面统一把点击转到这里，由后端调操作系统打开。
+        """
+        if not url.lower().startswith(("http://", "https://", "mailto:")):
+            return {"ok": False, "reason": "只放行 http / https / mailto"}
+        return {"ok": open_url(url)}
 
     @app.get("/healthz", name="healthz")
     def healthz() -> dict[str, object]:
