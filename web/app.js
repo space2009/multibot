@@ -4050,7 +4050,7 @@ const connState = {
   rows: [],
   busy: "",
   progress: {},
-  openedFor: "",
+  openedUrl: "",
   loaded: false,
   tab: (() => {
     try {
@@ -4103,6 +4103,11 @@ function connLine(row) {
   if (stage === "install") {
     const cmd = (row.runtime || {}).cmd || "";
     return `正在装它自己的程序${cmd ? `（${cmd}）` : ""}，可能要一两分钟…`;
+  }
+  if (stage === "setup") {
+    if (p.qr) return `二维码在 ${p.qr}，扫一下就好`;
+    if (p.url) return "等你在浏览器里完成它的应用初始化…";
+    return "正在初始化它的应用配置…";
   }
   if (stage === "login") {
     if (p.qr) return `二维码在 ${p.qr}，扫一下就好`;
@@ -4186,10 +4191,10 @@ function connPollStart(id) {
       url: String(res.url || ""),
       qr: String(res.qr || ""),
     };
-    if (res.url && connState.openedFor !== id) {
-      connState.openedFor = id;
+    if (res.url && connState.openedUrl !== res.url) {
+      connState.openedUrl = res.url;
       window.open(res.url, "_blank", "noopener");
-      toast("登录页已打开");
+      toast(stage === "setup" ? "初始化页已打开" : "登录页已打开");
     }
     renderConns();
     if (stage === "ready" || res.status === "ready") {
@@ -4219,7 +4224,7 @@ async function connAction(id, act, extra = {}) {
   connState.busy = id;
   try {
     if (act === "connect") {
-      connState.openedFor = "";
+      connState.openedUrl = "";
       connState.progress[id] = { stage: "pack" };
       renderConns();
       note.textContent = `正在连接「${row.name}」…`;

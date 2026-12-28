@@ -221,7 +221,7 @@ class ConnectorStore:
         # 一键连接的进度（装程序 → 登录），同样只在内存里。
         self._connect: dict[str, dict[str, Any]] = {}
         # CLI 的 status 结果缓存：列表一次要问七八条，不能每次都起进程。
-        self._status_cache: dict[str, tuple[float, str]] = {}
+        self._status_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
 
     # ------------------------------------------------------------ 状态文件
 
@@ -451,8 +451,12 @@ class ConnectorStore:
         proc = slot.get("proc")
         return bool(proc is not None and proc.poll() is None)
 
-    def cli_logged_in(self, cid: str, manifest: Mapping[str, Any] | None = None) -> bool | None:
-        """问 CLI 自己「登录着没」。清单没声明 status 命令就回 None（不知道）。"""
+    def _status_json(self, cid: str, manifest: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+        """跑一次 status 命令，把 CLI 自报的那份 JSON 原样拿回来（20 秒内复用）。
+
+        一次连接流程里要问好几遍，别拿子进程当探针反复起。没有 JSON 的 CLI
+        就按退出码包成同一份形状，下游不用分叉。
+        """
         manifest = manifest or self.manifest(cid)
         if manifest is None:
             return None
@@ -462,14 +466,14 @@ class ConnectorStore:
         if not argv:
             return None
         key = _conn_id(cid)
-        hit = self._status_cache.get(key)
         now = time.time()
+        hit = self._status_cache.get(key)
         if hit and now - hit[0] < 20:
-            return hit[1] == "1"
+            return hit[1]
         entry = manifest.get("entry") or {}
         base = str(spec.get("cmd") or entry.get("cmd") or "")
         exe = shutil.which(base) or base
-        logged: bool | None = None
+        body: dict[str, Any] | None = None
         try:
             proc = subprocess.run(  # noqa: S603 - 命令来自清单，不是用户输入拼出来的
                 _spawn(exe, argv),
@@ -482,26 +486,77 @@ class ConnectorStore:
                 **_no_window(),
             )
             body = _json_body(proc.stdout or "") or _json_body(proc.stderr or "")
+            if body is None:
+                body = {"ok": proc.returncode == 0, "exit": proc.returncode}
         except (OSError, subprocess.SubprocessError):
             body = None
-            proc = None
+        self._status_cache[key] = (now, body)
+        return body
 
+    def cli_logged_in(self, cid: str, manifest: Mapping[str, Any] | None = None) -> bool | None:
+        """问 CLI 自己「登录着没」。清单没声明 status 命令就回 None（不知道）。"""
+        manifest = manifest or self.manifest(cid)
+        if manifest is None:
+            return None
+        spec = (manifest.get("auth") or {}).get("status") or {}
+        if not [a for a in (spec.get("argv") or [])]:
+            return None
+        body = self._status_json(cid, manifest)
+        if not isinstance(body, dict):
+            return False
         # 有 JSON 就按它自报的字段判，别拿退出码猜：抖店这类 CLI 未登录也退出 0。
-        if isinstance(body, dict):
-            data = body.get("data") if isinstance(body.get("data"), dict) else {}
-            for holder in (data, body):
-                value = holder.get("authenticated")
-                if isinstance(value, bool):
-                    logged = value
-                    break
-            if logged is None:
-                identity = body.get("identity")
-                if isinstance(identity, dict) and identity.get("kind"):
-                    logged = True
-        if logged is None:
-            logged = bool(proc is not None and proc.returncode == 0)
-        self._status_cache[key] = (now, "1" if logged else "0")
-        return logged
+        data = body.get("data") if isinstance(body.get("data"), dict) else {}
+        for holder in (data, body):
+            value = holder.get("authenticated")
+            if isinstance(value, bool):
+                return value
+        identity = body.get("identity")
+        if isinstance(identity, dict) and identity.get("kind"):
+            return True
+        return bool(body.get("ok", True))
+
+    @staticmethod
+    def _step_argv(manifest: Mapping[str, Any] | None, which: str) -> list[str]:
+        """auth.setup / auth.login 声明的命令，拼成 [可执行命令, *参数]；没声明就空。"""
+        if manifest is None:
+            return []
+        auth = manifest.get("auth") or {}
+        spec = auth.get(which) or {}
+        argv = [str(a) for a in (spec.get("argv") or [])]
+        if not argv:
+            return []
+        base = str(spec.get("cmd") or (manifest.get("entry") or {}).get("cmd") or "")
+        return [base, *argv] if base else argv
+
+    @staticmethod
+    def _needs_setup(body: Mapping[str, Any] | None) -> bool:
+        """CLI 报的是配置类错误（比如 lark-cli 还没配置应用）→ 登录之前得先跑它的初始化。"""
+        if not isinstance(body, dict) or body.get("ok") is True:
+            return False
+        err = body.get("error") if isinstance(body.get("error"), dict) else {}
+        if str(err.get("type") or "").lower() in ("config", "config_missing", "unconfigured"):
+            return True
+        text = f"{err.get('subtype') or ''} {err.get('message') or ''}".lower()
+        return "not configured" in text or "not_configured" in text or "未配置" in text
+
+    @staticmethod
+    def _cli_reason(body: Mapping[str, Any] | None, tail: str = "") -> str:
+        """把 CLI 自报的原因翻成一句人能读的话：先看 JSON 的 hint/message，再看输出尾巴。"""
+        if not isinstance(body, dict):
+            body = _json_body(tail) or {}
+        err = body.get("error") if isinstance(body.get("error"), dict) else {}
+        for key in ("hint", "message"):
+            text = str(err.get(key) or "").strip()
+            if text:
+                return text
+        for line in reversed(str(tail or "").splitlines()):
+            text = line.strip().strip("│|")
+            if len(text) < 6 or _URL_RE.search(text):
+                continue
+            if sum(ch in "█▀▄ " for ch in text) > len(text) * 0.3:  # 二维码方块行
+                continue
+            return text[:200]
+        return ""
 
     def status(self, cid: str) -> str:
         """not_installed / cli_missing / installed / connecting / ready。
@@ -798,15 +853,9 @@ class ConnectorStore:
         manifest = manifest or self.manifest(cid)
         if manifest is None:
             raise KeyError(f"没有装这个连接器：{cid}")
-        auth = manifest.get("auth") or {}
-        if str(auth.get("type") or "") != "cli":
+        if str((manifest.get("auth") or {}).get("type") or "") != "cli":
             raise ValueError("这条是填 Key 的，不跑登录命令")
-        spec = auth.get("login") or {}
-        argv = [str(a) for a in (spec.get("argv") or [])]
-        if not argv:
-            return []
-        base = str(spec.get("cmd") or (manifest.get("entry") or {}).get("cmd") or "")
-        return [base] + argv
+        return self._step_argv(manifest, "login")
 
     def login_start(self, cid: str) -> dict[str, Any]:
         """点「连接」：把 CLI 自己的登录命令跑起来。浏览器/二维码由它自己出。"""
@@ -814,16 +863,32 @@ class ConnectorStore:
         manifest = self.manifest(handle)
         if manifest is None:
             raise KeyError(f"没有装这个连接器：{handle}")
-        argv = self.login_argv(handle, manifest)
-        if not argv:
+        if not self._step_argv(manifest, "login"):
             raise ValueError(
                 "这条连接器没有可自动执行的登录命令：按详情里的提示在它自己的客户端登录，"
                 "登录完回这里点「检查」"
             )
+        return self._start_step(handle, manifest, "login")
+
+    def _start_step(self, handle: str, manifest: Mapping[str, Any], which: str) -> dict[str, Any]:
+        """起一个 CLI 步骤：setup = 先把它自己的应用配置初始化，login = 用户授权。
+
+        两者机制一样：进程在后台跑、把链接/二维码抓出来给人点，跑完再问 status。
+        """
+        argv = self._step_argv(manifest, which)
+        if not argv:
+            raise ValueError("这条连接器没声明这一步的命令")
+        label = "初始化命令" if which == "setup" else "登录命令"
         exe = shutil.which(argv[0])
         if not exe:
             raise ValueError(f"本机找不到命令 {argv[0]}，先把它装上")
         self.login_cancel(handle)
+        # 有的 CLI 在 Agent 上下文里会直接拒绝初始化（lark-cli 见到 OPENCLAW_HOME/HERMES_HOME 就拒），
+        # 这里连的是用户自己桌面上的账号，不该继承那两个变量。
+        env = dict(os.environ)
+        if which == "setup":
+            for key in ("OPENCLAW_HOME", "HERMES_HOME"):
+                env.pop(key, None)
         try:
             proc = subprocess.Popen(  # noqa: S603 - 命令来自清单
                 _spawn(exe, argv[1:]),
@@ -834,12 +899,13 @@ class ConnectorStore:
                 encoding="utf-8",
                 errors="replace",
                 cwd=str(Path.home()),
+                env=env,
                 **_no_window(),
             )
         except OSError as exc:
-            raise ValueError(f"起不了登录命令：{exc}") from exc
+            raise ValueError(f"起不了{label}：{exc}") from exc
 
-        slot: dict[str, Any] = {"proc": proc, "argv": argv, "lines": [], "at": _now()}
+        slot: dict[str, Any] = {"proc": proc, "argv": argv, "step": which, "lines": [], "at": _now()}
 
         def _pump() -> None:
             try:
@@ -850,9 +916,9 @@ class ConnectorStore:
             except Exception:  # noqa: BLE001 - 读流失败就算了，状态另有来源
                 pass
 
-        threading.Thread(target=_pump, daemon=True, name=f"conn-login-{handle}").start()
+        threading.Thread(target=_pump, daemon=True, name=f"conn-{which}-{handle}").start()
         self._login[handle] = slot
-        self._audit(handle, "login", "started")
+        self._audit(handle, "login" if which == "login" else "setup", "started")
 
         url = ""
         deadline = time.time() + 6
@@ -866,6 +932,7 @@ class ConnectorStore:
             "id": handle,
             "status": self.status(handle),
             "argv": argv,
+            "step": which,
             "url": url,
             "qr": _find_qr(slot["lines"]),
             "tail": "\n".join(slot["lines"][-10:]),
@@ -888,7 +955,8 @@ class ConnectorStore:
         self._login.pop(handle, None)
         self.invalidate(handle)
         state = self.status(handle)
-        self._audit(handle, "login", "ready" if state == "ready" else "exited")
+        self._audit(handle, "login" if slot.get("step") != "setup" else "setup",
+                    "ready" if state == "ready" else "exited")
         return {
             "ok": True,
             "id": handle,
@@ -1072,14 +1140,21 @@ class ConnectorStore:
             if str(auth.get("type") or "") == "key":
                 slot["stage"] = "ready" if self.status(cid) == "ready" else "need_key"
                 return
+            # CLI 自己报「还没配置应用」（如 lark-cli）→ 先跑它声明的初始化，链接照旧弹给人点
+            body = self._status_json(cid, manifest)
+            if self._needs_setup(body) and self._step_argv(manifest, "setup"):
+                res = self._start_step(cid, manifest, "setup")
+                slot.update(stage="setup", step="setup", error="", url=res.get("url") or "",
+                            qr=res.get("qr") or "", tail=res.get("tail") or "")
+                return
             # 本机已经有授权（比如在豆包里登过，凭据是同一份）就直接接上，别再 init 一遍
             if self.cli_logged_in(cid, manifest):
                 slot["stage"] = "ready"
                 self._audit(cid, "connect", "already")
                 return
-            if self.login_argv(cid, manifest):
-                res = self.login_start(cid)
-                slot.update(stage="login", url=res.get("url") or "",
+            if self._step_argv(manifest, "login"):
+                res = self._start_step(cid, manifest, "login")
+                slot.update(stage="login", step="login", url=res.get("url") or "",
                             qr=res.get("qr") or "", tail=res.get("tail") or "")
                 return
             # 没声明登录命令：只能问它自己登没登
@@ -1088,25 +1163,7 @@ class ConnectorStore:
             slot["stage"] = "failed"
             slot["error"] = str(exc)
 
-    def connect_poll(self, cid: str) -> dict[str, Any]:
-        handle = _conn_id(cid)
-        slot = self._connect.get(handle)
-        if slot is None:
-            return {"ok": True, "id": handle, "stage": "", "status": self.status(handle)}
-        stage = str(slot.get("stage") or "")
-        if stage == "login":
-            res = self.login_poll(handle)
-            for key in ("url", "qr", "tail"):
-                if res.get(key):
-                    slot[key] = res[key]
-            if res.get("status") != "connecting":
-                if res.get("status") == "ready":
-                    slot["stage"] = "ready"
-                else:
-                    slot["stage"] = "failed"
-                    slot["error"] = "登录没完成：再点一次「连接」"
-        elif stage == "install":
-            slot["stage"] = "install"
+    def _connect_payload(self, handle: str, slot: dict[str, Any]) -> dict[str, Any]:
         return {
             "ok": True,
             "id": handle,
@@ -1118,11 +1175,53 @@ class ConnectorStore:
             "tail": "\n".join((slot.get("lines") or [])[-6:]) or str(slot.get("tail") or ""),
         }
 
+    def connect_poll(self, cid: str) -> dict[str, Any]:
+        handle = _conn_id(cid)
+        slot = self._connect.get(handle)
+        if slot is None:
+            return {"ok": True, "id": handle, "stage": "", "status": self.status(handle)}
+        stage = str(slot.get("stage") or "")
+        if stage in ("setup", "login"):
+            res = self.login_poll(handle)
+            for key in ("url", "qr", "tail"):
+                if res.get(key):
+                    slot[key] = res[key]
+            if res.get("status") == "connecting":
+                return self._connect_payload(handle, slot)
+            if res.get("status") == "ready":
+                slot["stage"] = "ready"
+                slot["error"] = ""
+                return self._connect_payload(handle, slot)
+            tail = str(res.get("tail") or "")
+            manifest = self.manifest(handle)
+            if stage == "setup":
+                body = self._status_json(handle, manifest)
+                if self._needs_setup(body):
+                    # 初始化没成：把 CLI 自己给的原因摆出来，别再让人对着「再点一次」猜
+                    slot["stage"] = "failed"
+                    slot["error"] = self._cli_reason(body, tail) or "应用初始化没完成，再点一次「连接」"
+                    self._audit(handle, "connect.setup", "failed")
+                    return self._connect_payload(handle, slot)
+                # 初始化成了：接着把用户授权那一步自动跑起来，不用人再点
+                if self._step_argv(manifest, "login"):
+                    started = self._start_step(handle, manifest, "login")
+                    slot.update(stage="login", step="login", error="", url=started.get("url") or "",
+                                qr=started.get("qr") or "", tail=started.get("tail") or "")
+                    return self._connect_payload(handle, slot)
+                slot["stage"] = "ready" if self.cli_logged_in(handle, manifest) else "manual"
+                return self._connect_payload(handle, slot)
+            slot["stage"] = "failed"
+            slot["error"] = self._cli_reason(None, tail) or "登录没完成：再点一次「连接」"
+            self._audit(handle, "connect.login", "failed")
+        elif stage == "install":
+            slot["stage"] = "install"
+        return self._connect_payload(handle, slot)
+
     def connect_cancel(self, cid: str) -> dict[str, Any]:
         handle = _conn_id(cid)
         self.login_cancel(handle)
         slot = self._connect.get(handle)
-        if slot is not None and slot.get("stage") in ("start", "install", "login"):
+        if slot is not None and slot.get("stage") in ("start", "install", "login", "setup"):
             slot["stage"] = "cancelled"
         return {"ok": True, "id": handle, "status": self.status(handle)}
 

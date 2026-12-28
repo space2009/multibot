@@ -1,5 +1,5 @@
 {
-  "version": "2.2.2",
+  "version": "2.3.0",
   "connectors": [
     {
       "id": "jimeng",
@@ -171,7 +171,7 @@
     {
       "id": "feishu",
       "name": "飞书",
-      "version": "2.1.0",
+      "version": "2.2.0",
       "summary": "飞书官方 CLI：消息、文档、多维表格、表格、幻灯片、日历、邮箱、任务、会议、知识库",
       "kind": "cli",
       "manifest": {
@@ -179,7 +179,7 @@
         "id": "feishu",
         "name": "飞书",
         "vendor": "飞书",
-        "version": "2.1.0",
+        "version": "2.2.0",
         "summary": "飞书官方 CLI：消息、文档、多维表格、表格、幻灯片、日历、邮箱、任务、会议、知识库",
         "kind": "cli",
         "entry": {
@@ -195,6 +195,13 @@
         },
         "auth": {
           "type": "cli",
+          "setup": {
+            "argv": [
+              "config",
+              "init",
+              "--new"
+            ]
+          },
           "login": {
             "argv": [
               "auth",
@@ -208,7 +215,7 @@
               "status"
             ]
           },
-          "hint": "第一次用要先跑一次 `lark-cli config init`（引导建或绑一个自建应用），再点连接做用户授权。授权完 AI 就能以你的身份读日程、消息、文档。"
+          "hint": "点「连接」会先跑 `lark-cli config init --new` 弹链接建应用，再自动接用户授权；两步都在浏览器里点完就行。"
         },
         "inject": {
           "path": true
