@@ -761,6 +761,11 @@ def prompt_brief(at_depth: int) -> str:
     ]
     for spec in visible(at_depth):
         lines.append(f"- {PROG} {spec['usage']}" + (f"：{spec['summary']}" if spec["summary"] else ""))
+    # 资产库怎么分类、落哪、收什么，只有那一份说明写着。被写进提示词的只是"去读它"，
+    # 不再把口径复制到各处 —— 复制出来的第二份迟早会跟那份不一致。
+    spec_path = _env("MULTIBOT_ASSET_SPEC")
+    if spec_path:
+        lines.append(f"- 资产库（素材放哪、怎么收）：动手产出或收素材前先读一遍 {spec_path}")
     return "\n".join(lines)
 
 

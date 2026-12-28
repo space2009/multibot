@@ -67,6 +67,19 @@ def build_app() -> FastAPI:
     home_base = Path(os.environ.get("MULTIBOT_HOME") or (DATA / "home"))
     # 产物根先建出来：生产组第一次出片时，路径已经在那儿，不用它自己猜。
     MEDIA.mkdir(parents=True, exist_ok=True)
+    # 资产库规范：Bot 判断"什么素材放哪、怎么收"的唯一说明。放数据目录（可改、可热更），
+    # 第一次启动从随包的那份铺过去；铺不上就退到随包那份的绝对路径，反正得有东西给它读。
+    spec = Path(os.environ.get("MULTIBOT_ASSET_SPEC") or (DATA / "资产库规范.md"))
+    seed = ROOT / "docs" / "资产库规范.md"
+    if not spec.is_file() and seed.is_file():
+        try:
+            spec.parent.mkdir(parents=True, exist_ok=True)
+            spec.write_text(seed.read_text(encoding="utf-8"), encoding="utf-8")
+        except OSError:
+            logger.warning("铺资产库规范失败", exc_info=True)
+    if not spec.is_file() and seed.is_file():
+        spec = seed
+    os.environ["MULTIBOT_ASSET_SPEC"] = str(spec) if spec.is_file() else ""
 
     scanner = AgentCliScanner()
     installs = InstallManager()

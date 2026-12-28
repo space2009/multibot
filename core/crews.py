@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import secrets
 import shutil
 import urllib.request
@@ -588,19 +589,9 @@ class CrewStore:
             "## 产物目录（唯一落点，别写在自己家里）",
             "",
             f"根：`{self.media_root}`；这一场用 `{self.media_root}\\<product_id>\\<job_id>\\`。",
-            "job 开工时定一次，全组照这一份写，别各存各的：",
-            "",
-            "- `script.json`：编导稿（shots[].id / vo / prompt）",
-            "- `vo/<shot-id>.wav`：配音",
-            "- `img/<shot-id>.png`：生图",
-            "- `clip/<shot-id>.mp4`：镜头",
-            "- `sub/<shot-id>.srt`：字幕",
-            "- `final.mp4`：成片",
-            "",
-            "收工前把整场收进资产库（扫目录幂等，重扫只补不重复）：",
-            "`multibot assets add --path <这个 job 目录> --product <product_id>`；"
-            "成片单独置审：`multibot assets add --path <job>/final.mp4 --product <product_id> "
-            "--job <job_id> --status review`。",
+            "job 开工时定一次，全组照这一份写，别各存各的。",
+            "槽位文件名、哪类素材算什么、收工怎么入库，全在资产库规范里，开工前读一遍：",
+            f"`{os.environ.get('MULTIBOT_ASSET_SPEC') or 'docs/资产库规范.md'}`",
             "",
             "## 顺序",
             "",

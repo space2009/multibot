@@ -52,6 +52,9 @@ a = Analysis(
         (str(ROOT / "capabilities"), "capabilities"),
         # 连接器清单：同上，远程读不到时用这份兜底，否则「连接」tab 永远是空的。
         (str(ROOT / "connectors"), "connectors"),
+        # 资产库规范：Bot 判断"什么素材放哪、怎么收"的唯一说明。
+        # 首次启动会铺到数据目录（那份才生效，可改），这里是随包的种子。
+        (str(ROOT / "docs"), "docs"),
     ],
     hiddenimports=HIDDEN,
     hookspath=[],
