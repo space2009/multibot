@@ -1,6 +1,11 @@
-# ego lite 安装包装：先找已装的 ego-browser.exe，没有才跑官方安装脚本，
-# 最后补一个稳定入口 ego-browser —— 官方只在引导时写 PATH，已经在跑的宿主进程读不到。
-# 输出走 stderr，宿主按 utf-8 收；这里只用英文，免得编码把提示弄成乱码。
+# Wrapper install for ego lite.
+# 1) reuse an existing ego-browser.exe if there is one
+# 2) otherwise run the official installer
+# 3) then drop a stable "ego-browser" entry next to the PATH the host already has
+#    (the official installer only appends PATH for future processes, so a host
+#    that is already running never sees it)
+# All output goes to stderr, ASCII only: the host decodes it as utf-8 and a
+# non-ASCII comment would break parsing under Windows PowerShell 5.1.
 
 $ErrorActionPreference = 'Continue'
 
@@ -35,7 +40,7 @@ $roots = @(
 $cli = Find-Cli $roots
 
 if (-not $cli) {
-    Write-Log 'ego lite is not installed; running the official installer (a UAC prompt for ego Installer may appear, choose Yes)'
+    Write-Log 'ego lite is not installed; running the official installer (a Windows permission prompt from ego Installer may appear, choose Yes)'
     $official = Join-Path $env:TEMP 'ego-official-install.ps1'
     try {
         Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/citrolabs/ego-lite/main/skills/ego-browser/scripts/install.ps1' -OutFile $official -UseBasicParsing
@@ -58,7 +63,8 @@ if (-not $cli) {
     exit 0
 }
 
-# 稳定入口：优先放进已在 PATH 里的 npm 全局目录，退回 ~/.local/bin 并写进用户 PATH。
+# Stable entry point: prefer the npm global dir (usually already on PATH),
+# fall back to ~/.local/bin and register it in the user PATH.
 $npmDir = Join-Path $env:APPDATA 'npm'
 $localDir = Join-Path $env:USERPROFILE '.local\bin'
 if (-not (Test-Path -LiteralPath $localDir -PathType Container)) {
@@ -76,7 +82,7 @@ foreach ($d in $targets) {
     Write-Log ("shim: " + $shim)
 }
 
-# 用户 PATH 里补上 ~/.local/bin（幂等），供之后新起的进程用；保持 REG_EXPAND_SZ 类型不变。
+# Register ~/.local/bin in the user PATH (idempotent), keeping the value kind.
 try {
     $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
     $current = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
