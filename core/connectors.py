@@ -1047,8 +1047,19 @@ class ConnectorStore:
             fd, tmp = tempfile.mkstemp(prefix="mb-conn-", suffix=".ps1")
             os.close(fd)
             try:
-                with urllib.request.urlopen(url, timeout=60) as resp, open(tmp, "wb") as fh:  # noqa: S310
-                    shutil.copyfileobj(resp, fh)
+                with urllib.request.urlopen(url, timeout=60) as resp:  # noqa: S310
+                    blob = resp.read()
+                # 官方脚本多半是 UTF-8 无 BOM；Windows PowerShell 5.1 遇到无 BOM 的
+                # .ps1 会按本机 ANSI 解码，脚本里的中文注释/文案直接变乱码、语法解析失败、
+                # 退出码 1。落盘前补 BOM，让它按 UTF-8 读。
+                if not blob.startswith(b"\xef\xbb\xbf"):
+                    try:
+                        blob.decode("utf-8")
+                        blob = b"\xef\xbb\xbf" + blob
+                    except UnicodeDecodeError:
+                        pass
+                with open(tmp, "wb") as fh:
+                    fh.write(blob)
             except OSError as exc:
                 slot["error"] = f"下载安装脚本失败：{exc}"
                 return False
