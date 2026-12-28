@@ -69,24 +69,25 @@ $targets = @()
 if (Test-Path -LiteralPath $npmDir -PathType Container) { $targets += $npmDir }
 $targets += $localDir
 
-$body = @('@echo off', ('"' + $cli + '" %*'))
+$body = [string[]]@('@echo off', ('"' + $cli + '" %*'))
 foreach ($d in $targets) {
     $shim = Join-Path $d 'ego-browser.cmd'
-    Set-Content -LiteralPath $shim -Value $body -Encoding OEM
+    [System.IO.File]::WriteAllLines($shim, $body, [System.Text.Encoding]::ASCII)
     Write-Log ("shim: " + $shim)
 }
 
-# 用户 PATH 里补上 ~/.local/bin（幂等），供之后新起的进程用。
+# 用户 PATH 里补上 ~/.local/bin（幂等），供之后新起的进程用；保持 REG_EXPAND_SZ 类型不变。
 try {
-    $key = 'HKCU:\Environment'
-    $current = [string]((Get-ItemProperty -Path $key -Name Path -ErrorAction SilentlyContinue).Path)
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    $current = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
     if ($current -notlike ('*' + $localDir + '*')) {
         $next = $current.TrimEnd(';')
         if ($next.Length -gt 0) { $next = $next + ';' }
         $next = $next + $localDir
-        Set-ItemProperty -Path $key -Name Path -Value $next
+        $key.SetValue('Path', $next, [Microsoft.Win32.RegistryValueKind]::ExpandString)
         Write-Log ("user PATH updated: " + $localDir)
     }
+    $key.Close()
 } catch {
     Write-Log ("could not update user PATH: " + $_.Exception.Message)
 }
