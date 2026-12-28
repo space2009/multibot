@@ -185,6 +185,151 @@ create table if not exists review (
     note     text,
     tcode    real
 );
+
+-- ===========================================================================
+-- 资产库骨架：按《资产库设计方案》第 6 节建。字段名、语义与设计对齐，
+-- 只是方言换成 SQLite（timestamptz→text 存 ISO、text[]→text 存逗号分隔、
+-- vector→text 存 JSON，上 PG 时逐列换回原类型，见 docs/资产库表结构.md）。
+-- 这张骨架表先建全，功能一层层挂上来，不再边做功能边补表。
+-- ===========================================================================
+
+-- 1 品牌：品牌是数据，不是常量（代码里不许出现品牌名或内置码表）
+create table if not exists brand (
+    brand_id   text primary key,               -- 后端生成 b01 / b02…（无内置码表）
+    name       text not null,                  -- 品牌名，可改
+    status     text not null default 'active',
+    created_at text
+);
+
+-- 2 产品
+create table if not exists product (
+    product_id text primary key,               -- {brand_id}-P0001，后端生成
+    brand_id   text not null references brand(brand_id),
+    name       text not null,
+    category   text,
+    status     text not null default 'active',
+    created_at text
+);
+create index if not exists ix_product_brand on product(brand_id, status);
+
+-- 3 说明书结构化：事实层，锁死
+create table if not exists product_fact (
+    product_id   text not null references product(product_id),
+    fact_key     text not null,                -- efficacy|ingredient|price|model|cert
+    fact_value   text not null,
+    source_asset text,                         -- 说明书资产 id
+    locked       integer not null default 1,
+    primary key (product_id, fact_key, fact_value)
+);
+
+-- 4（asset 主表在上方，本迁移只给它补列，见 _MIGRATIONS）
+
+-- 5 标签：卖点、场景、片型、钩子类型都走这一张
+--   （老库里这张表叫 tag，列名 group_name/name，语义与本表一致，不改名不搬数据）
+-- create table if not exists asset_tag (
+--     asset_id  text not null,
+--     tag_type  text not null,                -- selling_point|scene|film_type|hook_type|shot
+--     tag_value text not null
+-- );
+
+-- 6 卖点库
+create table if not exists selling_point (
+    sp_id      text primary key,
+    product_id text references product(product_id),
+    type       text,                           -- 成分|含量|场景|对比|资质
+    mechanism  text,                           -- 机理
+    perceived  text,                           -- 用户能感知到的变化
+    evidence   text,                           -- 数据/检测/资质
+    forbidden  text,                           -- 禁用表述
+    source     text                            -- 同款口播稿提炼 | 同品类仿写
+);
+create index if not exists ix_sp_product on selling_point(product_id, type);
+
+-- 7 钩子库（黄金 3 秒）
+create table if not exists hook (
+    hook_id    text primary key,
+    type       text,                           -- 悬念|价格|痛点|对比|反常识
+    text       text not null,
+    visual     text,                           -- 画面要求
+    fit_film   text,                           -- 设计为 text[]，这里存 {IP塑片,混剪}
+    completion real,                           -- 完播率回流
+    status     text default 'active'
+);
+
+-- 8 形象资产
+create table if not exists talent (
+    talent_id   text primary key,               -- 后端生成 TR01…
+    kind        text not null,                  -- 达人|数字人|漫剧角色
+    name        text,
+    persona     text,                           -- 人设卡摘要
+    brand_scope text,                           -- 设计为 text[]
+    status      text default 'active'
+);
+
+-- 9 口播稿 / 剧本（同一张，按 doc_type 区分）
+create table if not exists script_doc (
+    script_id  text primary key,
+    doc_type   text not null,                   -- 口播稿|直播话术|剧本
+    product_id text,
+    talent_id  text,
+    topic      text,                            -- 题材（剧本）
+    body       text not null,                   -- 原文（不可变快照）
+    target_sec integer,
+    proofread  integer default 0,               -- 校字是否完成（未校字不进正式库）
+    embedding  text,                            -- 设计为 vector(1536)，这里存 JSON
+    created_at text
+);
+create index if not exists ix_script_product on script_doc(product_id, doc_type);
+
+-- 10 成片
+create table if not exists film (
+    film_id    text primary key,
+    product_id text references product(product_id),
+    film_type  text not null,                   -- IP塑片|口播片|剧情片|混剪
+    version    integer not null default 1,
+    dir        text not null,                   -- v{n} 目录
+    duration   real,                            -- 秒
+    status     text default 'draft',            -- draft|review|published|archived
+    group_id   text,                            -- 生产小组 id（video6 等）
+    created_at text
+);
+create index if not exists ix_film_product on film(product_id, status);
+
+-- 11 镜头级：返工与归因的最小单位
+create table if not exists film_shot (
+    film_id    text not null references film(film_id),
+    shot_no    integer not null,
+    start_sec  real,
+    end_sec    real,
+    clip_path  text,
+    vo_text    text,
+    primary key (film_id, shot_no)
+);
+
+-- 12 成片/镜头 ↔ 常量资产引用（归因的骨架）
+--   设计里 shot_no 为 null 表示整片级；SQLite 的复合主键不约束 null，
+--   所以整片级统一写 0，不上 null。
+create table if not exists film_link (
+    film_id  text not null references film(film_id),
+    shot_no  integer not null default 0,        -- 0 = 整片级
+    asset_id text not null,
+    role     text not null,                     -- 人物一致性|产品一致性|素材|人设
+    primary key (film_id, shot_no, asset_id, role)
+);
+create index if not exists ix_film_link_asset on film_link(asset_id);
+
+-- 13 投放回流
+create table if not exists publish_record (
+    film_id    text not null references film(film_id),
+    channel    text not null,                   -- 抖音|千川|…
+    spend      real,
+    gmv        real,
+    roi        real,
+    views      integer,
+    completion real,
+    stat_date  text not null,
+    primary key (film_id, channel, stat_date)
+);
 """
 
 # 老库补列：只加列，不动数据。新库建完就有这些列，这里是幂等的。
@@ -196,6 +341,15 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
     # 产品维度：产品维度是资产的第一个筛选轴（形象/知识域可为空），
     # 值由调用方给（product_id 由后端生成，不在代码里拼品牌名）
     ("product_id", "alter table asset add column product_id text"),
+    # 设计第 4 张表 asset 的其余字段：老库只补列，不动数据。
+    # domain 是设计里的域（product|talent|knowledge|film），分类口径先由
+    # docs/资产库规范.md 约束，这一列留给后续按域筛选时用。
+    ("domain", "alter table asset add column domain text not null default ''"),
+    ("subtype", "alter table asset add column subtype text not null default ''"),
+    ("mime", "alter table asset add column mime text"),
+    ("version", "alter table asset add column version integer not null default 1"),
+    ("ai_generated", "alter table asset add column ai_generated integer not null default 0"),
+    ("owner_id", "alter table asset add column owner_id text"),
 )
 
 
@@ -333,6 +487,14 @@ class AssetsStore:
         # 产品维度的索引等列补齐之后再建：老库没有这一列时先进来补列
         try:
             conn.execute("create index if not exists ix_asset_product on asset(product_id)")
+        except sqlite3.OperationalError:
+            pass
+        # 设计的复合索引 asset(product_id, domain, subtype, status)：同上，补列后再建
+        try:
+            conn.execute(
+                "create index if not exists ix_asset_domain"
+                " on asset(product_id, domain, subtype, status)"
+            )
         except sqlite3.OperationalError:
             pass
 
