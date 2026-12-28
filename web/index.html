@@ -67,6 +67,44 @@
         </span>
       </div>
       <ul id="groupList" class="bots" data-fold-body="groups"></ul>
+
+      <!-- 资产库：标题行 + 三个域入口。产品清单不铺进侧栏（产品数会膨胀），
+           产品只在面板里当筛选项。+ 是入库，不是折叠。 -->
+      <div class="side-label" data-fold="assets">
+        <span class="side-name">资产库</span>
+        <span class="side-r">
+          <span class="side-unread" hidden></span>
+          <button class="side-caret" type="button" aria-label="折叠资产库" aria-expanded="true">
+            <svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M1.6 2.9L4.5 6l2.9-3.1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <button id="btnAssetAdd" class="side-add" title="入库：扫目录或收单个文件" aria-label="入库">
+            <svg width="13" height="13" viewBox="0 0 14 14"><path d="M7 3v8M3 7h8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          </button>
+        </span>
+      </div>
+      <ul id="assetNav" class="bots" data-fold-body="assets">
+        <li class="bot asset-nav" data-asset-domain="product" title="以产品为维度：产品卡、说明书、动作参考">
+          <span class="av av-1">产</span>
+          <span class="bot-txt">
+            <span class="bot-n">产品资产</span>
+            <span class="bot-s" data-asset-count="product">—</span>
+          </span>
+        </li>
+        <li class="bot asset-nav" data-asset-domain="talent" title="达人 / 数字人 / 漫剧角色">
+          <span class="av av-2">形</span>
+          <span class="bot-txt">
+            <span class="bot-n">形象资产</span>
+            <span class="bot-s" data-asset-count="talent">—</span>
+          </span>
+        </li>
+        <li class="bot asset-nav" data-asset-domain="knowledge" title="口播稿 / 直播话术 / 剧本 / 钩子 / 规程">
+          <span class="av av-3">知</span>
+          <span class="bot-txt">
+            <span class="bot-n">知识库</span>
+            <span class="bot-s" data-asset-count="knowledge">—</span>
+          </span>
+        </li>
+      </ul>
     </div>
 
     <div class="side-foot">
@@ -182,6 +220,39 @@
           <option value="read">只读</option>
         </select>
       </div>
+    </div>
+
+    <!-- 资产库面板：主区视图，不是弹窗 —— 要能视频预览、多列筛选、边看边搜。
+         打开时 chatPane 整块收起，点回任何一个 Bot / 群聊就自动退出。 -->
+    <div id="assetPane" class="pane asset-pane" hidden>
+      <div class="asset-bar">
+        <div class="asset-tabs" id="assetTabs">
+          <button type="button" class="asset-tab on" data-domain="product">产品资产</button>
+          <button type="button" class="asset-tab" data-domain="talent">形象资产</button>
+          <button type="button" class="asset-tab" data-domain="knowledge">知识库</button>
+        </div>
+        <div class="asset-tools">
+          <input id="assetQ" class="asset-q" type="search" placeholder="搜文件名 / 口播稿 / 标签" />
+          <select id="assetProduct" class="asset-sel"></select>
+          <select id="assetKind" class="asset-sel">
+            <option value="">全部类型</option>
+            <option value="video">视频</option>
+            <option value="image">图片</option>
+            <option value="audio">音频</option>
+            <option value="text">文本</option>
+          </select>
+          <select id="assetStatus" class="asset-sel">
+            <option value="">全部状态</option>
+            <option value="draft">草稿</option>
+            <option value="approved">已通过</option>
+            <option value="rejected">已打回</option>
+          </select>
+          <button type="button" id="btnAssetReload" class="btn tiny ghost">刷新</button>
+        </div>
+      </div>
+      <div class="asset-hint" id="assetHint"></div>
+      <div class="asset-grid" id="assetGrid"></div>
+      <div class="asset-foot" id="assetFoot"></div>
     </div>
   </main>
 </div>
@@ -438,6 +509,42 @@
     <button type="button" id="btnCliPanelClose" class="btn">关闭</button>
   </div>
 </dialog>
+
+<!-- ============ 资产入库：收一个目录或一个文件 ============ -->
+<dialog id="assetAdd" class="editor">
+  <form id="assetAddForm" method="dialog">
+    <h2>入库</h2><button type="button" class="m-x" data-close title="关闭"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M3 3l6 6M9 3L3 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>
+    <label class="field">
+      <span>目录或单个文件（目录就整批收，只收认得的扩展名）</span>
+      <input name="path" required placeholder="例如 D:\素材\产品A" />
+    </label>
+    <div class="grid2">
+      <label class="field">
+        <span>归到哪个产品（可空 = 先不归户）</span>
+        <input name="product_id" list="assetProductList" placeholder="例如 b01-P0001" />
+      </label>
+      <label class="field">
+        <span>口径</span>
+        <select name="mode">
+          <option value="auto" selected>自动：目录就扫、文件就收</option>
+          <option value="scan">只扫目录</option>
+          <option value="file">只收单文件</option>
+        </select>
+      </label>
+    </div>
+    <label class="check">
+      <input type="checkbox" name="recursive" checked />
+      <span>目录递归扫子文件夹</span>
+    </label>
+    <p class="note" id="assetAddNote"></p>
+    <div class="editor-actions">
+      <span class="spacer"></span>
+      <button type="button" class="btn ghost" data-close>取消</button>
+      <button type="submit" class="btn primary">开始收</button>
+    </div>
+  </form>
+</dialog>
+<datalist id="assetProductList"></datalist>
 
 <div class="toast" id="toast"></div>
 <datalist id="modelList"></datalist>

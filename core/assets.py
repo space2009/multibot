@@ -505,6 +505,22 @@ class AssetsStore:
                              (state, _now(), asset_id))
         return self.get(asset_id)
 
+    def products(self) -> dict[str, Any]:
+        """库里出现过哪些 product_id、各有几条资材：产品筛选下拉就靠它。
+
+        不另建产品表：产品名与编码由业务侧（后端建产品时）生成并写进 asset，
+        资产索引只认这一个字段，不重复维护一份产品清单。
+        """
+        conn = self._conn()
+        try:
+            rows = conn.execute(
+                "select product_id, count(*) c from asset"
+                " where product_id is not null and product_id != ''"
+                " group by product_id order by product_id").fetchall()
+            return {"rows": [{"product_id": r[0], "count": r[1]} for r in rows]}
+        finally:
+            conn.close()
+
     def tag_vocab(self) -> dict[str, list[str]]:
         """标签词表：每个组下有哪些值，按用得多到少。前端做成可点的筛选项。"""
         conn = self._conn()
@@ -539,6 +555,7 @@ class AssetsStore:
         status: str = "",
         tag: str = "",
         product_id: str = "",
+        has_product: bool = False,
         limit: int = 100,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -546,6 +563,9 @@ class AssetsStore:
         if product_id:
             where.append("a.product_id = ?")
             args.append(product_id)
+        elif has_product:
+            # 产品域视图：只看已经归到某个产品名下的素材
+            where.append("a.product_id is not null and a.product_id != ''")
         if kind:
             where.append("a.kind = ?")
             args.append(kind)
@@ -673,10 +693,10 @@ def attach_asset_routes(app, *, store: AssetsStore) -> None:
 
     @app.get("/ai/assets/list")
     def list_assets(q: str = "", kind: str = "", status: str = "", tag: str = "",
-                    product_id: str = "",
+                    product_id: str = "", has_product: bool = False,
                     limit: int = Query(100, ge=1, le=500), offset: int = 0) -> dict[str, Any]:
         return store.list(q=q, kind=kind, status=status, tag=tag, product_id=product_id,
-                          limit=limit, offset=offset)
+                          has_product=has_product, limit=limit, offset=offset)
 
     @app.get("/ai/assets/stats")
     def stats() -> dict[str, Any]:
@@ -685,6 +705,10 @@ def attach_asset_routes(app, *, store: AssetsStore) -> None:
     @app.get("/ai/assets/tags")
     def tags() -> dict[str, Any]:
         return store.tag_vocab()
+
+    @app.get("/ai/assets/products")
+    def products() -> dict[str, Any]:
+        return store.products()
 
     @app.get("/ai/assets/{asset_id}")
     def get_asset(asset_id: str) -> dict[str, Any]:

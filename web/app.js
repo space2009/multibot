@@ -855,6 +855,7 @@ async function selectGroup(groupId) {
 async function enterConversation() {
   const key = convKey();
   rememberLast(key);
+  closeAssets(); // 从资产库点回一个会话：资产面板先退出，再按会话重建
   closeLive(); // 只掉读者；后端那一轮照跑，回来接着接
   hideStatus();
   liveBubble = null;
@@ -936,6 +937,11 @@ function menuBot() {
 }
 
 function renderHead() {
+  // 资产库开着的时候标题栏归资产库：任何一次 renderHead 都不许把它覆盖回会话名
+  if (assetPaneOpen()) {
+    paintAssetTitle();
+    return;
+  }
   const group = currentGroup();
   const bot = currentBot();
   const input = $("#input");
@@ -4596,7 +4602,7 @@ function setSideFold(key, folded) {
    但它平时出现在小组下面，就算小组的。 */
 function foldDotTotals() {
   const inCrew = crewMemberIds();
-  const totals = { bots: 0, crews: 0, groups: 0 };
+  const totals = { bots: 0, crews: 0, groups: 0, assets: 0 };
   for (const [key, row] of Object.entries(state.unread || {})) {
     const n = Number(row && row.count) || 0;
     if (!n) continue;
@@ -4636,10 +4642,324 @@ function initSideFolds() {
   }
 }
 
+/* ---------------- 资产库 ---------------- */
+// 侧栏只放三个域入口，产品清单不进侧栏（产品会越积越多，铺进去侧栏就废了）。
+// 三个入口开的是同一个面板，只是预设筛选不同；产品下拉从库里读，不写死在代码里。
+
+const ASSET_DOMAINS = {
+  product: { label: "产品资产", note: "以产品为维度：产品卡 · 说明书 · 动作参考", kind: "" },
+  talent: { label: "形象资产", note: "达人 / 数字人 / 漫剧角色：形象卡与参考形象", kind: "image" },
+  knowledge: { label: "知识库", note: "口播稿 · 直播话术 · 剧本 · 钩子 · 规程", kind: "text" },
+};
+
+const ASSET_STATUS_TEXT = { draft: "草稿", approved: "已通过", rejected: "已打回" };
+const ASSET_KIND_TEXT = { video: "视频", image: "图片", audio: "音频", text: "文本", file: "文件" };
+
+const assetState = {
+  domain: "product", q: "", product: "", kind: "", status: "",
+  rows: [], total: 0, products: [], busy: false,
+};
+
+function assetPaneOpen() {
+  const pane = $("#assetPane");
+  return Boolean(pane) && !pane.hidden;
+}
+
+function paintAssetTitle() {
+  const meta = ASSET_DOMAINS[assetState.domain];
+  $("#whoName").textContent = "资产库 · " + meta.label;
+  $("#whoRole").textContent = meta.note;
+}
+
+function paintAssetNav() {
+  for (const row of $$("[data-asset-domain]")) {
+    row.classList.toggle("active", row.dataset.assetDomain === assetState.domain);
+  }
+  for (const tab of $$("#assetTabs .asset-tab")) {
+    tab.classList.toggle("on", tab.dataset.domain === assetState.domain);
+  }
+}
+
+function paintAssetHint() {
+  const meta = ASSET_DOMAINS[assetState.domain];
+  const bits = [meta.note, `${assetState.total} 条`];
+  if (assetState.product) bits.push("产品 " + assetState.product);
+  if (assetState.q) bits.push(`含「${assetState.q}」`);
+  $("#assetHint").textContent = bits.join(" · ");
+}
+
+function paintAssetProductSelect() {
+  const sel = $("#assetProduct");
+  if (!sel) return;
+  const all = assetState.domain === "product" ? "全部产品（只看已归户）" : "全部产品";
+  sel.innerHTML = `<option value="">${all}</option>` +
+    assetState.products
+      .map((r) => `<option value="${escapeHtml(r.product_id)}">${escapeHtml(r.product_id)}（${Number(r.count) || 0}）</option>`)
+      .join("");
+  sel.value = assetState.product;
+  const dl = $("#assetProductList");
+  if (dl) {
+    dl.innerHTML = assetState.products
+      .map((r) => `<option value="${escapeHtml(r.product_id)}"></option>`)
+      .join("");
+  }
+}
+
+/* 侧栏三个入口下面那行小字：数字来自库里，不是写死的 */
+function paintAssetCounts(counts) {
+  for (const [domain, n] of Object.entries(counts || {})) {
+    const el = document.querySelector(`[data-asset-count="${domain}"]`);
+    if (el) el.textContent = `${n} 条`;
+  }
+}
+
+async function loadAssetCounts() {
+  try {
+    const [prod, stats] = await Promise.all([api("/ai/assets/products"), api("/ai/assets/stats")]);
+    assetState.products = prod.rows || [];
+    const byKind = (stats && stats.by_kind) || {};
+    paintAssetCounts({
+      product: assetState.products.reduce((n, r) => n + (Number(r.count) || 0), 0),
+      talent: Number(byKind.image || 0),
+      knowledge: Number(byKind.text || 0),
+    });
+    paintAssetProductSelect();
+  } catch (_) {
+    /* 读不到就留着上一条数，不把侧栏弄成错误页 */
+  }
+}
+
+async function openAssets(domain) {
+  assetState.domain = ASSET_DOMAINS[domain] ? domain : "product";
+  assetState.q = "";
+  assetState.product = "";
+  assetState.kind = ASSET_DOMAINS[assetState.domain].kind;
+  assetState.status = "";
+  assetState.rows = [];
+  assetState.total = 0;
+  $("#assetQ").value = "";
+  $("#assetKind").value = assetState.kind;
+  $("#assetStatus").value = "";
+  $("#assetProduct").value = "";
+  $("#chatPane").hidden = true;
+  $("#assetPane").hidden = false;
+  paintAssetNav();
+  paintAssetTitle();
+  paintAssetHint();
+  await loadAssetCounts();
+  await loadAssets();
+}
+
+/* 回到任何会话都要退出资产库：否则消息区留着，看着像点错了 */
+function closeAssets() {
+  if (!assetPaneOpen()) return;
+  $("#assetPane").hidden = true;
+  $("#chatPane").hidden = false;
+  for (const row of $$("[data-asset-domain]")) row.classList.remove("active");
+}
+
+function fmtDuration(sec) {
+  const n = Number(sec) || 0;
+  if (!n) return "";
+  const m = Math.floor(n / 60);
+  const s = Math.round(n % 60);
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function assetCardHtml(row) {
+  const kind = row.kind || "file";
+  const canThumb = kind === "video" || kind === "image";
+  const id = escapeHtml(row.id);
+  const thumb = canThumb
+    ? `<img src="/ai/assets/${encodeURIComponent(row.id)}/thumb" alt="" loading="lazy" />`
+    : `<span class="ph">${escapeHtml(ASSET_KIND_TEXT[kind] || kind)}</span>`;
+  const dur = kind === "video" && row.duration ? `<span class="asset-dur">${fmtDuration(row.duration)}</span>` : "";
+  const name = String(row.path || row.id || "").split(/[\\/]/).pop() || row.id;
+  const sub = [ASSET_KIND_TEXT[kind] || kind];
+  if (row.product_id) sub.push(row.product_id);
+  if (row.bytes) sub.push(`${Math.max(1, Math.round(Number(row.bytes) / 1024))} KB`);
+  const st = row.status || "draft";
+  const stHtml = `<span class="st-${escapeHtml(st)}">${escapeHtml(ASSET_STATUS_TEXT[st] || st)}</span>`;
+  const tags = (row.tags || []).slice(0, 4)
+    .map((t) => `<span>${escapeHtml(t.name)}</span>`)
+    .join("");
+  const snippet = String(row.text || "").replace(/\s+/g, " ").trim().slice(0, 60);
+  const thumbBox = canThumb
+    ? `<div class="asset-thumb" data-img="${id}">${thumb}${dur}</div>`
+    : `<div class="asset-thumb">${thumb}</div>`;
+  return `<div class="asset-card" data-id="${id}" title="${escapeHtml(row.path || "")}">
+    ${thumbBox}
+    <div class="asset-meta">
+      <div class="asset-n">${escapeHtml(name)}</div>
+      <div class="asset-sub">${sub.map((v) => escapeHtml(v)).join(" · ")} · ${stHtml}</div>
+      ${snippet ? `<div class="asset-sub">${escapeHtml(snippet)}</div>` : ""}
+      ${tags ? `<div class="asset-tags">${tags}</div>` : ""}
+    </div>
+  </div>`;
+}
+
+function renderAssets() {
+  const grid = $("#assetGrid");
+  if (!assetState.rows.length) {
+    const meta = ASSET_DOMAINS[assetState.domain];
+    const tip = assetState.domain === "product"
+      ? "还没有归到产品名下。用资产库标题行右侧的 + 把某个产品的素材目录收进来，收的时候填上产品编码。"
+      : `「${meta.label}」里还没有素材。可以先用 + 收目录，再按上面这排条件筛。`;
+    grid.innerHTML = `<div class="empty" style="grid-column:1/-1"><span>${escapeHtml(tip)}</span></div>`;
+    return;
+  }
+  grid.innerHTML = assetState.rows.map(assetCardHtml).join("");
+  // 封面拿不到（没 ffmpeg、或视频抽帧失败）就把图撤掉，只留底色，不留破图标
+  for (const img of $$("#assetGrid .asset-thumb img")) {
+    img.addEventListener("error", () => img.remove());
+  }
+}
+
+async function loadAssets() {
+  if (assetState.busy) return;
+  assetState.busy = true;
+  $("#assetGrid").innerHTML = `<div class="empty" style="grid-column:1/-1"><span>读取中…</span></div>`;
+  try {
+    const p = new URLSearchParams();
+    if (assetState.q) p.set("q", assetState.q);
+    if (assetState.product) p.set("product_id", assetState.product);
+    else if (assetState.domain === "product") p.set("has_product", "1");
+    if (assetState.kind) p.set("kind", assetState.kind);
+    if (assetState.status) p.set("status", assetState.status);
+    p.set("limit", "120");
+    const data = await api("/ai/assets/list?" + p.toString());
+    assetState.rows = data.rows || [];
+    assetState.total = Number(data.total) || 0;
+    renderAssets();
+  } catch (err) {
+    $("#assetGrid").innerHTML = `<div class="err" style="grid-column:1/-1">读资产列表失败：${escapeHtml(err.message)}</div>`;
+  } finally {
+    assetState.busy = false;
+    paintAssetHint();
+  }
+}
+
+let assetQTimer = 0;
+
+function bindAssetPane() {
+  const nav = $("#assetNav");
+  if (nav) {
+    nav.addEventListener("click", (e) => {
+      const row = e.target instanceof Element ? e.target.closest("[data-asset-domain]") : null;
+      if (!row) return;
+      openAssets(row.dataset.assetDomain);
+    });
+  }
+  const tabs = $("#assetTabs");
+  if (tabs) {
+    tabs.addEventListener("click", (e) => {
+      const tab = e.target instanceof Element ? e.target.closest(".asset-tab") : null;
+      if (!tab) return;
+      openAssets(tab.dataset.domain);
+    });
+  }
+  const q = $("#assetQ");
+  if (q) {
+    // 边打字边筛：250ms 停手就查一次，和对话里搜东西的手感一致
+    q.addEventListener("input", () => {
+      clearTimeout(assetQTimer);
+      assetQTimer = setTimeout(() => {
+        assetState.q = q.value.trim();
+        loadAssets();
+      }, 250);
+    });
+  }
+  const product = $("#assetProduct");
+  if (product) {
+    product.addEventListener("change", () => {
+      assetState.product = product.value;
+      loadAssets();
+    });
+  }
+  const kind = $("#assetKind");
+  if (kind) {
+    kind.addEventListener("change", () => {
+      assetState.kind = kind.value;
+      loadAssets();
+    });
+  }
+  const status = $("#assetStatus");
+  if (status) {
+    status.addEventListener("change", () => {
+      assetState.status = status.value;
+      loadAssets();
+    });
+  }
+  const reload = $("#btnAssetReload");
+  if (reload) {
+    reload.addEventListener("click", async () => {
+      await loadAssetCounts();
+      await loadAssets();
+    });
+  }
+  const add = $("#btnAssetAdd");
+  if (add) {
+    add.addEventListener("click", () => {
+      const form = $("#assetAddForm");
+      $("#assetAddNote").textContent = "";
+      if (form) {
+        form.elements.path.value = "";
+        form.elements.product_id.value = assetState.product || "";
+        form.elements.mode.value = "auto";
+        form.elements.recursive.checked = true;
+      }
+      openDlg($("#assetAdd"));
+    });
+  }
+  const form = $("#assetAddForm");
+  if (form) {
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      assetIngest();
+    });
+  }
+}
+
+/* 入库：目录就整批扫，文件就收一条。扫描失败（不是目录）时退回收单文件。 */
+async function assetIngest() {
+  const form = $("#assetAddForm");
+  if (!form) return;
+  const path = String(form.elements.path.value || "").trim();
+  const productId = String(form.elements.product_id.value || "").trim();
+  const mode = form.elements.mode.value;
+  const recursive = Boolean(form.elements.recursive.checked);
+  const note = $("#assetAddNote");
+  if (!path) {
+    note.textContent = "得先给个路径。";
+    return;
+  }
+  note.textContent = "正在收…";
+  try {
+    if (mode !== "file") {
+      try {
+        const res = await post("/ai/assets/scan", { root: path, recursive, product_id: productId });
+        note.textContent = `收完：新增 ${res.added}，跳过 ${res.skipped}，失败 ${res.failed}`;
+      } catch (err) {
+        if (mode === "scan") throw err;
+        await post("/ai/assets/ingest", { path, product_id: productId });
+        note.textContent = "收好：1 条";
+      }
+    } else {
+      await post("/ai/assets/ingest", { path, product_id: productId });
+      note.textContent = "收好：1 条";
+    }
+    await loadAssetCounts();
+    if (assetPaneOpen()) await loadAssets();
+  } catch (err) {
+    note.textContent = "没收成：路径不存在，或后端没起来。";
+  }
+}
+
 /* ---------------- 启动 ---------------- */
 
 (async function boot() {
   initSideFolds();
+  bindAssetPane();
   syncChips();
   syncSend();
   autoGrow();
@@ -4657,6 +4977,8 @@ function initSideFolds() {
   loadWorkers();
   renderBots();
   renderHead();
+  // 侧栏资产库那三行的小字：数从库里来，读不到就先留「—」
+  loadAssetCounts();
 })();
 
 /* 回到前台就问一次后端：这几件事都会被它接住 ——
