@@ -4675,6 +4675,17 @@ async function loadTree(rel, force) {
   return data;
 }
 
+/* 跳到某一格：把它和它的祖宗都摊开，用户不用一层层点 */
+function openTreePath(rel) {
+  assetTree.open.add("");
+  const parts = String(rel || "").split("/").filter(Boolean);
+  let acc = "";
+  for (const part of parts) {
+    acc = acc ? `${acc}/${part}` : part;
+    assetTree.open.add(acc);
+  }
+}
+
 function treeRowHtml(rel, name, depth, opts) {
   const pad = 8 + depth * 14;
   const open = assetTree.open.has(rel);
@@ -4744,10 +4755,9 @@ function paintAssetNav() {
 
 function paintAssetHint() {
   const meta = ASSET_DOMAINS[assetState.domain];
-  const bits = [meta.note, `${assetState.total} 条`];
-  if (assetState.dir && assetState.dir !== meta.dir) bits.unshift(assetState.dir.replace(/\//g, "\\"));
-  else if (!assetState.dir) bits.unshift("全部");
-  if (assetState.product) bits.push("产品 " + assetProductName(assetState.product));
+  // 标题行已经说了这个域是什么，这里只留"人在哪一格、有几条"
+  const bits = [assetState.dir ? assetState.dir.replace(/\//g, "\\") : meta.label];
+  bits.push(`${assetState.total} 条`);
   if (assetState.q) bits.push(`含「${assetState.q}」`);
   $("#assetHint").textContent = bits.join(" · ");
 }
@@ -4762,7 +4772,7 @@ function assetProductLabel(row) {
 function paintAssetProductSelect() {
   const sel = $("#assetProduct");
   if (!sel) return;
-  const all = assetState.domain === "product" ? "全部产品（只看已归户）" : "全部产品";
+  const all = "全部产品";
   const groups = new Map();
   for (const row of assetState.products) {
     const key = row.registered
@@ -4831,10 +4841,11 @@ async function openAssets(domain) {
   assetState.status = "";
   assetState.rows = [];
   assetState.total = 0;
-  // 选哪个 tab 就在树里站到对应分支上：树和列表说同一件事
+  // 选哪个 tab 就在树里站到对应分支上：树和列表说同一件事；别的分支收起来，别留一堆展开的旧路径
   assetState.dir = ASSET_DOMAINS[assetState.domain].dir;
-  assetTree.open.add("");
-  assetTree.open.add(assetState.dir);
+  assetTree.nodes.clear();
+  assetTree.open = new Set([""]);
+  openTreePath(assetState.dir);
   $("#assetQ").value = "";
   $("#assetKind").value = assetState.kind;
   $("#assetStatus").value = "";
@@ -5077,9 +5088,15 @@ function bindAssetPane() {
   }
   const product = $("#assetProduct");
   if (product) {
-    product.addEventListener("change", () => {
-      assetState.product = product.value;
-      loadAssets();
+    // 选产品＝在树里跳到它那一格，不是把整棵树筛空；清空就回到当前分支根
+    product.addEventListener("change", async () => {
+      const pid = product.value;
+      assetState.product = pid;
+      const hit = assetState.products.find((r) => r.product_id === pid);
+      assetState.dir = (hit && hit.dir) || ASSET_DOMAINS[assetState.domain].dir;
+      openTreePath(assetState.dir);
+      await loadAssets();
+      await paintAssetTree();
     });
   }
   const kind = $("#assetKind");

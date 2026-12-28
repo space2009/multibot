@@ -231,9 +231,9 @@
           <button type="button" class="asset-tab" data-domain="talent">形象资产</button>
           <button type="button" class="asset-tab" data-domain="knowledge">知识库</button>
         </div>
-        <div class="asset-tools">
+        <div class="asset-filters">
           <input id="assetQ" class="asset-q" type="search" placeholder="搜文件名 / 口播稿 / 标签" />
-          <select id="assetProduct" class="asset-sel"></select>
+          <select id="assetProduct" class="asset-sel" title="选产品就跳到它的目录"></select>
           <select id="assetKind" class="asset-sel">
             <option value="">全部类型</option>
             <option value="video">视频</option>
@@ -247,8 +247,10 @@
             <option value="approved">已通过</option>
             <option value="rejected">已打回</option>
           </select>
-          <button type="button" id="btnAssetReload" class="btn tiny ghost">刷新</button>
-          <button type="button" id="btnAssetRoot" class="btn tiny ghost" title="在资源管理器里打开当前目录">库位置</button>
+        </div>
+        <div class="asset-actions">
+          <button type="button" id="btnAssetReload" class="asset-act">刷新</button>
+          <button type="button" id="btnAssetRoot" class="asset-act" title="在资源管理器里打开当前目录">库位置</button>
         </div>
       </div>
       <div class="asset-hint" id="assetHint"></div>

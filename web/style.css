@@ -1606,12 +1606,13 @@ select {
 .asset-pane { overflow: hidden; }
 
 .asset-bar {
-  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
-  padding: 12px 20px;
+  display: flex; align-items: center; flex-wrap: wrap;
+  gap: 8px 12px; padding: 10px 16px 0;
   border-bottom: 1px solid var(--line);
   background: var(--surface);
 }
 .asset-tabs {
+  order: 1;
   display: flex; gap: 2px; padding: 2px;
   border-radius: var(--r-md); background: rgba(28, 26, 22, .05);
 }
@@ -1625,12 +1626,41 @@ select {
 .asset-tab:hover { color: var(--ink); }
 .asset-tab.on { background: var(--raised); color: var(--ink); box-shadow: var(--sh-1); }
 
-.asset-tools { display: flex; align-items: center; gap: 8px; margin-left: auto; flex-wrap: wrap; }
-.asset-q { width: 210px; }
-.asset-sel { max-width: 148px; }
+/* 工具条分两行说两件事：上面是"我在哪一格"，下面是"在这一格里筛什么"。
+   按钮做成文字链，别再和三个下拉挤成一行抢位置。 */
+.asset-actions { order: 2; margin-left: auto; display: flex; gap: 2px; }
+.asset-act {
+  border: 0; background: transparent; cursor: pointer;
+  padding: 4px 7px; border-radius: var(--r-sm);
+  font-size: 12.5px; color: var(--ink-3);
+  transition: background-color var(--d-base) var(--e-io), color var(--d-base) var(--e-io);
+}
+.asset-act:hover { background: rgba(28, 26, 22, .05); color: var(--ink); }
+[data-theme="dark"] .asset-act:hover { background: rgba(255, 255, 255, .07); }
+
+.asset-filters {
+  order: 3; width: 100%;
+  display: flex; align-items: center; gap: 6px;
+  padding: 8px 0 10px;
+}
+.asset-filters .asset-q {
+  flex: 1 1 auto; min-width: 96px; max-width: 260px;
+  height: 27px; padding: 0 9px; font-size: 12.5px;
+  border: 1px solid var(--line-2); border-radius: var(--r-sm);
+  background: var(--bg); color: var(--ink);
+}
+.asset-filters .asset-q::placeholder { color: var(--ink-3); }
+.asset-filters .asset-q:focus { outline: 0; border-color: var(--ink-3); }
+.asset-filters select {
+  flex: 0 1 auto; max-width: 132px; min-width: 0;
+  height: 27px; padding: 0 6px; font-size: 12.5px;
+  border: 1px solid var(--line-2); border-radius: var(--r-sm);
+  background: var(--bg); color: var(--ink-2);
+}
+.asset-filters select:focus { outline: 0; border-color: var(--ink-3); }
 
 /* 左树右卡片：树就是磁盘上那棵树，点哪个目录右边就看哪个目录 */
-.asset-main { display: flex; gap: 14px; min-height: 0; flex: 1 1 auto; padding: 0 20px 0; }
+.asset-main { display: flex; gap: 14px; min-height: 0; flex: 1 1 auto; padding: 0 16px 0; }
 .asset-tree {
   width: 208px; flex: 0 0 208px;
   overflow: auto; padding: 8px 4px 16px;
@@ -1660,11 +1690,19 @@ select {
 }
 [data-theme="dark"] .asset-badge { background: rgba(255, 255, 255, .08); }
 .asset-content { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; min-height: 0; }
+/* 空目录别只在左上角挂一句小字，整块居中才好读 */
+.asset-content .empty {
+  display: grid; place-items: center; padding: 72px 24px;
+  font-size: 13px; color: var(--ink-3); text-align: center; line-height: 1.7;
+}
 /* 树占了一栏，卡片就得瘦一点，否则窄屏下一行只放得下一张 */
-.asset-main .asset-grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+.asset-main .asset-grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); padding: 4px 0 20px; }
 .asset-main .asset-thumb { aspect-ratio: 4 / 3; }
 
-.asset-hint { padding: 9px 20px 0; font-size: 12.5px; color: var(--ink-3); }
+.asset-hint {
+  padding: 9px 16px 8px; font-size: 12px; color: var(--ink-3);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 
 .asset-grid {
   flex: 1; min-height: 0; overflow-y: auto;

@@ -1002,6 +1002,13 @@ class AssetsStore:
                     " group by product_id order by product_id").fetchall():
                 rows.append({"product_id": r[0], "name": "", "brand_id": "", "brand_name": "",
                              "category": "", "count": r[1], "registered": False})
+            for r in rows:
+                if r["registered"] and r["brand_name"] and r["name"]:
+                    # 下拉选产品时直接跳到这格目录，前端不用自己拼路径
+                    r["dir"] = self.product_dir(r["brand_name"], r["name"]).relative_to(
+                        self.library).as_posix()
+                else:
+                    r["dir"] = ""
             return {"rows": rows}
         finally:
             conn.close()
