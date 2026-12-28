@@ -30,6 +30,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -222,6 +223,8 @@ class ConnectorStore:
         self._connect: dict[str, dict[str, Any]] = {}
         # CLI 的 status 结果缓存：列表一次要问七八条，不能每次都起进程。
         self._status_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
+        # 已经交给系统浏览器打开过的链接：同一个链接只弹一次
+        self._opened_url: dict[str, str] = {}
 
     # ------------------------------------------------------------ 状态文件
 
@@ -935,6 +938,7 @@ class ConnectorStore:
             if proc.poll() is not None:
                 break
             time.sleep(0.2)
+        self._mark_opened(handle, url)
         return {
             "ok": True,
             "id": handle,
@@ -945,6 +949,14 @@ class ConnectorStore:
             "qr": _find_qr(slot["lines"]),
             "tail": "\n".join(slot["lines"][-10:]),
         }
+
+    def _mark_opened(self, handle: str, url: str) -> None:
+        """拿到新链接就交给系统浏览器打开一次。前端 window.open 在壳里不一定被放行，
+        这条是确定的：直接让操作系统按默认浏览器打开。"""
+        if not url or self._opened_url.get(handle) == url:
+            return
+        self._opened_url[handle] = url
+        _open_url(url)
 
     def login_poll(self, cid: str) -> dict[str, Any]:
         handle = _conn_id(cid)
@@ -1095,6 +1107,7 @@ class ConnectorStore:
         if not any(r["id"] == handle for r in self.catalog()["connectors"]):
             raise KeyError(f"没有装这个连接器：{handle}")
         self.login_cancel(handle)
+        self._opened_url.pop(handle, None)  # 每次点连接都重新算，不拿上次的链接当已开过
         slot: dict[str, Any] = {"stage": "start", "lines": [], "error": "", "url": "", "qr": "", "at": _now()}
         self._connect[handle] = slot
         threading.Thread(
@@ -1194,6 +1207,7 @@ class ConnectorStore:
             for key in ("url", "qr", "tail"):
                 if res.get(key):
                     slot[key] = res[key]
+            self._mark_opened(handle, str(res.get("url") or ""))
             if res.get("status") == "connecting":
                 return self._connect_payload(handle, slot)
             if res.get("status") == "ready":
@@ -1422,8 +1436,26 @@ def _find_qr(lines: Iterable[str]) -> str:
     return ""
 
 
-# ------------------------------------------------------------------ 路由
+def _open_url(url: str) -> bool:
+    """让系统按默认浏览器打开链接。壳里的 window.open 不一定被放行，这条是确定的。"""
+    if not url.lower().startswith(("http://", "https://")):
+        return False
+    try:
+        if os.name == "nt":
+            os.startfile(url)  # noqa: S606 - 链接来自 CLI 自己的输出，且已限定 http(s)
+        else:
+            subprocess.Popen(  # noqa: S603,S607 - 只开链接，不带其它参数
+                ["open" if sys.platform == "darwin" else "xdg-open", url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+            )
+        return True
+    except OSError:
+        return False
 
+
+# ------------------------------------------------------------------ 路由
 
 def attach_connector_routes(app: Any, *, store: ConnectorStore) -> None:
     from fastapi.responses import JSONResponse
