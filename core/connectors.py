@@ -504,6 +504,14 @@ class ConnectorStore:
         body = self._status_json(cid, manifest)
         if not isinstance(body, dict):
             return False
+        # 清单点名了要看哪个字段（如飞书的 identities.user.status）就只认它，
+        # 否则「机器人身份就绪、用户还没授权」会被当成已登录。
+        expect = spec.get("expect")
+        if isinstance(expect, dict) and expect.get("path"):
+            got: Any = body
+            for part in str(expect["path"]).split("."):
+                got = got.get(part) if isinstance(got, dict) else None
+            return str(got or "") == str(expect.get("equals") or "ready")
         # 有 JSON 就按它自报的字段判，别拿退出码猜：抖店这类 CLI 未登录也退出 0。
         data = body.get("data") if isinstance(body.get("data"), dict) else {}
         for holder in (data, body):
@@ -1202,13 +1210,10 @@ class ConnectorStore:
                     slot["error"] = self._cli_reason(body, tail) or "应用初始化没完成，再点一次「连接」"
                     self._audit(handle, "connect.setup", "failed")
                     return self._connect_payload(handle, slot)
-                # 初始化成了：接着把用户授权那一步自动跑起来，不用人再点
-                if self._step_argv(manifest, "login"):
-                    started = self._start_step(handle, manifest, "login")
-                    slot.update(stage="login", step="login", error="", url=started.get("url") or "",
-                                qr=started.get("qr") or "", tail=started.get("tail") or "")
-                    return self._connect_payload(handle, slot)
-                slot["stage"] = "ready" if self.cli_logged_in(handle, manifest) else "manual"
+                # 初始化成了：停在这里，让用户再点一次连接去授权，不自动接着跑
+                self._audit(handle, "connect.setup", "ok")
+                slot["stage"] = "need_again"
+                slot["error"] = "应用已就绪，再点一次「连接」完成授权"
                 return self._connect_payload(handle, slot)
             slot["stage"] = "failed"
             slot["error"] = self._cli_reason(None, tail) or "登录没完成：再点一次「连接」"

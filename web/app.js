@@ -4117,6 +4117,7 @@ function connLine(row) {
   if (stage === "need_key") return "填一下它的 Key 就能用";
   if (stage === "need_program") return p.error || "这条没给安装命令，得在它自己的页面装一次";
   if (stage === "manual") return "它的登录在它自己的客户端里，登完再点一次「连接」";
+  if (stage === "need_again") return p.error || "再点一次「连接」就能继续";
   if (stage === "failed" || stage === "cancelled") return p.error || "没连上，再点一次「连接」";
   if (row.status === "connecting") return "连接中…";
   return "";
@@ -4205,7 +4206,7 @@ function connPollStart(id) {
       toast(`已连接「${row?.name || id}」`);
       return;
     }
-    if (["failed", "need_program", "manual", "cancelled"].includes(stage)) {
+    if (["failed", "need_program", "manual", "cancelled", "need_again"].includes(stage)) {
       connPollStop();
       await loadConns();
       const row = connState.rows.find((r) => r.id === id);

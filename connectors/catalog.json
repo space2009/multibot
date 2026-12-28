@@ -1,5 +1,5 @@
 {
-  "version": "2.3.0",
+  "version": "2.3.1",
   "connectors": [
     {
       "id": "jimeng",
@@ -171,7 +171,7 @@
     {
       "id": "feishu",
       "name": "飞书",
-      "version": "2.2.0",
+      "version": "2.2.1",
       "summary": "飞书官方 CLI：消息、文档、多维表格、表格、幻灯片、日历、邮箱、任务、会议、知识库",
       "kind": "cli",
       "manifest": {
@@ -179,7 +179,7 @@
         "id": "feishu",
         "name": "飞书",
         "vendor": "飞书",
-        "version": "2.2.0",
+        "version": "2.2.1",
         "summary": "飞书官方 CLI：消息、文档、多维表格、表格、幻灯片、日历、邮箱、任务、会议、知识库",
         "kind": "cli",
         "entry": {
@@ -213,9 +213,13 @@
             "argv": [
               "auth",
               "status"
-            ]
+            ],
+            "expect": {
+              "path": "identities.user.status",
+              "equals": "ready"
+            }
           },
-          "hint": "点「连接」会先跑 `lark-cli config init --new` 弹链接建应用，再自动接用户授权；两步都在浏览器里点完就行。"
+          "hint": "点「连接」会跑 lark-cli auth login，在浏览器里点一下授权就好。本机还没配过应用时，第一次点会先跑一次 config init --new 让你建/绑应用，建完再点一次「连接」做授权。"
         },
         "inject": {
           "path": true
