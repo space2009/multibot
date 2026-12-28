@@ -55,6 +55,8 @@ STATUSES = ("not_installed", "cli_missing", "installed", "connecting", "ready")
 
 _URL_RE = re.compile(r"https?://[^\s\"'<>）)]+")
 _QR_RE = re.compile(r'"?qr[_-]?image[_-]?path"?\s*[:=]\s*"?([^"\n,}]+)')
+# 设备码授权类 CLI（即梦等）第一条命令只把授权链接和设备码给你，要拿码去跑第二条等确认
+_DEVICE_CODE_RE = re.compile(r'"?device_?[Cc]ode"?\s*[:=]\s*"?([0-9a-zA-Z\-_]{8,})"')
 
 
 def _no_window() -> dict[str, Any]:
@@ -540,6 +542,18 @@ class ConnectorStore:
         return [base, *argv] if base else argv
 
     @staticmethod
+    def _wait_argv(manifest: Mapping[str, Any] | None, device_code: str) -> list[str]:
+        """auth.wait 声明的「拿设备码去确认授权」的第二条命令；没声明/没设备码就空。"""
+        if manifest is None or not device_code:
+            return []
+        spec = (manifest.get("auth") or {}).get("wait") or {}
+        argv = [str(a).replace("{device_code}", device_code) for a in (spec.get("argv") or [])]
+        if not argv:
+            return []
+        base = str(spec.get("cmd") or (manifest.get("entry") or {}).get("cmd") or "")
+        return [base, *argv] if base else argv
+
+    @staticmethod
     def _needs_setup(body: Mapping[str, Any] | None) -> bool:
         """CLI 报的是配置类错误（比如 lark-cli 还没配置应用）→ 登录之前得先跑它的初始化。"""
         if not isinstance(body, dict) or body.get("ok") is True:
@@ -971,6 +985,32 @@ class ConnectorStore:
                 "qr": _find_qr(slot.get("lines") or []),
                 "tail": "\n".join((slot.get("lines") or [])[-6:]),
             }
+        # 登录命令跑完了。有的 CLI 只把授权链接和设备码交出来就退出（即梦这类），
+        # 真正等确认的是第二条命令：拿设备码去 auth wait，不然状态永远停在未登录。
+        wait = slot.get("wait_proc")
+        if slot and wait is None:
+            manifest = self.manifest(handle)
+            wait = self._start_wait(handle, manifest, slot)
+        if wait is not None and wait.poll() is None:
+            manifest = self.manifest(handle) or {}
+            limit = float(((manifest.get("auth") or {}).get("wait") or {}).get("timeout") or 300)
+            if time.time() - float(slot.get("wait_at") or 0) > limit:
+                self.login_cancel(handle)
+                self.invalidate(handle)
+                return {
+                    "ok": True,
+                    "id": handle,
+                    "status": self.status(handle),
+                    "tail": "\n".join((slot.get("lines") or [])[-6:]),
+                }
+            return {
+                "ok": True,
+                "id": handle,
+                "status": "connecting",
+                "url": _find_url(slot.get("lines") or []),
+                "qr": _find_qr(slot.get("lines") or []),
+                "tail": "\n".join((slot.get("lines") or [])[-6:]),
+            }
         # 进程已经退出：登录成没成，问 CLI 自己
         self._login.pop(handle, None)
         self.invalidate(handle)
@@ -984,19 +1024,56 @@ class ConnectorStore:
             "tail": "\n".join((slot.get("lines") or [])[-6:]),
         }
 
+    def _start_wait(self, handle: str, manifest: Mapping[str, Any] | None, slot: dict[str, Any]):
+        """登录命令只给了设备码时，补一条「拿码去等确认」的命令；没声明就什么都不做。"""
+        argv = self._wait_argv(manifest, _find_device_code(slot.get("lines") or []))
+        if not argv:
+            return None
+        exe = shutil.which(argv[0]) or argv[0]
+        try:
+            proc = subprocess.Popen(  # noqa: S603 - 命令来自清单
+                _spawn(exe, argv[1:]),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=str(Path.home()),
+                **_no_window(),
+            )
+        except OSError:
+            return None
+
+        def _pump() -> None:
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    slot["lines"].append(line.rstrip())
+                    del slot["lines"][:-80]
+            except Exception:  # noqa: BLE001 - 读流失败就算了，状态另有来源
+                pass
+
+        threading.Thread(target=_pump, daemon=True, name=f"conn-wait-{handle}").start()
+        slot["wait_proc"] = proc
+        slot["wait_at"] = time.time()
+        self._audit(handle, "login.wait", "started")
+        return proc
+
     def login_cancel(self, cid: str) -> None:
         slot = self._login.pop(_conn_id(cid), None)
-        proc = (slot or {}).get("proc")
-        if proc is None or proc.poll() is not None:
-            return
-        try:
-            proc.terminate()
-            proc.wait(timeout=5)
-        except Exception:  # noqa: BLE001 - 已经结束了就算了
+        for key in ("proc", "wait_proc"):
+            proc = (slot or {}).get(key)
+            if proc is None or proc.poll() is not None:
+                continue
             try:
-                proc.kill()
-            except Exception:  # noqa: BLE001
-                pass
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001 - 已经结束了就算了
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
 
     # ------------------------------------------------------------ 一键连接
     #
@@ -1069,6 +1146,11 @@ class ConnectorStore:
             slot["error"] = "这条连接器没声明安装方式"
             return False
 
+        # 有的官方脚本会自己挑安装目录（即梦会挑 PATH 上已有的那份的位置，往往在第三方目录里），
+        # 清单可以点名要它装到哪，这里透传过去。
+        env = dict(os.environ)
+        for key, value in (spec.get("env") or {}).items():
+            env[str(key)] = os.path.expandvars(str(value))
         try:
             proc = subprocess.Popen(  # noqa: S603 - 命令来自清单，不是用户输入拼出来的
                 argv,
@@ -1079,6 +1161,7 @@ class ConnectorStore:
                 encoding="utf-8",
                 errors="replace",
                 cwd=str(Path.home()),
+                env=env,
                 **_no_window(),
             )
             assert proc.stdout is not None
@@ -1436,6 +1519,14 @@ def _find_url(lines: Iterable[str]) -> str:
         hit = _URL_RE.search(str(line))
         if hit:
             return hit.group(0)
+    return ""
+
+
+def _find_device_code(lines: Iterable[str]) -> str:
+    for line in lines:
+        hit = _DEVICE_CODE_RE.search(str(line))
+        if hit:
+            return hit.group(1)
     return ""
 
 

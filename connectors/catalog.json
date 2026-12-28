@@ -1,35 +1,62 @@
 {
-  "version": "2.3.1",
+  "version": "2.3.2",
   "connectors": [
     {
       "id": "jimeng",
       "name": "即梦",
-      "version": "2.0.0",
-      "summary": "即梦画布：出图、出片、等任务、下产物。登录与积分都在 dreamina-canvas 自己那边",
+      "version": "2.1.0",
+      "summary": "即梦画布：出图、出片、等任务、下产物。点「连接」装它官方 CLI，授权完就能用",
       "kind": "cli",
       "manifest": {
         "schemaVersion": 2,
         "id": "jimeng",
         "name": "即梦",
         "vendor": "即梦AI",
-        "version": "2.0.0",
-        "summary": "即梦画布：出图、出片、等任务、下产物。登录与积分都在 dreamina-canvas 自己那边",
+        "version": "2.1.0",
+        "summary": "即梦画布：出图、出片、等任务、下产物。点「连接」装它官方 CLI，授权完就能用",
         "kind": "cli",
         "entry": {
           "cmd": "dreamina-canvas",
-          "external": true
+          "external": true,
+          "install": {
+            "kind": "ps1",
+            "url": "https://jimeng.jianying.com/canvas-cli/install.ps1",
+            "env": {
+              "DREAMINA_CANVAS_INSTALL_DIR": "%USERPROFILE%\\.local\\bin"
+            }
+          }
         },
         "auth": {
           "type": "cli",
+          "login": {
+            "argv": [
+              "auth",
+              "login",
+              "--no-browser"
+            ]
+          },
+          "wait": {
+            "argv": [
+              "auth",
+              "wait",
+              "--device-code",
+              "{device_code}"
+            ],
+            "timeout": 300
+          },
           "status": {
             "argv": [
               "auth",
-              "account",
+              "status",
               "--format",
               "json"
-            ]
+            ],
+            "expect": {
+              "path": "data.loggedIn",
+              "equals": true
+            }
           },
-          "hint": "即梦的登录在 dreamina-canvas 自己的客户端里做。装好它、在里面登录一次，回这里点「检查」即可；积分/会员也在它那边扣。"
+          "hint": "点「连接」会装即梦官方 CLI（装到 ~/.local/bin），再跑 auth login 打开授权页；你在页面里确认后自动接上。积分/会员在即梦那边扣。"
         },
         "inject": {
           "path": true
