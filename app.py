@@ -28,6 +28,10 @@ from fastapi.staticfiles import StaticFiles
 ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 DATA = Path(os.environ.get("MULTIBOT_DATA") or (ROOT / "data"))
 WEB = ROOT / "web"
+# 产物根：系统自己生产的东西（编导稿/配音/生图/镜头/字幕/成片）只有一个落点，
+# 和账本同在数据目录下，备份就是拷 data/assets + data/media 两处。
+# 换盘、指到 NAS 用 MULTIBOT_MEDIA 覆盖，代码里不认第二个位置。
+MEDIA = Path(os.environ.get("MULTIBOT_MEDIA") or (DATA / "media"))
 
 from core.agent_bots import AgentBotStore, attach_bot_routes  # noqa: E402
 from core.agent_chat import (  # noqa: E402
@@ -61,6 +65,8 @@ def build_app() -> FastAPI:
     state.mkdir(parents=True, exist_ok=True)
     # 家目录根：默认放在项目内 data/home，可用 MULTIBOT_HOME 换到别处。
     home_base = Path(os.environ.get("MULTIBOT_HOME") or (DATA / "home"))
+    # 产物根先建出来：生产组第一次出片时，路径已经在那儿，不用它自己猜。
+    MEDIA.mkdir(parents=True, exist_ok=True)
 
     scanner = AgentCliScanner()
     installs = InstallManager()
@@ -87,7 +93,8 @@ def build_app() -> FastAPI:
 
     # 生产小组：预设包 + 一次铺出全部成员。宿主只认 preset.json，不认具体工位。
     # 传连接器进去只为「建完组问一句通道就绪没有」，缺件只提醒、不拦建组。
-    crews = CrewStore(DATA, bots=bot_store, caps=capabilities, connectors=connectors, project_root=ROOT)
+    crews = CrewStore(DATA, bots=bot_store, caps=capabilities, connectors=connectors,
+                      project_root=ROOT, media_root=MEDIA)
 
     def _role_of(bot_id: str) -> str:
         """角色只有一份真相：家目录里的 SOUL.md；家还没建时退回配置里的 task。"""

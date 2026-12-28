@@ -37,20 +37,92 @@ import json
 import shutil
 import sqlite3
 import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import quote
+
+# 本文件开了 ``from __future__ import annotations``，注解在模块全局里求值。
+# FastAPI 认 ``Request`` 靠的就是这个名字在全局可见 —— 只在函数里 import 会被当成
+# 一个必填的 query 参数，所以这一条必须放在模块层。
+from fastapi import Request  # noqa: E402
 
 # 扫目录时默认认的扩展名。想认新的就往这里加，或在调用时传 kinds。
 DEFAULT_KINDS: dict[str, str] = {
     ".mp4": "video", ".mov": "video", ".mkv": "video", ".webm": "video",
     ".jpg": "image", ".jpeg": "image", ".png": "image", ".webp": "image",
     ".mp3": "audio", ".wav": "audio", ".m4a": "audio",
-    ".txt": "text", ".md": "text",
+    # 编导稿与字幕也是资产：按规范落在 job 目录里的 script.json / sub/*.srt
+    # 要能被"整套收"进来，否则扫一遍会正好漏掉最该沉淀的那两份文本。
+    ".txt": "text", ".md": "text", ".srt": "text", ".vtt": "text", ".json": "text",
 }
 
 VIDEO_KINDS = {"video"}
 AUDIO_KINDS = {"audio"}
+
+# 直出原文件时认的类型。宁可按纯文本给（浏览器就地显示中文），也别给
+# application/octet-stream —— 那会变成"下载"而不是"打开"。
+MEDIA_TYPES: dict[str, str] = {
+    ".mp4": "video/mp4", ".mov": "video/quicktime", ".m4v": "video/mp4",
+    ".mkv": "video/x-matroska", ".webm": "video/webm",
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+    ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp",
+    ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
+    ".aac": "audio/aac", ".flac": "audio/flac",
+    ".txt": "text/plain; charset=utf-8", ".md": "text/plain; charset=utf-8",
+    ".srt": "text/plain; charset=utf-8", ".json": "application/json; charset=utf-8",
+    ".csv": "text/plain; charset=utf-8",
+}
+
+
+def media_type_of(path: str | Path) -> str:
+    return MEDIA_TYPES.get(Path(str(path)).suffix.lower(), "application/octet-stream")
+
+
+def parse_range(header: str, size: int) -> tuple[int, int] | None:
+    """``bytes=a-b`` → (a, b)。给不了就不管，整段发。
+
+    只支持单段：播放器要拖进度条时发的就是单段，多段 ranges 极少见，
+    真遇到按整段回也不会坏。
+    """
+    text = (header or "").strip().lower()
+    if not text.startswith("bytes=") or size <= 0:
+        return None
+    spec = text[6:].split(",")[0].strip()
+    if "-" not in spec:
+        return None
+    first, last = spec.split("-", 1)
+    try:
+        if not first:
+            n = int(last)
+            if n <= 0:
+                return None
+            return max(0, size - n), size - 1
+        start = int(first)
+        end = int(last) if last else size - 1
+    except ValueError:
+        return None
+    if start >= size:
+        return None
+    return start, min(end, size - 1)
+
+
+def reveal_in_folder(path: str | Path) -> tuple[bool, str]:
+    """在系统文件管理器里定位这个文件。只在"后端和用户在同一个桌面"时成立。"""
+    p = Path(str(path))
+    if not p.exists():
+        return False, "文件不在了"
+    try:
+        if sys.platform.startswith("win"):
+            subprocess.Popen(["explorer", f"/select,{p}"], close_fds=True)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", str(p)])
+        else:
+            subprocess.Popen(["xdg-open", str(p if p.is_dir() else p.parent)])
+    except OSError as exc:
+        return False, f"打不开文件管理器：{exc}"
+    return True, ""
 
 SCHEMA = """
 create table if not exists asset (
@@ -658,8 +730,8 @@ class AssetsStore:
 
 def attach_asset_routes(app, *, store: AssetsStore) -> None:
     """把资产索引挂到 FastAPI 上。前端只认这几条路，不认库长什么样。"""
-    from fastapi import Body, HTTPException, Query
-    from fastapi.responses import FileResponse
+    from fastapi import Body, HTTPException, Query, Request
+    from fastapi.responses import FileResponse, StreamingResponse
 
     @app.post("/ai/assets/ingest")
     def ingest(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
@@ -733,6 +805,61 @@ def attach_asset_routes(app, *, store: AssetsStore) -> None:
         if not path:
             raise HTTPException(status_code=404, detail={"code": "no_thumb", "msg": "生成不了封面"})
         return FileResponse(path, media_type="image/jpeg")
+
+    @app.get("/ai/assets/{asset_id}/raw")
+    def raw(asset_id: str, request: Request, dl: bool = False):
+        """原文件直出。带 Range，视频能拖进度条；``dl=1`` 变成下载。
+
+        面板是网页，不能拿 ``file://`` 打开本机文件，所以"看原件"必须走这条路。
+        本地和云端同一套：云端只是慢在带宽上，不用另一套实现。
+        """
+        try:
+            row = store.get(asset_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail={"code": "no_asset", "msg": "没有这条素材"})
+        src = Path(str(row.get("path") or ""))
+        if not src.is_file():
+            raise HTTPException(status_code=404,
+                                detail={"code": "no_file", "msg": "原文件不在了（可能被移动或删除）"})
+        size = src.stat().st_size
+        mtype = media_type_of(src)
+        headers: dict[str, str] = {
+            "Accept-Ranges": "bytes",
+            # inline 才能就地预览；文件名走 RFC 5987，中文名不会乱码。
+            "Content-Disposition": f"{'attachment' if dl else 'inline'}; filename*=UTF-8''{quote(src.name)}",
+        }
+        span = parse_range(request.headers.get("range") or "", size)
+        if span is None:
+            return FileResponse(str(src), media_type=mtype, headers=headers)
+        start, end = span
+        length = end - start + 1
+
+        def body():
+            with src.open("rb") as fh:
+                fh.seek(start)
+                left = length
+                while left > 0:
+                    chunk = fh.read(min(512 * 1024, left))
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+                    yield chunk
+
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        headers["Content-Length"] = str(length)
+        return StreamingResponse(body(), status_code=206, media_type=mtype, headers=headers)
+
+    @app.post("/ai/assets/{asset_id}/reveal")
+    def reveal(asset_id: str) -> dict[str, Any]:
+        """在文件管理器里选中这个文件。桌面端专属，云端调用就是"打不开"。"""
+        try:
+            row = store.get(asset_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail={"code": "no_asset", "msg": "没有这条素材"})
+        ok, msg = reveal_in_folder(str(row.get("path") or ""))
+        if not ok:
+            raise HTTPException(status_code=400, detail={"code": "no_reveal", "msg": msg})
+        return {"ok": True, "path": row.get("path")}
 
     @app.post("/ai/assets/{asset_id}/tag")
     def add_tag(asset_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:

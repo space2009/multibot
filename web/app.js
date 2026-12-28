@@ -315,6 +315,11 @@ document.addEventListener(
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   hidePop();
+  const view = $("#assetView");
+  if (view && !view.hidden) {
+    closeAssetView();
+    return;
+  }
   const dlg = document.querySelector("dialog[open]");
   if (dlg) closeDlg(dlg);
 });
@@ -4815,9 +4820,67 @@ function renderAssets() {
   }
 }
 
+/* ---------------- 预览：看原件 ---------------- */
+
+let assetViewId = "";
+
+function closeAssetView() {
+  const box = $("#assetView");
+  if (!box) return;
+  box.hidden = true;
+  assetViewId = "";
+  const body = $("#assetViewBody");
+  if (body) body.innerHTML = "";
+}
+
+async function openAssetView(id) {
+  const box = $("#assetView");
+  const body = $("#assetViewBody");
+  if (!box || !body || !id) return;
+  assetViewId = id;
+  const raw = `/ai/assets/${encodeURIComponent(id)}/raw`;
+  $("#assetViewName").textContent = "读取中…";
+  $("#assetViewPath").textContent = "";
+  $("#btnAssetDownload").setAttribute("href", raw + "?dl=1");
+  box.hidden = false;
+  body.innerHTML = `<div class="asset-view-empty">读取中…</div>`;
+  try {
+    const row = await api(`/ai/assets/${encodeURIComponent(id)}`);
+    if (assetViewId !== id) return;
+    $("#assetViewName").textContent = String(row.path || row.id || "").split(/[\\/]/).pop() || row.id;
+    $("#assetViewPath").textContent = row.path || "";
+    const kind = row.kind || "file";
+    if (kind === "image") {
+      body.innerHTML = `<img src="${raw}" alt="" />`;
+    } else if (kind === "video") {
+      body.innerHTML = `<video controls autoplay src="${raw}"></video>`;
+    } else if (kind === "audio") {
+      body.innerHTML = `<audio controls src="${raw}"></audio>`;
+    } else if (kind === "text") {
+      // 文本就地看：只取前 20 万字符，超大文件不往浏览器里灌
+      const text = await fetch(raw).then((r) => r.text());
+      if (assetViewId !== id) return;
+      body.innerHTML = `<pre>${escapeHtml(text.slice(0, 200000))}</pre>`;
+    } else {
+      body.innerHTML = `<div class="asset-view-empty">这个类型浏览器里放不了。<br />点上面的「下载」，或「在文件夹中显示」。</div>`;
+    }
+  } catch (err) {
+    if (assetViewId !== id) return;
+    body.innerHTML = `<div class="asset-view-empty">打不开：${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function revealAsset() {
+  if (!assetViewId) return;
+  try {
+    await post(`/ai/assets/${encodeURIComponent(assetViewId)}/reveal`, {});
+  } catch (err) {
+    toast(`打不开文件管理器：${err.message}`);
+  }
+}
+
 async function loadAssets() {
-  if (assetState.busy) return;
-  assetState.busy = true;
+  if (assetState.busy) return;  assetState.busy = true;
   $("#assetGrid").innerHTML = `<div class="empty" style="grid-column:1/-1"><span>读取中…</span></div>`;
   try {
     const p = new URLSearchParams();
@@ -4916,6 +4979,30 @@ function bindAssetPane() {
     form.addEventListener("submit", (e) => {
       e.preventDefault();
       assetIngest();
+    });
+  }
+  // 点封面看原件：卡片整块可点，缩略图是 result，不是入口本身
+  const grid = $("#assetGrid");
+  if (grid) {
+    grid.addEventListener("click", (e) => {
+      const card = e.target instanceof Element ? e.target.closest(".asset-card") : null;
+      if (card) openAssetView(card.dataset.id);
+    });
+  }
+  const reveal = $("#btnAssetReveal");
+  if (reveal) reveal.addEventListener("click", revealAsset);
+  const close = $("#btnAssetViewClose");
+  if (close) close.addEventListener("click", closeAssetView);
+  const view = $("#assetView");
+  if (view) {
+    // 点背景关；按在面板里松手落到背景不算（和 dialog 同一套手感）
+    let downOnBackdrop = false;
+    view.addEventListener("pointerdown", (e) => {
+      downOnBackdrop = e.target === view;
+    });
+    view.addEventListener("click", (e) => {
+      if (downOnBackdrop && e.target === view) closeAssetView();
+      downOnBackdrop = false;
     });
   }
 }

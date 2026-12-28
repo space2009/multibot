@@ -132,6 +132,7 @@ class CrewStore:
         connectors: Any = None,
         project_root: str | Path | None = None,
         catalog_url: str = "",
+        media_root: str | Path | None = None,
     ) -> None:
         data = Path(data_dir)
         self.base = data / "extras" / "crews"
@@ -147,6 +148,8 @@ class CrewStore:
         self.root = Path(project_root) if project_root else Path(__file__).resolve().parent.parent
         self.local_catalog = self.root / "capabilities" / "crew-catalog.json"
         self.catalog_url = str(catalog_url or DEFAULT_CREW_CATALOG)
+        # 产物根：全组唯一落点。缺省跟数据目录走，由外层传进来的那份为准。
+        self.media_root = Path(media_root) if media_root else (data / "media")
 
     # ---------------------------------------------------------------- 状态
 
@@ -582,9 +585,22 @@ class CrewStore:
                 lines.append(line)
         lines += [
             "",
-            "## 产物目录",
+            "## 产物目录（唯一落点，别写在自己家里）",
             "",
-            f"`artifacts/{crew['name']}/<日期>/`：script.json、vo/、media/、sub/、final.mp4",
+            f"根：`{self.media_root}`；这一场用 `{self.media_root}\\<product_id>\\<job_id>\\`。",
+            "job 开工时定一次，全组照这一份写，别各存各的：",
+            "",
+            "- `script.json`：编导稿（shots[].id / vo / prompt）",
+            "- `vo/<shot-id>.wav`：配音",
+            "- `img/<shot-id>.png`：生图",
+            "- `clip/<shot-id>.mp4`：镜头",
+            "- `sub/<shot-id>.srt`：字幕",
+            "- `final.mp4`：成片",
+            "",
+            "收工前把整场收进资产库（扫目录幂等，重扫只补不重复）：",
+            "`multibot assets add --path <这个 job 目录> --product <product_id>`；"
+            "成片单独置审：`multibot assets add --path <job>/final.mp4 --product <product_id> "
+            "--job <job_id> --status review`。",
             "",
             "## 顺序",
             "",

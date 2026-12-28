@@ -546,6 +546,24 @@
 </dialog>
 <datalist id="assetProductList"></datalist>
 
+<!-- ============ 资产预览：看原件 ============ -->
+<div class="asset-view" id="assetView" hidden>
+  <div class="asset-view-panel" role="dialog" aria-label="素材预览">
+    <div class="asset-view-bar">
+      <div class="asset-view-title">
+        <strong id="assetViewName">—</strong>
+        <span id="assetViewPath" class="asset-view-path"></span>
+      </div>
+      <div class="asset-view-tools">
+        <button type="button" class="btn ghost" id="btnAssetReveal" title="在系统文件管理器里定位这个文件（仅桌面端）">在文件夹中显示</button>
+        <a class="btn ghost" id="btnAssetDownload" href="#" download>下载</a>
+        <button type="button" class="btn ghost" id="btnAssetViewClose" title="关闭（Esc）">关闭</button>
+      </div>
+    </div>
+    <div class="asset-view-body" id="assetViewBody"></div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 <datalist id="modelList"></datalist>
 

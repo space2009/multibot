@@ -473,6 +473,56 @@ def _mask(value: str) -> str:
     return text[:4] + "…" + text[-4:]
 
 
+def _do_assets(ns: argparse.Namespace) -> str:
+    """把产物收进资产库。目录按整套扫，单文件收一条。
+
+    记账这件事只在这一处发生，不在每个工位各写一遍：文件按目录规范落好，
+    收工扫一次就够了，而且扫一百次结果一样（同指纹只会补空，不会长出重复）。
+    """
+    raw = str(getattr(ns, "path", "") or "").strip()
+    if not raw:
+        raise ToolError("得给 --path（一个文件，或一个 job 目录）")
+    target = Path(raw).expanduser()
+    if not target.exists():
+        raise ToolError(f"没有这个路径：{raw}")
+    product = str(getattr(ns, "product", "") or "").strip()
+    if target.is_dir():
+        res = _call("POST", "/ai/assets/scan", {
+            "root": str(target),
+            "product_id": product,
+            "recursive": True,
+        })
+        res = res if isinstance(res, dict) else {}
+        return _line(
+            "收进", str(res.get("added") or 0), "条 · 跳过", str(res.get("skipped") or 0),
+            "· 失败", str(res.get("failed") or 0),
+            ("· 归到 " + product) if product else "· 未归产品",
+        )
+    origin: dict[str, Any] = {"bot": caller_bot()}
+    job = str(getattr(ns, "job", "") or "").strip()
+    shot = str(getattr(ns, "shot", "") or "").strip()
+    if job:
+        origin["job"] = job
+    if shot:
+        origin["shot"] = shot
+    row = _call("POST", "/ai/assets/ingest", {
+        "path": str(target),
+        "product_id": product,
+        "kind": str(getattr(ns, "kind", "") or "").strip(),
+        "origin": origin,
+    })
+    row = row if isinstance(row, dict) else {}
+    aid = str(row.get("id") or "")
+    status = str(getattr(ns, "status", "") or "").strip()
+    if aid and status:
+        _call("PATCH", f"/ai/assets/{aid}", {"status": status})
+    return _line("收了", aid or "？", "·", str(row.get("kind") or ""),
+                 "·", str(row.get("bytes") or 0), "字节",
+                 "·", product or "未归产品",
+                 ("· " + job) if job else "",
+                 ("· 置 " + status) if status else "")
+
+
 # scope: bot = 只有 bot（depth 0）；worker = 只有 worker（depth>=1）
 # also = 除了本层，再放开给另一层（出图这件事 bot 和 worker 都得能做）
 SPECS: list[dict[str, Any]] = [
@@ -665,6 +715,24 @@ SPECS: list[dict[str, Any]] = [
             ("--id", {"help": "连接器 id，例如 ark / bailian / jimeng / qianchuan"}),
         ],
         "run": _do_conn,
+    },
+    {
+        "name": "assets",
+        "scope": "bot",
+        "also": "worker",
+        "usage": 'assets add --path <文件或 job 目录> [--product 产品号] [--job 场次号] [--shot 镜头号] '
+                 '[--kind image|video|audio|text] [--status draft|review|approved]',
+        "summary": "把产物收进资产库：给目录就整套扫，给文件就收一条；带 --product 才算归户",
+        "args": [
+            ("verb", {"nargs": "?", "default": "add", "choices": ["add"], "help": "现在只有 add"}),
+            ("--path", {"required": True, "help": "要收的文件，或整个 job 目录"}),
+            ("--product", {"help": "产品号（目录名里的 {product_id}），不带就是暂未归户"}),
+            ("--job", {"help": "场次号（目录名里的 {job_id}），写进 origin 便于归因"}),
+            ("--shot", {"help": "镜头号，细分到镜头才谈得上单镜头返工"}),
+            ("--kind", {"help": "单文件时强制类型；不给就按扩展名认"}),
+            ("--status", {"choices": ["draft", "review", "approved"], "help": "收完置什么状态，默认 draft"}),
+        ],
+        "run": _do_assets,
     },
 ]
 

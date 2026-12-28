@@ -1672,3 +1672,48 @@ select {
   padding: 8px 20px 12px; font-size: 12px; color: var(--ink-3);
   border-top: 1px solid var(--line);
 }
+
+/* ---------- 资产预览（看原件） ---------- */
+.asset-card { cursor: zoom-in; }
+.asset-view {
+  position: fixed; inset: 0; z-index: 60;
+  background: rgba(0, 0, 0, .55);
+  display: flex; align-items: center; justify-content: center;
+  padding: 4vh 4vw;
+}
+.asset-view-panel {
+  width: min(1100px, 100%); height: min(86vh, 900px);
+  background: var(--bg); border-radius: var(--r-lg);
+  box-shadow: 0 24px 80px rgba(0, 0, 0, .35), inset 0 0 0 1px var(--line);
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.asset-view-bar {
+  display: flex; align-items: center; gap: 12px;
+  padding: 10px 12px 10px 16px; border-bottom: 1px solid var(--line);
+}
+.asset-view-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.asset-view-title strong {
+  font-size: 13px; color: var(--ink); font-weight: 600;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.asset-view-path {
+  font-size: 11px; color: var(--ink-3);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  direction: rtl; text-align: left;
+}
+.asset-view-tools { display: flex; align-items: center; gap: 6px; flex: none; }
+.asset-view-tools a.btn { text-decoration: none; }
+.asset-view-body {
+  flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
+  padding: 16px; background: var(--raised); overflow: auto;
+}
+.asset-view-body img,
+.asset-view-body video { max-width: 100%; max-height: 100%; display: block; border-radius: var(--r-sm); }
+.asset-view-body audio { width: min(520px, 100%); }
+.asset-view-body pre {
+  flex: 1 1 auto; align-self: stretch; margin: 0; padding: 14px 16px;
+  background: var(--bg); border-radius: var(--r-sm); box-shadow: inset 0 0 0 1px var(--line);
+  font-size: 12.5px; line-height: 1.7; color: var(--ink-2);
+  white-space: pre-wrap; word-break: break-word; overflow: auto;
+}
+.asset-view-empty { font-size: 12.5px; color: var(--ink-3); text-align: center; line-height: 1.9; }
