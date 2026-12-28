@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -474,11 +475,22 @@ def _mask(value: str) -> str:
 
 
 def _do_assets(ns: argparse.Namespace) -> str:
-    """把产物收进资产库。目录按整套扫，单文件收一条。
+    """资产库的四个动作：收素材、建品牌、建产品、把旧号换到正式产品号上。
 
     记账这件事只在这一处发生，不在每个工位各写一遍：文件按目录规范落好，
     收工扫一次就够了，而且扫一百次结果一样（同指纹只会补空，不会长出重复）。
+
+    产品号由后端发（b01-P0001），这里不接受"人编一个号"：产品叫什么就传名字，
+    传了 ``--brand`` 就顺手把品牌和产品建出来，拿回号再归户。
     """
+    verb = str(getattr(ns, "verb", "") or "add").strip() or "add"
+    if verb == "brand":
+        return _assets_brand(ns)
+    if verb == "product":
+        return _assets_product(ns)
+    if verb == "rehome":
+        return _assets_rehome(ns)
+
     raw = str(getattr(ns, "path", "") or "").strip()
     if not raw:
         raise ToolError("得给 --path（一个文件，或一个 job 目录）")
@@ -486,6 +498,16 @@ def _do_assets(ns: argparse.Namespace) -> str:
     if not target.exists():
         raise ToolError(f"没有这个路径：{raw}")
     product = str(getattr(ns, "product", "") or "").strip()
+    brand = str(getattr(ns, "brand", "") or "").strip()
+    made = ""
+    made_new = False
+    if brand and product and not _looks_like_product_id(product):
+        row = _call("POST", "/ai/assets/products", {"brand": brand, "name": product})
+        row = row if isinstance(row, dict) else {}
+        if row.get("product_id"):
+            made = str(row["product_id"])
+            made_new = not row.get("existed")
+            product = made
     if target.is_dir():
         res = _call("POST", "/ai/assets/scan", {
             "root": str(target),
@@ -497,6 +519,7 @@ def _do_assets(ns: argparse.Namespace) -> str:
             "收进", str(res.get("added") or 0), "条 · 跳过", str(res.get("skipped") or 0),
             "· 失败", str(res.get("failed") or 0),
             ("· 归到 " + product) if product else "· 未归产品",
+            ("（" + ("新建产品号 " if made_new else "已有产品号 ") + made + "）") if made else "",
         )
     origin: dict[str, Any] = {"bot": caller_bot()}
     job = str(getattr(ns, "job", "") or "").strip()
@@ -519,8 +542,69 @@ def _do_assets(ns: argparse.Namespace) -> str:
     return _line("收了", aid or "？", "·", str(row.get("kind") or ""),
                  "·", str(row.get("bytes") or 0), "字节",
                  "·", product or "未归产品",
+             ("（" + ("新建产品号 " if made_new else "已有产品号 ") + made + "）") if made else "",
                  ("· " + job) if job else "",
                  ("· 置 " + status) if status else "")
+
+
+def _looks_like_product_id(text: str) -> bool:
+    return bool(re.fullmatch(r"b\d+-P\d+", str(text or "").strip()))
+
+
+def _assets_brand(ns: argparse.Namespace) -> str:
+    name = str(getattr(ns, "name", "") or "").strip()
+    if not name:
+        data = _call("GET", "/ai/assets/brands")
+        rows = data.get("rows") or [] if isinstance(data, dict) else []
+        if not rows:
+            return "还没有品牌。要加：multibot assets brand --name <品牌名>"
+        lines = []
+        for b in rows:
+            lines.append(_line(str(b.get("brand_id")), str(b.get("name")),
+                               "·", f"{len(b.get('products') or [])} 个产品 · {b.get('count') or 0} 条素材"))
+            for p in b.get("products") or []:
+                lines.append("    " + _line(str(p.get("product_id")), str(p.get("name")),
+                                            "·", f"{p.get('count') or 0} 条"))
+        return "\n".join(lines)
+    row = _call("POST", "/ai/assets/brands", {"name": name})
+    row = row if isinstance(row, dict) else {}
+    return _line("品牌", str(row.get("brand_id") or "？"), str(row.get("name") or name),
+                 "（已存在）" if row.get("existed") else "（新建）")
+
+
+def _assets_product(ns: argparse.Namespace) -> str:
+    brand = str(getattr(ns, "brand", "") or "").strip()
+    name = str(getattr(ns, "name", "") or "").strip()
+    if not name:
+        data = _call("GET", "/ai/assets/products")
+        rows = data.get("rows") or [] if isinstance(data, dict) else []
+        if not rows:
+            return "还没有产品号。要建：multibot assets product --brand <品牌名> --name <产品名>"
+        return "\n".join(
+            _line(str(r.get("product_id")), str(r.get("brand_name") or "—"), "/",
+                  str(r.get("name") or "（未登记）"), "·", f"{r.get('count') or 0} 条")
+            for r in rows)
+    if not brand:
+        raise ToolError("得给 --brand（品牌名或品牌号），产品号由品牌号发出来")
+    row = _call("POST", "/ai/assets/products", {
+        "brand": brand, "name": name,
+        "category": str(getattr(ns, "category", "") or "").strip(),
+    })
+    row = row if isinstance(row, dict) else {}
+    return _line("产品", str(row.get("product_id") or "？"), str(row.get("brand_name") or brand),
+                 "/", str(row.get("name") or name),
+                 "（已存在）" if row.get("existed") else "（新建）")
+
+
+def _assets_rehome(ns: argparse.Namespace) -> str:
+    src = str(getattr(ns, "from_id", "") or "").strip()
+    dst = str(getattr(ns, "to_id", "") or "").strip()
+    if not src or not dst:
+        raise ToolError("得给 --from 旧产品号 和 --to 产品号或产品名")
+    row = _call("POST", "/ai/assets/products/rehome", {"from": src, "to": dst})
+    row = row if isinstance(row, dict) else {}
+    return _line("换户", src, "→", str(row.get("to") or dst),
+                 "·", f"{row.get('moved') or 0} 条改到新号")
 
 
 # scope: bot = 只有 bot（depth 0）；worker = 只有 worker（depth>=1）
@@ -720,13 +804,24 @@ SPECS: list[dict[str, Any]] = [
         "name": "assets",
         "scope": "bot",
         "also": "worker",
-        "usage": 'assets add --path <文件或 job 目录> [--product 产品号] [--job 场次号] [--shot 镜头号] '
-                 '[--kind image|video|audio|text] [--status draft|review|approved]',
-        "summary": "把产物收进资产库：给目录就整套扫，给文件就收一条；带 --product 才算归户",
+        "usage": 'assets add --path <文件或 job 目录> [--brand 品牌名 --product 产品名] [--job 场次号] '
+                 '[--shot 镜头号] [--kind image|video|audio|text] [--status draft|review|approved]\n'
+                 'assets brand [--name 品牌名]\n'
+                 'assets product [--brand 品牌名 --name 产品名 [--category 类目]]\n'
+                 'assets rehome --from 旧产品号 --to 产品号或产品名',
+        "summary": "资产库四件事：收素材（给目录整套扫、给文件收一条）、建品牌、建产品号、把旧号换到正式产品号上。"
+                   "产品号由后端发（b01-P0001），不要自己编号；产品叫什么就传什么",
         "args": [
-            ("verb", {"nargs": "?", "default": "add", "choices": ["add"], "help": "现在只有 add"}),
-            ("--path", {"required": True, "help": "要收的文件，或整个 job 目录"}),
-            ("--product", {"help": "产品号（目录名里的 {product_id}），不带就是暂未归户"}),
+            ("verb", {"nargs": "?", "default": "add",
+                      "choices": ["add", "brand", "product", "rehome"],
+                      "help": "默认 add（收素材）"}),
+            ("--path", {"help": "add 用：要收的文件，或整个 job 目录"}),
+            ("--brand", {"help": "品牌名（add 时给了就顺手建品牌与产品）"}),
+            ("--product", {"help": "add 用：产品号或产品名；不带就是暂未归户"}),
+            ("--name", {"help": "brand / product 用：品牌名或产品名"}),
+            ("--category", {"help": "product 用：类目，可空"}),
+            ("--from-id", {"help": "rehome 用：要换下来的旧产品号"}),
+            ("--to-id", {"help": "rehome 用：换到哪个产品号（或产品名）"}),
             ("--job", {"help": "场次号（目录名里的 {job_id}），写进 origin 便于归因"}),
             ("--shot", {"help": "镜头号，细分到镜头才谈得上单镜头返工"}),
             ("--kind", {"help": "单文件时强制类型；不给就按扩展名认"}),

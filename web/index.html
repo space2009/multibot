@@ -520,18 +520,22 @@
     </label>
     <div class="grid2">
       <label class="field">
-        <span>归到哪个产品（可空 = 先不归户）</span>
-        <input name="product_id" list="assetProductList" placeholder="例如 b01-P0001" />
+        <span>品牌（可空；新品牌填名字就行，编号后端发）</span>
+        <input name="brand" list="assetBrandList" placeholder="例如 瑜然美" />
       </label>
       <label class="field">
-        <span>口径</span>
-        <select name="mode">
-          <option value="auto" selected>自动：目录就扫、文件就收</option>
-          <option value="scan">只扫目录</option>
-          <option value="file">只收单文件</option>
-        </select>
+        <span>产品（可空 = 先不归户；填产品名会自动建号）</span>
+        <input name="product_id" list="assetProductList" placeholder="例如 氨甲环酸美白淡斑霜" />
       </label>
     </div>
+    <label class="field">
+      <span>口径</span>
+      <select name="mode">
+        <option value="auto" selected>自动：目录就扫、文件就收</option>
+        <option value="scan">只扫目录</option>
+        <option value="file">只收单文件</option>
+      </select>
+    </label>
     <label class="check">
       <input type="checkbox" name="recursive" checked />
       <span>目录递归扫子文件夹</span>
@@ -545,6 +549,7 @@
   </form>
 </dialog>
 <datalist id="assetProductList"></datalist>
+<datalist id="assetBrandList"></datalist>
 
 <!-- ============ 资产预览：看原件 ============ -->
 <div class="asset-view" id="assetView" hidden>

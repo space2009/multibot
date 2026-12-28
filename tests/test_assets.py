@@ -149,6 +149,41 @@ def main() -> int:
     assert old_store.count() == 1
     print("14 老库补列 OK")
 
+    # 15. 品牌与产品号：号由后端发，同名不重复发号
+    br = store.create_brand("瑜然美")
+    assert br["brand_id"] == "b01", br
+    assert store.create_brand("瑜然美")["existed"] is True
+    p1 = store.create_product(brand="瑜然美", name="氨甲环酸美白淡斑霜", category="面霜")
+    assert p1["product_id"] == "b01-P0001", p1
+    p1b = store.create_product(brand="b01", name="氨甲环酸美白淡斑霜")
+    assert p1b["existed"] is True and p1b["product_id"] == "b01-P0001", p1b
+    p2 = store.create_product(brand="b01", name="烟酰胺精华")
+    assert p2["product_id"] == "b01-P0002", p2
+    print("15 品牌/产品号 OK", br, p1["product_id"], p2["product_id"])
+
+    # 16. 归户认名字、认得「品牌-产品名」，落库统一存号
+    assert store.resolve_product("氨甲环酸美白淡斑霜") == "b01-P0001"
+    assert store.resolve_product("瑜然美-氨甲环酸美白淡斑霜") == "b01-P0001"
+    assert store.resolve_product("b01-P0002") == "b01-P0002"
+    assert store.resolve_product("没建过的旧值") == "没建过的旧值"
+    by_name = store.ingest(path=str(b), product_id="烟酰胺精华")
+    assert by_name["product_id"] == "b01-P0002", by_name
+    print("16 产品名归户 OK", by_name["product_id"])
+
+    # 17. rehome：早期手工写的旧值（现在也认不出来的那种）整体换到正式产品号上
+    store.patch(row["id"], product_id="手工旧号-面霜A")
+    moved = store.rehome_product("手工旧号-面霜A", "b01-P0001")
+    assert moved["moved"] == 1 and moved["to"] == "b01-P0001", moved
+    assert store.get(row["id"])["product_id"] == "b01-P0001"
+    prods = store.products()["rows"]
+    ids = {r["product_id"]: r for r in prods}
+    assert ids["b01-P0001"]["count"] == 1 and ids["b01-P0001"]["registered"], ids["b01-P0001"]
+    assert ids["b01-P0001"]["brand_name"] == "瑜然美", ids["b01-P0001"]
+    assert all(r["registered"] for r in prods), "换完之后不该再有未建号的旧值"
+    brands = store.brands()["rows"]
+    assert brands[0]["brand_id"] == "b01" and len(brands[0]["products"]) == 2, brands
+    print("17 rehome + 品牌视图 OK", moved, [p["product_id"] for p in brands[0]["products"]])
+
     print("\nALL PASS")
     return 0
 

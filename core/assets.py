@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -60,6 +61,10 @@ DEFAULT_KINDS: dict[str, str] = {
 
 VIDEO_KINDS = {"video"}
 AUDIO_KINDS = {"audio"}
+
+# 编号只认形状，不认内容：b01、b07… 与 b01-P0003。号由后端发，人不用编。
+_BRAND_ID_RE = re.compile(r"b(\d+)")
+_PRODUCT_ID_RE = re.compile(r"(b\d+)-P(\d+)")
 
 # 直出原文件时认的类型。宁可按纯文本给（浏览器就地显示中文），也别给
 # application/octet-stream —— 那会变成"下载"而不是"打开"。
@@ -531,6 +536,8 @@ class AssetsStore:
         ``text`` 放口播稿 / 画面描述这类可搜文本，检索时一起匹配。
         ``thumb`` 默认关：扫目录时逐条抽帧太慢，交给 ``ensure_thumb`` 按需生成。
         """
+        # 归户传产品名也认：落库统一成产品号（认不出来的老值原样保留）
+        product_id = self.resolve_product(product_id) if product_id else ""
         p = Path(str(path)).expanduser()
         if not p.is_file():
             raise FileNotFoundError(str(path))
@@ -672,6 +679,9 @@ class AssetsStore:
         kind: str | None = None,
         product_id: str | None = None,
     ) -> dict[str, Any]:
+        if product_id is not None:
+            # 传产品名也认，落库只存编号（或库里在用的老值）
+            product_id = self.resolve_product(product_id)
         sets, args = [], []
         for col, val in (("status", status), ("cost", cost), ("text", text), ("kind", kind),
                          ("product_id", product_id)):
@@ -739,19 +749,151 @@ class AssetsStore:
                              (state, _now(), asset_id))
         return self.get(asset_id)
 
-    def products(self) -> dict[str, Any]:
-        """库里出现过哪些 product_id、各有几条资材：产品筛选下拉就靠它。
+    # -- 品牌 / 产品：编号一律由这里生成，代码里没有品牌名、也没有码表 ---------
+    # 人只提供两样东西：品牌叫什么、产品叫什么（都来自包装上的实物证据）。
+    # b01 / b01-P0001 这种号由后端发，谁都不用手工编，也就不会编错、不会撞号。
+    def _brand_row(self, conn: sqlite3.Connection, brand: str) -> sqlite3.Row | None:
+        tok = str(brand or "").strip()
+        if not tok:
+            return None
+        return (conn.execute("select brand_id, name from brand where brand_id = ?", (tok,)).fetchone()
+                or conn.execute("select brand_id, name from brand where lower(name) = lower(?)",
+                                (tok,)).fetchone())
 
-        不另建产品表：产品名与编码由业务侧（后端建产品时）生成并写进 asset，
-        资产索引只认这一个字段，不重复维护一份产品清单。
+    def _ensure_brand(self, conn: sqlite3.Connection, name: str) -> sqlite3.Row:
+        row = self._brand_row(conn, name)
+        if row is not None:
+            return row
+        n = 0
+        for (bid,) in conn.execute("select brand_id from brand").fetchall():
+            m = _BRAND_ID_RE.fullmatch(str(bid or ""))
+            if m:
+                n = max(n, int(m.group(1)))
+        bid = f"b{n + 1:02d}"
+        conn.execute("insert into brand (brand_id, name, status, created_at) values (?,?,?,?)",
+                     (bid, name, "active", _now()))
+        return conn.execute("select brand_id, name from brand where brand_id = ?", (bid,)).fetchone()
+
+    def create_brand(self, name: str) -> dict[str, Any]:
+        name = str(name or "").strip()
+        if not name:
+            raise ValueError("品牌名不能空")
+        with self._conn() as conn:
+            row = self._brand_row(conn, name)
+            if row is not None:
+                return {"brand_id": row["brand_id"], "name": row["name"], "existed": True}
+            row = self._ensure_brand(conn, name)
+            return {"brand_id": row["brand_id"], "name": row["name"], "existed": False}
+
+    def create_product(self, *, brand: str, name: str, category: str = "") -> dict[str, Any]:
+        """建一个产品号。品牌不存在就顺手建（品牌只是数据，多一个不算错）。"""
+        name = str(name or "").strip()
+        if not name:
+            raise ValueError("产品名不能空")
+        with self._conn() as conn:
+            brow = self._ensure_brand(conn, str(brand or "").strip())
+            hit = conn.execute("select product_id, name from product"
+                               " where brand_id = ? and lower(name) = lower(?)",
+                               (brow["brand_id"], name)).fetchone()
+            if hit is not None:
+                return {"product_id": hit["product_id"], "name": hit["name"],
+                        "brand_id": brow["brand_id"], "brand_name": brow["name"], "existed": True}
+            n = 0
+            for (pid,) in conn.execute("select product_id from product where brand_id = ?",
+                                       (brow["brand_id"],)).fetchall():
+                m = _PRODUCT_ID_RE.fullmatch(str(pid or ""))
+                if m:
+                    n = max(n, int(m.group(2)))
+            pid = f"{brow['brand_id']}-P{n + 1:04d}"
+            conn.execute("insert into product (product_id, brand_id, name, category, status, created_at)"
+                         " values (?,?,?,?,?,?)",
+                         (pid, brow["brand_id"], name, category or None, "active", _now()))
+            return {"product_id": pid, "name": name, "brand_id": brow["brand_id"],
+                    "brand_name": brow["name"], "existed": False}
+
+    def resolve_product(self, token: str) -> str:
+        """把「人说的话」换成产品号：认编码、认产品名、认「品牌-产品名」。
+
+        认不出来就原样返回 —— 库里已经在用的老值不能因为这次改名就失联。
+        """
+        tok = str(token or "").strip()
+        if not tok:
+            return ""
+        with self._conn() as conn:
+            hit = conn.execute("select product_id from product where product_id = ?", (tok,)).fetchone()
+            if hit is not None:
+                return hit[0]
+            hit = conn.execute("select product_id from product where lower(name) = lower(?)",
+                               (tok,)).fetchone()
+            if hit is not None:
+                return hit[0]
+            if "-" in tok:
+                bname, pname = tok.split("-", 1)
+                hit = conn.execute(
+                    "select p.product_id from product p join brand b on b.brand_id = p.brand_id"
+                    " where (b.brand_id = ? or lower(b.name) = lower(?)) and lower(p.name) = lower(?)",
+                    (bname.strip(), bname.strip(), pname.strip())).fetchone()
+                if hit is not None:
+                    return hit[0]
+        return tok
+
+    def rehome_product(self, src: str, dst: str) -> dict[str, Any]:
+        """把一个旧产品号下的素材整体换到正式产品号上（改名/建号后收尾用）。"""
+        s = str(src or "").strip()
+        d = self.resolve_product(dst)
+        if not s or not d:
+            raise ValueError("from / to 都得给")
+        with self._conn() as conn:
+            known = conn.execute("select 1 from product where product_id = ?", (d,)).fetchone()
+            if known is None and conn.execute("select 1 from asset where product_id = ?", (d,)).fetchone() is None:
+                raise KeyError(d)
+            n = conn.execute("update asset set product_id = ?, updated = ? where product_id = ?",
+                             (d, _now(), s)).rowcount
+        return {"from": s, "to": d, "moved": n}
+
+    def brands(self) -> dict[str, Any]:
+        """品牌 → 产品 → 条数。前端按品牌分组就靠这一份。"""
+        conn = self._conn()
+        try:
+            rows = []
+            for b in conn.execute("select brand_id, name, status from brand order by brand_id").fetchall():
+                prods = [{"product_id": r[0], "name": r[1], "count": r[2]}
+                         for r in conn.execute(
+                             "select p.product_id, p.name,"
+                             " (select count(*) from asset a where a.product_id = p.product_id)"
+                             " from product p where p.brand_id = ? order by p.product_id",
+                             (b["brand_id"],)).fetchall()]
+                rows.append({"brand_id": b["brand_id"], "name": b["name"], "status": b["status"],
+                             "products": prods,
+                             "count": sum(p["count"] for p in prods)})
+            return {"rows": rows}
+        finally:
+            conn.close()
+
+    def products(self) -> dict[str, Any]:
+        """产品筛选下拉：已建产品的都在（哪怕 0 条素材），库里在用的旧值也不藏。
+
+        ``registered=false`` 的那几行就是还没建产品号、但素材已经挂在某个
+        字符串下面的情况（例如按产品名手工写的第一批），提示一次 rehome 就干净了。
         """
         conn = self._conn()
         try:
-            rows = conn.execute(
-                "select product_id, count(*) c from asset"
-                " where product_id is not null and product_id != ''"
-                " group by product_id order by product_id").fetchall()
-            return {"rows": [{"product_id": r[0], "count": r[1]} for r in rows]}
+            rows = [{"product_id": r[0], "name": r[1] or "", "brand_id": r[2] or "",
+                     "brand_name": r[3] or "", "category": r[4] or "",
+                     "count": r[5], "registered": True}
+                    for r in conn.execute(
+                        "select p.product_id, p.name, p.brand_id, b.name, p.category,"
+                        " (select count(*) from asset a where a.product_id = p.product_id)"
+                        " from product p left join brand b on b.brand_id = p.brand_id"
+                        " order by p.brand_id, p.product_id").fetchall()]
+            for r in conn.execute(
+                    "select product_id, count(*) c from asset"
+                    " where product_id is not null and product_id != ''"
+                    " and product_id not in (select product_id from product)"
+                    " group by product_id order by product_id").fetchall():
+                rows.append({"product_id": r[0], "name": "", "brand_id": "", "brand_name": "",
+                             "category": "", "count": r[1], "registered": False})
+            return {"rows": rows}
         finally:
             conn.close()
 
@@ -943,6 +1085,36 @@ def attach_asset_routes(app, *, store: AssetsStore) -> None:
     @app.get("/ai/assets/products")
     def products() -> dict[str, Any]:
         return store.products()
+
+    @app.get("/ai/assets/brands")
+    def brands() -> dict[str, Any]:
+        return store.brands()
+
+    @app.post("/ai/assets/brands")
+    def create_brand(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            return store.create_brand(payload.get("name", ""))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"code": "bad_name", "msg": str(exc)})
+
+    @app.post("/ai/assets/products")
+    def create_product(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            return store.create_product(brand=payload.get("brand", ""),
+                                        name=payload.get("name", ""),
+                                        category=payload.get("category", "") or "")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"code": "bad_product", "msg": str(exc)})
+
+    @app.post("/ai/assets/products/rehome")
+    def rehome_product(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            return store.rehome_product(payload.get("from", ""), payload.get("to", ""))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"code": "bad_rehome", "msg": str(exc)})
+        except KeyError:
+            raise HTTPException(status_code=404,
+                                detail={"code": "no_product", "msg": "目标产品号不存在，先建产品"})
 
     @app.get("/ai/assets/{asset_id}")
     def get_asset(asset_id: str) -> dict[str, Any]:

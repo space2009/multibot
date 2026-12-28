@@ -4688,26 +4688,56 @@ function paintAssetNav() {
 function paintAssetHint() {
   const meta = ASSET_DOMAINS[assetState.domain];
   const bits = [meta.note, `${assetState.total} 条`];
-  if (assetState.product) bits.push("产品 " + assetState.product);
+  if (assetState.product) bits.push("产品 " + assetProductName(assetState.product));
   if (assetState.q) bits.push(`含「${assetState.q}」`);
   $("#assetHint").textContent = bits.join(" · ");
+}
+
+/* 产品下拉按品牌分组：品牌是数据，前端只认后端给的 brand_name，不写任何品牌名 */
+function assetProductLabel(row) {
+  if (!row.registered) return `${row.product_id}（${Number(row.count) || 0}·未建号）`;
+  const name = row.name || row.product_id;
+  return Number(row.count) ? `${name}（${Number(row.count) || 0}）` : name;
 }
 
 function paintAssetProductSelect() {
   const sel = $("#assetProduct");
   if (!sel) return;
   const all = assetState.domain === "product" ? "全部产品（只看已归户）" : "全部产品";
-  sel.innerHTML = `<option value="">${all}</option>` +
-    assetState.products
-      .map((r) => `<option value="${escapeHtml(r.product_id)}">${escapeHtml(r.product_id)}（${Number(r.count) || 0}）</option>`)
-      .join("");
+  const groups = new Map();
+  for (const row of assetState.products) {
+    const key = row.registered
+      ? (row.brand_name || row.brand_id || "未分品牌")
+      : "未建产品号（旧值）";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row);
+  }
+  const opts = [...groups]
+    .map(([label, rows]) => `<optgroup label="${escapeHtml(label)}">${
+      rows.map((r) => `<option value="${escapeHtml(r.product_id)}">${escapeHtml(assetProductLabel(r))}</option>`).join("")
+    }</optgroup>`)
+    .join("");
+  sel.innerHTML = `<option value="">${all}</option>` + opts;
   sel.value = assetState.product;
   const dl = $("#assetProductList");
   if (dl) {
     dl.innerHTML = assetState.products
-      .map((r) => `<option value="${escapeHtml(r.product_id)}"></option>`)
+      .map((r) => `<option value="${escapeHtml(r.product_id)}">${escapeHtml(assetProductLabel(r))}</option>`)
       .join("");
   }
+  const brands = [];
+  for (const row of assetState.products) {
+    if (row.registered && row.brand_name && !brands.includes(row.brand_name)) brands.push(row.brand_name);
+  }
+  const bdl = $("#assetBrandList");
+  if (bdl) bdl.innerHTML = brands.map((b) => `<option value="${escapeHtml(b)}"></option>`).join("");
+}
+
+/* 提示行里显示产品名而不是号：人看名字，机器认号 */
+function assetProductName(pid) {
+  const hit = assetState.products.find((r) => r.product_id === pid);
+  if (!hit) return pid;
+  return hit.registered ? (hit.name || pid) : pid;
 }
 
 /* 侧栏三个入口下面那行小字：数字来自库里，不是写死的 */
@@ -4781,7 +4811,7 @@ function assetCardHtml(row) {
   const dur = kind === "video" && row.duration ? `<span class="asset-dur">${fmtDuration(row.duration)}</span>` : "";
   const name = String(row.path || row.id || "").split(/[\\/]/).pop() || row.id;
   const sub = [ASSET_KIND_TEXT[kind] || kind];
-  if (row.product_id) sub.push(row.product_id);
+  if (row.product_id) sub.push(assetProductName(row.product_id));
   if (row.bytes) sub.push(`${Math.max(1, Math.round(Number(row.bytes) / 1024))} KB`);
   const st = row.status || "draft";
   const stHtml = `<span class="st-${escapeHtml(st)}">${escapeHtml(ASSET_STATUS_TEXT[st] || st)}</span>`;
@@ -5012,7 +5042,8 @@ async function assetIngest() {
   const form = $("#assetAddForm");
   if (!form) return;
   const path = String(form.elements.path.value || "").trim();
-  const productId = String(form.elements.product_id.value || "").trim();
+  let productId = String(form.elements.product_id.value || "").trim();
+  const brand = String(form.elements.brand.value || "").trim();
   const mode = form.elements.mode.value;
   const recursive = Boolean(form.elements.recursive.checked);
   const note = $("#assetAddNote");
@@ -5022,6 +5053,11 @@ async function assetIngest() {
   }
   note.textContent = "正在收…";
   try {
+    // 产品名 + 品牌 → 先让后端把产品号发出来，再按号归户（人不用编号）
+    if (brand && productId && !/^b\d+-P\d+$/.test(productId)) {
+      const made = await post("/ai/assets/products", { brand, name: productId });
+      if (made && made.product_id) productId = made.product_id;
+    }
     if (mode !== "file") {
       try {
         const res = await post("/ai/assets/scan", { root: path, recursive, product_id: productId });
