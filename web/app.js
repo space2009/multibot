@@ -341,9 +341,21 @@ $$("dialog.editor").forEach((dlg) => {
     e.preventDefault();
     closeDlg(dlg);
   });
-  // 点遮罩关闭：dialog 本体之外的点击落在 dialog 元素上
+  // 点遮罩关闭：dialog 本体之外的点击落在 dialog 元素上。
+  // 但按下和松开都必须在遮罩上才算数——否则在面板里按住拖动、松手落到遮罩，
+  // 浏览器会把 click 派发到两者的共同祖先（也就是 dialog），弹窗就被顺手关掉了。
+  let downOnBackdrop = false;
+  dlg.addEventListener(
+    "pointerdown",
+    (e) => {
+      downOnBackdrop = e.target === dlg;
+    },
+    true,
+  );
   dlg.addEventListener("click", (e) => {
-    if (e.target === dlg) closeDlg(dlg);
+    const fromBackdrop = downOnBackdrop;
+    downOnBackdrop = false;
+    if (e.target === dlg && fromBackdrop) closeDlg(dlg);
   });
   dlg.querySelectorAll("[data-close]").forEach((btn) => {
     btn.addEventListener("click", () => closeDlg(dlg));
