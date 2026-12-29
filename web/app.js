@@ -95,11 +95,15 @@ try {
 
 /* ---------------- 工具 ---------------- */
 
+// 令牌头：登录门（auth.js）装上之后每个请求都得带；没装就空对象（老页面/单元测试）。
+const authHeaders = () => (window.MBAuth ? window.MBAuth.headers() : {});
+
 async function api(path, options = {}) {
-  const res = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
-    ...options,
-  });
+  const opts = { ...options };
+  // 头要合并而不是让 options 整体顶掉：以前 options.headers 一并就会丢 Content-Type
+  opts.headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+  // 走登录门的 wrap：401 会自动换一次新会话再重试，换不到就摆登录页
+  const res = await (window.MBAuth ? window.MBAuth.wrap(path, opts) : fetch(path, opts));
   const type = res.headers.get("content-type") || "";
   if (!type.includes("application/json")) {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1503,7 +1507,7 @@ async function uploadFiles(files) {
         `/ai/chat/upload?botId=${encodeURIComponent(bot?.id || "")}&name=${encodeURIComponent(name)}`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/octet-stream" },
+          headers: { "Content-Type": "application/octet-stream", ...authHeaders() },
           body: file,
         }
       );
@@ -2212,7 +2216,7 @@ async function openLive(key, chatId, after = 0) {
   try {
     const res = await fetch(
       `/ai/chat/stream?chatId=${encodeURIComponent(chatId)}&after=${after}`,
-      { signal: ctrl.signal }
+      { signal: ctrl.signal, headers: { ...authHeaders() } }
     );
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     await readStream(res, (ev) => {
@@ -2954,7 +2958,7 @@ async function send() {
   try {
     const res = await fetch("/ai/chat", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...authHeaders() },
       body: JSON.stringify({
         botId: botId,
         message: text,
@@ -3067,7 +3071,7 @@ async function sendGroup() {
   try {
     const res = await fetch("/ai/groups/chat", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...authHeaders() },
       body: JSON.stringify({ groupId: gid, message: text }),
       signal: controller.signal,
     });
@@ -5211,6 +5215,11 @@ async function assetIngest() {
 /* ---------------- 启动 ---------------- */
 
 (async function boot() {
+  // 登录门先过：没登录就只挂遮罩，一行数据都不取（否则满屏 401 报错）
+  if (window.MBAuth) {
+    const ok = await window.MBAuth.ready();
+    if (!ok) return;
+  }
   initSideFolds();
   bindAssetPane();
   syncChips();

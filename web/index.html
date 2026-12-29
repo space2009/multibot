@@ -20,6 +20,10 @@
       </div>
       <div class="brand-name">多 Bot 协作</div>
       <div class="brand-sp"></div>
+      <button id="authUser" class="brand-user" type="button" hidden>
+        <span class="auth-dot"></span>
+        <span class="auth-name">已登录</span>
+      </button>
     </div>
 
     <div class="side-scroll">
@@ -580,8 +584,37 @@
 <div class="toast" id="toast"></div>
 <datalist id="modelList"></datalist>
 
+<!-- 登录门：没登录时盖住整个界面，app.js 的 boot 会 await MBAuth.ready() -->
+<div class="gate" id="authGate" hidden>
+  <form class="gate-card" autocomplete="on">
+    <div class="gate-mark">
+      <svg width="18" height="18" viewBox="0 0 14 14" fill="none">
+        <circle cx="4.2" cy="4.6" r="1.9" fill="currentColor" opacity=".95"/>
+        <circle cx="9.8" cy="4.6" r="1.9" fill="currentColor" opacity=".5"/>
+        <circle cx="7" cy="9.6" r="1.9" fill="currentColor" opacity=".72"/>
+      </svg>
+    </div>
+    <h1 class="gate-title">多 Bot 协作</h1>
+    <p class="gate-sub">用账号底座开通的账号登录</p>
+    <label class="gate-field">
+      <span>账号</span>
+      <input name="account" type="text" autocomplete="username" spellcheck="false" placeholder="例如 owner" />
+    </label>
+    <label class="gate-field">
+      <span>密码</span>
+      <input name="password" type="password" autocomplete="current-password" placeholder="••••••" />
+    </label>
+    <button class="gate-submit" type="submit">登录</button>
+    <p class="gate-note" role="status"></p>
+    <p class="gate-tip">账号由开发者开通，忘记密码请联系开发者；本机登录记录异常时点
+      <button class="gate-forget" type="button">清掉本机记录</button>。
+    </p>
+  </form>
+</div>
+
 <link rel="stylesheet" href="/web/vendor/hljs.css">
 <script src="/web/vendor/highlight.min.js"></script>
+<script src="/web/auth.js"></script>
 <script src="/web/app.js"></script>
 <script src="/web/notify.js"></script>
 <script src="/web/update.js"></script>

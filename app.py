@@ -48,6 +48,7 @@ os.environ.setdefault("MULTIBOT_LIBRARY", str(LIBRARY))
 MEDIA = LIBRARY / "成片"
 
 from core.agent_bots import AgentBotStore, attach_bot_routes  # noqa: E402
+from core.auth import AuthService, attach_auth_routes, install_auth_gate  # noqa: E402
 from core.agent_chat import (  # noqa: E402
     FIRST_RUN_KICKOFF,
     AgentChatService,
@@ -335,6 +336,12 @@ def build_app() -> FastAPI:
     app.state.notify = notify
     attach_asset_routes(app, store=assets)
     app.state.assets = assets
+
+    # 账号底座：登录 / 会话 / 验签都归它，云端地址不出后端。
+    # state 目录放本机 device-id 和离线宽限账本（auth-cache.json）。
+    auth = AuthService(state_dir=state)
+    attach_auth_routes(app, auth)
+    install_auth_gate(app, auth, worker_token=workers.token)
 
     @app.get("/ai/open", name="shell.open")
     def open_external(url: str = "") -> dict[str, object]:
