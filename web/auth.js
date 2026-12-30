@@ -197,7 +197,66 @@
     });
   }
 
-  /* ---------- 侧栏用户条 ---------- */
+  /* ---------- 左下账户入口（图标头像 + 昵称）+ 向上弹的只读面板 ---------- */
+  function panelEl() {
+    return document.getElementById("authPanel");
+  }
+
+  /* 套餐：licenses 里第一条还在有效期内的；都没有就是免费用户 */
+  function planText(s) {
+    const list = Array.isArray(s && s.licenses) ? s.licenses : [];
+    const now = Date.now();
+    const live = list.find((it) => {
+      if (!it || it.status !== "active") return false;
+      if (!it.end_at) return true;
+      const t = Date.parse(it.end_at);
+      return Number.isNaN(t) ? true : t > now;
+    });
+    return live && live.plan ? String(live.plan) : "免费用户";
+  }
+
+  /* 未读数是 notify.js 的全局 state 现算的，没有那个全局就当 0 */
+  function unreadTotal() {
+    try {
+      if (typeof state === "undefined" || !state || !state.unread) return 0;
+      return Object.values(state.unread).reduce((n, r) => n + (Number(r && r.count) || 0), 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  function paintTheme(panel) {
+    if (!panel) return;
+    const cur = window.MBTheme ? window.MBTheme.current() : "light";
+    panel.querySelectorAll("[data-theme-mode]").forEach((b) => {
+      b.classList.toggle("on", b.getAttribute("data-theme-mode") === cur);
+    });
+  }
+
+  /* 面板只读：昵称、账号、套餐、积分、未读数、外观。写操作全在云端账户页，这里不搬第二份。 */
+  function paintPanel(session) {
+    const panel = panelEl();
+    if (!panel) return;
+    const s = session || read() || {};
+    const put = (sel, text) => {
+      const el = panel.querySelector(sel);
+      if (el) el.textContent = text;
+    };
+    put(".ap-name", s.nickname || s.account || "已登录");
+    put(".ap-account", s.account ? String(s.account) : "");
+    put(".ap-plan", planText(s));
+    const balance = s.wallet && typeof s.wallet.balance === "number" ? s.wallet.balance : null;
+    put(".ap-points b", balance === null ? "—" : String(balance));
+
+    const badge = panel.querySelector(".ap-badge");
+    if (badge) {
+      const n = unreadTotal();
+      badge.hidden = n <= 0;
+      badge.textContent = n > 99 ? "99+" : String(n);
+    }
+    paintTheme(panel);
+  }
+
   function paintUser() {
     const chip = document.getElementById("authUser");
     if (!chip) return;
@@ -207,27 +266,150 @@
       return;
     }
     chip.hidden = false;
-    const name = s.nickname || s.account || "已登录";
-    chip.querySelector(".auth-name").textContent = name;
-    chip.title = `${s.account || ""}${s.is_admin ? "（管理员）" : ""} · 点击退出登录`;
+    const name = chip.querySelector(".acct-name");
+    const label = s.nickname || s.account || "已登录";
+    if (name) name.textContent = label;
+    chip.title = `${label}${s.is_admin ? "（管理员）" : ""} · 账户`;
+    paintPanel(s);
+  }
+
+  let panelShownAt = 0;
+
+  /* 入口在左下角，面板朝上弹；上面放不下才翻到下面 */
+  function placePanel(panel, anchor) {
+    const pad = 10;
+    // 用 offsetWidth/Height：不受 .pop 的 scale(.93) 影响，量到的是真尺寸
+    const w = panel.offsetWidth;
+    const h = panel.offsetHeight;
+    const ar = anchor.getBoundingClientRect();
+    let left = ar.left;
+    let top = ar.top - h - 7;
+    let side = "above";
+    if (top < pad) {
+      top = Math.min(ar.bottom + 7, Math.max(pad, innerHeight - h - pad));
+      side = "below";
+    }
+    if (left + w > innerWidth - pad) left = innerWidth - w - pad;
+    left = Math.max(pad, left);
+    panel.style.left = `${left}px`;
+    panel.style.top = `${top}px`;
+    panel.setAttribute("data-side", side);
+    panel.style.setProperty("--ox", `${ar.left + ar.width / 2 - left}px`);
+  }
+
+  function togglePanel(force) {
+    const panel = panelEl();
+    const chip = document.getElementById("authUser");
+    if (!panel || !chip) return;
+    const show = force === undefined ? !panel.classList.contains("show") : Boolean(force);
+    if (!show) {
+      panel.classList.remove("show");
+      chip.setAttribute("aria-expanded", "false");
+      return;
+    }
+    paintPanel();
+    // 先量高度再定位：.show 之前元素是 opacity:0 但仍有布局，直接测就行
+    placePanel(panel, chip);
+    panel.classList.add("show");
+    panelShownAt = Date.now();
+    chip.setAttribute("aria-expanded", "true");
+  }
+
+  function bindPanelDismiss() {
+    document.addEventListener(
+      "mousedown",
+      (e) => {
+        const panel = panelEl();
+        if (!panel || !panel.classList.contains("show")) return;
+        if (Date.now() - panelShownAt < 220) return;
+        if (panel.contains(e.target)) return;
+        if (e.target.closest && e.target.closest("#authUser")) return;
+        togglePanel(false);
+      },
+      true
+    );
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      const panel = panelEl();
+      if (panel && panel.classList.contains("show")) togglePanel(false);
+    });
+  }
+
+  /* 账户管理后台：云端地址只存在后端（/ai/auth/status），前端拼好交给 /ai/open 用系统浏览器打开。
+     WebView 里 target=_blank 点了没反应，所以不走 window.open。 */
+  async function openAccountPage() {
+    let base = "";
+    try {
+      const res = await fetch("/ai/auth/status");
+      const data = await res.json();
+      base = String((data && data.base_url) || "").replace(/\/+$/, "");
+    } catch {
+      /* 下面统一提示 */
+    }
+    togglePanel(false);
+    if (!base) {
+      if (typeof toast === "function") toast("拿不到账户服务地址，稍后再试");
+      return;
+    }
+    try {
+      const res = await fetch(`/ai/open?url=${encodeURIComponent(`${base}/account`)}`);
+      const data = await res.json();
+      if (data && data.ok) return;
+    } catch {
+      /* 落到提示 */
+    }
+    if (typeof toast === "function") toast("浏览器没打开，稍后再试");
+  }
+
+  async function doLogout() {
+    if (!confirm("退出登录？")) return;
+    togglePanel(false);
+    try {
+      await fetch("/ai/auth/logout", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token()}` },
+      });
+    } catch {
+      /* 云端不通也照样本地退出 */
+    }
+    clear();
+    location.reload();
   }
 
   function bindUser() {
     const chip = document.getElementById("authUser");
     if (!chip) return;
-    chip.addEventListener("click", async () => {
-      if (!confirm("退出登录？")) return;
-      try {
-        await fetch("/ai/auth/logout", {
-          method: "POST",
-          headers: { Authorization: `Bearer ${token()}` },
-        });
-      } catch {
-        /* 云端不通也照样本地退出 */
-      }
-      clear();
-      location.reload();
+    chip.addEventListener("click", () => togglePanel());
+    bindPanelDismiss();
+
+    // 面板里能点的去处都落到云端账户页：客户端只做展示，写操作不搬第二份
+    ["authManage", "authSubscribe", "authPoints", "authCenter", "authBilling"].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.addEventListener("click", () => openAccountPage());
     });
+
+    // 外观三态：亮 / 暗 / 自动
+    document.querySelectorAll("[data-theme-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (window.MBTheme) window.MBTheme.apply(btn.getAttribute("data-theme-mode"));
+        paintTheme(panelEl());
+      });
+    });
+
+    // 没有独立的通知中心：这里只报个未读数，把人指回左侧列表
+    const notify = document.getElementById("authNotify");
+    if (notify) {
+      notify.addEventListener("click", () => {
+        const n = unreadTotal();
+        togglePanel(false);
+        if (typeof toast === "function") {
+          toast(n > 0 ? `${n} 条未读，左侧列表带红点的就是` : "没有未读消息");
+        }
+      });
+    }
+
+    const out = document.getElementById("authLogout");
+    if (out) out.addEventListener("click", () => doLogout());
   }
 
   /* ---------- 启动 ---------- */

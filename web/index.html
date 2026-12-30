@@ -20,10 +20,6 @@
       </div>
       <div class="brand-name">多 Bot 协作</div>
       <div class="brand-sp"></div>
-      <button id="authUser" class="brand-user" type="button" hidden>
-        <span class="auth-dot"></span>
-        <span class="auth-name">已登录</span>
-      </button>
     </div>
 
     <div class="side-scroll">
@@ -133,17 +129,20 @@
           <path d="M9.9 7.9v4M7.9 9.9h4" stroke="currentColor" stroke-width="1.15" stroke-linecap="round"/>
         </svg>
       </button>
-      <button id="btnTheme" class="icon-btn sm" title="切换深浅主题">
-        <svg width="13" height="13" viewBox="0 0 14 14" fill="none">
-          <circle cx="7" cy="7" r="5.2" stroke="currentColor" stroke-width="1.1"/>
-          <path d="M7 1.8a5.2 5.2 0 000 10.4z" fill="currentColor" opacity=".5"/>
-        </svg>
-      </button>
     </div>
 
-    <div class="side-foot side-foot-update">
-      <span id="appVersion" class="ver"></span>
-      <button id="btnUpdate" class="tiny-btn" hidden>检查更新</button>
+    <!-- 左下角：账户入口（头像 + 昵称，点开向上弹面板）+ 版本号（点它＝主动检查更新） -->
+    <div class="side-foot side-foot-account">
+      <button id="authUser" class="acct-entry" type="button" hidden aria-haspopup="dialog" aria-expanded="false">
+        <span class="acct-av" aria-hidden="true">
+          <svg width="12" height="12" viewBox="0 0 14 14" fill="none">
+            <circle cx="7" cy="4.6" r="2.4" fill="currentColor"/>
+            <path d="M2.8 12.3c0-2.3 1.9-3.7 4.2-3.7s4.2 1.4 4.2 3.7z" fill="currentColor"/>
+          </svg>
+        </span>
+        <span class="acct-name">已登录</span>
+      </button>
+      <button id="btnUpdate" class="tiny-btn ver-btn" hidden>检查更新</button>
     </div>
   </aside>
 
@@ -583,6 +582,113 @@
 
 <div class="toast" id="toast"></div>
 <datalist id="modelList"></datalist>
+
+<!-- 账户面板：点左下角账户入口向上弹。只读展示 + 跳转云端账户页；
+     写操作（改密码、订阅、设备）都在那边，客户端不搬第二份，也不维护头像图片。 -->
+<div class="pop auth-panel" id="authPanel" role="dialog" aria-label="账户">
+  <div class="ap-head">
+    <span class="ap-av" aria-hidden="true">
+      <svg width="13" height="13" viewBox="0 0 14 14" fill="none">
+        <circle cx="7" cy="4.6" r="2.4" fill="currentColor"/>
+        <path d="M2.8 12.3c0-2.3 1.9-3.7 4.2-3.7s4.2 1.4 4.2 3.7z" fill="currentColor"/>
+      </svg>
+    </span>
+    <span class="ap-id">
+      <span class="ap-name">已登录</span>
+      <span class="ap-account"></span>
+    </span>
+    <button class="ap-link" id="authManage" type="button" title="打开账户管理后台">
+      账户管理
+      <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+        <path d="M4.4 2.6h5v5M9.4 2.6 3 9" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </button>
+  </div>
+
+  <div class="ap-card">
+    <div class="ap-card-row">
+      <span class="ap-plan">免费用户</span>
+      <button class="ap-cta" id="authSubscribe" type="button">开通会员</button>
+    </div>
+    <button class="ap-card-row ap-points-row" id="authPoints" type="button">
+      <span>积分余额</span>
+      <span class="ap-points">
+        <b>—</b>
+        <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+          <path d="M3.6 2.1 6.5 5 3.6 7.9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </span>
+    </button>
+  </div>
+
+  <div class="ap-menu">
+    <button class="ap-item" id="authCenter" type="button">
+      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <circle cx="7" cy="4.7" r="2.3" stroke="currentColor" stroke-width="1.2"/>
+        <path d="M3 12.1c0-2.2 1.8-3.5 4-3.5s4 1.3 4 3.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
+      </svg>
+      <span class="ap-label">个人中心</span>
+    </button>
+    <button class="ap-item" id="authBilling" type="button">
+      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <rect x="2.4" y="3.4" width="9.2" height="7.6" rx="1.4" stroke="currentColor" stroke-width="1.2"/>
+        <path d="M2.4 6.2h9.2M4.6 9h2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
+      </svg>
+      <span class="ap-label">订阅</span>
+    </button>
+    <div class="ap-item ap-item-static">
+      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <circle cx="7" cy="7" r="4.6" stroke="currentColor" stroke-width="1.2"/>
+        <path d="M7 2.4a4.6 4.6 0 000 9.2z" fill="currentColor" opacity=".45"/>
+      </svg>
+      <span class="ap-label">外观</span>
+      <span class="ap-seg" role="group" aria-label="外观">
+        <button class="ap-seg-btn" type="button" data-theme-mode="light" title="浅色">
+          <svg width="12" height="12" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+            <circle cx="7" cy="7" r="2.6" stroke="currentColor" stroke-width="1.2"/>
+            <path d="M7 1.4v1.6M7 11v1.6M1.4 7H3M11 7h1.6M3.1 3.1l1.1 1.1M9.8 9.8l1.1 1.1M10.9 3.1 9.8 4.2M4.2 9.8 3.1 10.9" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/>
+          </svg>
+        </button>
+        <button class="ap-seg-btn" type="button" data-theme-mode="dark" title="深色">
+          <svg width="12" height="12" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+            <path d="M11.4 8.6A4.8 4.8 0 015.4 2.6a4.8 4.8 0 106 6z" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <button class="ap-seg-btn" type="button" data-theme-mode="auto" title="跟随系统">
+          <svg width="12" height="12" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.9" stroke="currentColor" stroke-width="1.2"/>
+            <path d="M7 2.1a4.9 4.9 0 010 9.8z" fill="currentColor"/>
+          </svg>
+        </button>
+      </span>
+    </div>
+    <button class="ap-item" id="authNotify" type="button">
+      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <path d="M3.6 6.1a3.4 3.4 0 016.8 0c0 2.4.7 3.4 1.1 3.9H2.5c.4-.5 1.1-1.5 1.1-3.9z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
+        <path d="M5.9 11.4a1.3 1.3 0 002.2 0" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
+      </svg>
+      <span class="ap-label">通知</span>
+      <span class="ap-badge" hidden>0</span>
+    </button>
+    <div class="ap-item ap-item-off" aria-disabled="true">
+      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <circle cx="7" cy="7" r="2.1" stroke="currentColor" stroke-width="1.2"/>
+        <path d="M7 2.1v1.2M7 10.7v1.2M2.1 7h1.2M10.7 7h1.2M3.5 3.5l.9.9M9.6 9.6l.9.9M10.5 3.5l-.9.9M4.4 9.6l-.9.9" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/>
+      </svg>
+      <span class="ap-label">设置</span>
+      <span class="ap-soon">暂未开放</span>
+    </div>
+  </div>
+
+  <div class="pop-sep"></div>
+  <button class="ap-item danger" id="authLogout" type="button">
+    <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+      <path d="M8.4 2.6H3.6v8.8h4.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M9.4 7H5.7M7.9 5.3 9.6 7l-1.7 1.7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <span class="ap-label">退出登录</span>
+  </button>
+</div>
 
 <!-- 登录门：没登录时盖住整个界面，app.js 的 boot 会 await MBAuth.ready() -->
 <div class="gate" id="authGate" hidden>

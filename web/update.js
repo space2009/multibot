@@ -1,5 +1,6 @@
-// 桌面版的「检查更新」入口：启动时静默查一次，之后定时再查；普通版本只提示，
-// 清单里带 silent 的紧急版本会静默下好放到 updates/，下次启动由外壳装掉。
+// 桌面版的「版本号 + 检查更新」：这一枚按钮平时就是版本号（v0.9.5），
+// 点它才去查；查到新版本再按原来的状态机亮成「新版本 0.10.5」胶囊。
+// 启动时静默查一次，之后定时再查；清单里带 silent 的紧急版本会静默下好放到 updates/，下次启动由外壳装掉。
 // 在普通浏览器里打开页面时 window.__TAURI__ 不存在，这个文件什么都不做。
 (function () {
   const tauri = window.__TAURI__;
@@ -14,14 +15,13 @@
   // 页面刷得太勤时不重复查：距上次检查不到这个间隔就先等。
   const MIN_GAP_MS = 30 * 60 * 1000;
 
-  const IDLE_TEXT = '检查更新';
+  // 常态文案＝壳给的版本号；拿不到才退回「检查更新」
+  let idleText = '检查更新';
 
   let busy = false;      // 正在下载 / 安装：这时绝不能再查，查一次会把已下载的包清掉
   let pending = null;    // 查到但还没处理的新版本
   let inFlight = null;   // 正在跑的那一次检查（并发查重）
   let timer = 0;
-
-  btn.hidden = false;
 
   function setText(s) {
     btn.textContent = s;
@@ -31,11 +31,11 @@
     return localStorage.getItem('update.staged') || '';
   }
 
-  /* 空闲态：有 pending 就一直显示新版本号，别被一次失败或收尾刷回「检查更新」 */
+  /* 空闲态：有 pending 就一直显示新版本号，别被一次失败或收尾刷回版本号 */
   function setIdle() {
     btn.classList.toggle('has-update', Boolean(pending));
     if (!pending) {
-      setText(IDLE_TEXT);
+      setText(idleText);
       return;
     }
     // 已经下好的，直接说下次启动会装，不让用户再点一次下载
@@ -193,8 +193,22 @@
     }
   });
 
-  // 启动：距上次检查够久就排一次静默检查，然后挂上定时器。
-  const since = Date.now() - Number(localStorage.getItem('update.checkedAt') || 0);
-  setTimeout(silentCheck, since >= MIN_GAP_MS ? START_DELAY_MS : MIN_GAP_MS - since);
-  arm();
+  // 启动：先把版本号填成常态文案（按钮平常就长这样），再排静默检查。
+  (async function boot() {
+    try {
+      if (tauri.app && tauri.app.getVersion) {
+        const v = await tauri.app.getVersion();
+        if (v) idleText = 'v' + v;
+      }
+    } catch {
+      /* 拿不到版本就用兜底文案 */
+    }
+    // 版本号先填好再露面，避免按钮先闪一下「检查更新」
+    btn.hidden = false;
+    setIdle();
+    // 距上次检查够久就排一次静默检查，然后挂上定时器。
+    const since = Date.now() - Number(localStorage.getItem('update.checkedAt') || 0);
+    setTimeout(silentCheck, since >= MIN_GAP_MS ? START_DELAY_MS : MIN_GAP_MS - since);
+    arm();
+  })();
 })();

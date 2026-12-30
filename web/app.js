@@ -418,21 +418,35 @@ $("#confirmOk").addEventListener("click", async () => {
   if (fn) await fn();
 });
 
-/* ---------------- 主题 ---------------- */
+/* ---------------- 主题 ----------------
+   三态：light / dark / auto（跟随系统）。入口在账户面板的「外观」，这里只管应用与跟随。 */
 
 const THEME_KEY = "multibot-theme";
-const savedTheme = localStorage.getItem(THEME_KEY);
-if (savedTheme === "dark" || savedTheme === "light") {
-  document.documentElement.dataset.theme = savedTheme;
+const themeMedia = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+
+function resolveTheme(mode) {
+  if (mode === "auto") return themeMedia && themeMedia.matches ? "dark" : "light";
+  return mode === "dark" ? "dark" : "light";
 }
 
-$("#btnTheme").addEventListener("click", () => {
-  const dark = document.documentElement.dataset.theme === "dark";
-  const next = dark ? "light" : "dark";
-  document.documentElement.dataset.theme = next;
+function applyTheme(mode) {
+  const next = mode === "dark" || mode === "light" || mode === "auto" ? mode : "light";
+  document.documentElement.dataset.theme = resolveTheme(next);
   localStorage.setItem(THEME_KEY, next);
-  toast(dark ? "浅色" : "深色");
-});
+  return next;
+}
+
+window.MBTheme = {
+  apply: applyTheme,
+  current: () => localStorage.getItem(THEME_KEY) || "light",
+};
+
+applyTheme(localStorage.getItem(THEME_KEY) || "light");
+if (themeMedia && themeMedia.addEventListener) {
+  themeMedia.addEventListener("change", () => {
+    if ((localStorage.getItem(THEME_KEY) || "light") === "auto") applyTheme("auto");
+  });
+}
 
 /* ---------------- Bot 列表 ---------------- */
 
@@ -5273,7 +5287,6 @@ async function assetIngest() {
   syncChips();
   syncSend();
   autoGrow();
-  showVersion();
   watchWake();
   watchBackground();
   // Bot 列表不等 CLI 探测：探测本机十几个 CLI 要几秒，等它首屏就白着。
@@ -5307,17 +5320,4 @@ function watchWake() {
   }, 15000);
 }
 
-/* 版本号 + 更新按钮都由桌面壳提供；浏览器里打开时整行收起来，不留空白条 */
-async function showVersion() {
-  const tauri = window.__TAURI__;
-  try {
-    const v = tauri?.app?.getVersion ? await tauri.app.getVersion() : "";
-    if (v) $("#appVersion").textContent = "v" + v;
-  } catch {
-    /* 拿不到版本就当没有 */
-  }
-  setTimeout(() => {
-    const row = document.querySelector(".side-foot-update");
-    if (row) row.hidden = !$("#appVersion").textContent && $("#btnUpdate").hidden;
-  }, 300);
-}
+/* 版本号在侧栏底部那枚按钮上（web/update.js 管），这里不再单独画一行。 */
