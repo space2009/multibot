@@ -71,6 +71,7 @@ from core.capabilities import CapabilityStore, attach_capability_routes  # noqa:
 from core.connectors import ConnectorStore, attach_connector_routes, open_url  # noqa: E402
 from core.crews import CrewStore, attach_crew_routes  # noqa: E402
 from core.cli_install import InstallManager, attach_cli_install_routes  # noqa: E402
+from core.lark_channel import LarkChannel, attach_lark_routes  # noqa: E402
 from core.messages import MessageStore, attach_message_routes  # noqa: E402
 from core.notify import NotifyStore, attach_notify_routes  # noqa: E402
 from core.workers import WorkerRuntime  # noqa: E402
@@ -193,6 +194,15 @@ def build_app() -> FastAPI:
         name_of=lambda bid: str((bot_store.get(bid) or {}).get("name") or ""),
     )
     chat.notify = notify
+    # 飞书内置通道：群/单聊消息 -> 某个 Bot 的一轮 -> 回帖。
+    # 起的是 lark-cli 的事件总线长连接，不占飞书回调地址、不要公网入口。
+    lark = LarkChannel(
+        state,
+        chat=chat,
+        bots=bot_store.list,
+        bot_of=bot_store.get,
+        extra_bin_dir=DATA / "connectors" / "bin",
+    )
     # 上一个后端留下的 worker 都是孤儿：先杀进程树再收账，别让它们继续改文件。
     workers.startup_reconcile()
     # 把 multibot 命令写到状态目录，对话回合的 CLI 靠 PATH 找到它拿 spawn/reply 这批工具。
@@ -214,6 +224,10 @@ def build_app() -> FastAPI:
         home_resolver=bot_store.home_of,
     )
     groups.notify = notify
+    # 小组整组删：成员 Bot 一起删，它们名下的未读跟着抹（不然红点永远点不到）。
+    crews.notify = notify
+    # 同一件事的另一半：成员删了，它的会话历史也别留（在 sessions.json 里成残页）。
+    crews.chat = chat
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -281,10 +295,16 @@ def build_app() -> FastAPI:
                 await asyncio.sleep(3)
 
         sweeper = asyncio.ensure_future(_sweep_loop())
+        # 飞书通道要拿到事件循环才能在消费线程里把消息排进协程。
+        # 上次是开着的话，这里直接接着跑，不用人再去点一次。
+        lark.bind_loop(asyncio.get_running_loop())
+        if lark.enabled:
+            lark.start()
         try:
             yield
         finally:
             sweeper.cancel()
+            lark.stop()
 
     app = FastAPI(
         title="多 Bot 协作系统",
@@ -334,6 +354,8 @@ def build_app() -> FastAPI:
     app.state.messages = messages
     attach_notify_routes(app, notify=notify)
     app.state.notify = notify
+    attach_lark_routes(app, channel=lark)
+    app.state.lark = lark
     attach_asset_routes(app, store=assets)
     app.state.assets = assets
 

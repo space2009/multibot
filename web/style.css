@@ -1578,6 +1578,17 @@ select {
 .conn-field { display: block; width: 100%; margin-bottom: 8px; }
 .conn-field > span { display: block; margin-bottom: 5px; font-size: 12.5px; color: var(--ink-2); }
 .conn-field-actions { display: flex; gap: 8px; }
+
+/* 飞书内置通道：一行状态 + 扫码 + 一个默认 Bot 下拉，不再有别的要设的东西 */
+.lark-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.lark-name { font-size: 13.5px; font-weight: 600; color: var(--ink); }
+.lark-qr-box { margin: 10px 0 12px; text-align: center; }
+.lark-qr { width: 200px; height: 200px; padding: 8px; border-radius: 10px; background: #fff; border: 1px solid var(--line-2); }
+.lark-adv { margin-top: 10px; }
+.lark-adv summary { cursor: pointer; font-size: 12.5px; color: var(--ink-2); }
+.lark-adv-body { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.lark-bind-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
+.lark-bind-row code { font-family: ui-monospace, monospace; font-size: 11.5px; color: var(--ink-3); }
 .conn-act-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: 12.5px; }
 .conn-act-id { flex: 0 0 auto; min-width: 62px; font-family: ui-monospace, monospace; font-size: 11.5px; color: var(--ink-3); }
 .conn-act-title { flex: 1; color: var(--ink); }
