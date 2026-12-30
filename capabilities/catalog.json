@@ -39,6 +39,14 @@
       "summary": "抖音「直播服务平台·主播版」直播间的评论全自动客服回复：常驻 worker 秒级采集评论→按客服口径用自带大模型生成→ego 浏览器填入发送并读回校验；三级节流、暂停开关、≤60字/禁链接、单实例防双写都在模板里。换房间/昵称/话术只改 config.json 与 prompt.txt/faq.md。只操作目标直播间输入框，不调外部大模型 API。",
       "url": "live-auto-reply-0.1.0.zip",
       "sha256": "a05913088a90211810809b0436f0a8fab6996c5580f8ee5d68c8af2c69718f87"
+    },
+    {
+      "id": "live-auto-reply-wx",
+      "name": "视频号直播AI客服",
+      "version": "0.1.0",
+      "summary": "微信视频号助手直播间的观众评论全自动客服回复：常驻 worker 秒级采集→用自带大模型按客服口径生成→ego 浏览器填入发送并在 iframe 内读回校验；评论区走 iframe 内 Vue 列表 + /live/msg 长轮询双源读，虚拟滚动不漏读；三级节流、暂停开关、≤40字/禁链接、主播与运营者自过滤、单实例防双写都在模板里。换房间/昵称/话术只改 config.json 与 prompt.txt/faq.md，不调外部大模型 API。",
+      "url": "live-auto-reply-wx-0.1.0.zip",
+      "sha256": "365d716ff5ef546c6be6a3c0a06088613cf63307f146df7d3fb05dff375b7c2f"
     }
   ]
 }
