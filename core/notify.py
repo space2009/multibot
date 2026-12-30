@@ -142,6 +142,42 @@ class NotifyStore:
                 self._save()
         return dropped
 
+    def drop(self, kind: str, ident: str, *, children: bool = False) -> int:
+        """把一个会话名下的未读整段抹掉（删 Bot / 删群时用）。
+
+        跟 ``read`` 的区别：``read`` 是"人看见了"，这里"会话本身没了"——没人再来点它，
+        留着只会让总数里永远挂一个找不到归属的数字。
+
+        ``children`` 连子会话一起抹：Bot 派 worker 时用的是 ``<botId>~<workerId>``
+        合成 id，父 Bot 删了，这几条也永远点不到。
+        """
+        kind = str(kind or "").strip()
+        ident = str(ident or "").strip()
+        if kind not in _KINDS or not ident:
+            return 0
+        dropped = 0
+        with self._lock:
+            for key in list(self._data["items"].keys()):
+                row = self._data["items"].get(key)
+                row = row if isinstance(row, dict) else {}
+                if str(row.get("kind") or "") != kind:
+                    continue
+                row_id = str(row.get("id") or "")
+                if row_id != ident and not (children and row_id.startswith(f"{ident}~")):
+                    continue
+                dropped += int(row.get("count") or 0)
+                self._data["items"].pop(key, None)
+            if dropped:
+                self._save()
+        return dropped
+
+    def drop_bot(self, bot_id: str) -> int:
+        """删 Bot 时连带它派出去的 worker 那几条一起抹。"""
+        return self.drop("bot", bot_id, children=True)
+
+    def drop_group(self, group_id: str) -> int:
+        return self.drop("group", group_id)
+
     def _trim(self) -> None:
         rows = self._data["items"]
         if len(rows) <= _KEEP_SESSIONS:

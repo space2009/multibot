@@ -1006,6 +1006,12 @@ class AgentChatService:
             self.journal.clear_bot(bot_id)
         except Exception:  # noqa: BLE001 - 日志清不掉不能挡住历史清理
             logger.warning("清对话日志失败 bot=%s", bot_id, exc_info=True)
+        # 会话没了，人这一侧的未读也就没地方点了：连它派 worker 记的那几条一起抹。
+        if self.notify is not None:
+            try:
+                self.notify.drop_bot(bot_id)
+            except Exception:  # noqa: BLE001 - 台账清不掉不能挡住历史清理
+                logger.warning("清未读失败 bot=%s", bot_id, exc_info=True)
         with self._sessions_lock:
             data = self._load_sessions()
             turns = data.pop(bot_id, [])

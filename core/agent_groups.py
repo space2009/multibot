@@ -270,7 +270,14 @@ class GroupChatService:
         return self.store.update(group_id, name=name, members=members)
 
     def delete(self, group_id: str) -> bool:
-        return self.store.delete(group_id)
+        ok = self.store.delete(group_id)
+        # 群没了，那条未读也没地方点了：顺手抹掉，否则它会一直挂在总数里找不到归属。
+        if ok and self.notify is not None:
+            try:
+                self.notify.drop_group(group_id)
+            except Exception:  # noqa: BLE001 - 台账清不掉不能把删群弄成失败
+                logger.warning("清群未读失败 group=%s", group_id, exc_info=True)
+        return ok
 
     def messages(self, group_id: str) -> list[dict[str, Any]]:
         return self.store.messages(group_id)

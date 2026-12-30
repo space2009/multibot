@@ -146,6 +146,12 @@ class CrewStore:
         self.caps = caps
         # 连接器只用来「问一句就绪没有」，不拦建组：缺件记进 missingConnectors 交给人。
         self.connectors = connectors
+        # 人这一侧的未读台账（``core/notify.py``）：整组删会把成员 Bot 一起删掉，
+        # 它们名下那几条未读就再也点不到了，所以删的时候要顺手抹掉。
+        self.notify: Any = None
+        # 对话服务（``core/agent_chat``）：成员删了，它的会话历史也就没人翻得到了，
+        # 一起清掉，别在 sessions.json 里留再也打不开的残页。
+        self.chat: Any = None
         self.root = Path(project_root) if project_root else Path(__file__).resolve().parent.parent
         self.local_catalog = self.root / "capabilities" / "crew-catalog.json"
         self.catalog_url = str(catalog_url or DEFAULT_CREW_CATALOG)
@@ -695,6 +701,34 @@ class CrewStore:
             )
         return out
 
+    def _forget_bot(self, bot_id: str) -> None:
+        """成员 Bot 删了，它留下的东西一起抹干净。
+
+        两笔：会话历史（sessions.json + 对话日志，``clear`` 里顺带抹未读），
+        和未读台账（没接 chat 的装配靠这一笔兜住）。都不往上抛：
+        清账失败只是少清了几行，不该把删组弄成失败。
+        """
+        if not bot_id:
+            return
+        if self.chat is not None:
+            try:
+                self.chat.clear(bot_id)
+            except Exception:  # noqa: BLE001 - 历史清不掉不能把删组弄成失败
+                logger.warning("清成员对话历史失败 bot=%s", bot_id, exc_info=True)
+        self._drop_unread(bot_id)
+
+    def _drop_unread(self, bot_id: str) -> None:
+        """成员 Bot 被删了，它名下的未读跟着抹（含它派 worker 记的那几条）。
+
+        清账失败不往上抛：那只是个数不对，不该把删组弄成失败。
+        """
+        if self.notify is None or not bot_id:
+            return
+        try:
+            self.notify.drop_bot(bot_id)
+        except Exception:  # noqa: BLE001 - 台账清不掉不能把删组弄成失败
+            logger.warning("清未读失败 bot=%s", bot_id, exc_info=True)
+
     def remove(self, crew_id: str) -> dict[str, Any]:
         """整组删：成员一个个删（连带家目录），删不掉的如实回报，不拦这一步。"""
         if self.bots is None:
@@ -710,6 +744,7 @@ class CrewStore:
             try:
                 out = self.bots.remove(str(bot_id))
                 removed += 1
+                self._forget_bot(str(bot_id))
                 if out.get("homeError"):
                     problems.append(f"{bot_id}：家目录没删掉（{out['homeError']}）")
             except ValueError:

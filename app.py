@@ -48,6 +48,11 @@ os.environ.setdefault("MULTIBOT_LIBRARY", str(LIBRARY))
 MEDIA = LIBRARY / "成片"
 
 from core.agent_bots import AgentBotStore, attach_bot_routes  # noqa: E402
+from core.winquiet import install as install_winquiet  # noqa: E402
+
+# 最先做的一件事：之后所有子进程（装连接器、喂 CLI、消费飞书事件）都不再弹黑框。
+install_winquiet()
+
 from core.auth import AuthService, attach_auth_routes, install_auth_gate  # noqa: E402
 from core.agent_chat import (  # noqa: E402
     FIRST_RUN_KICKOFF,
