@@ -136,6 +136,12 @@ def _conn_id(text: str) -> str:
     return cid
 
 
+def _is_lark_conn(handle: str) -> bool:
+    """是不是飞书那条（可能带 @版本 / :handle 后缀）。"""
+    head = str(handle or "").split("@")[0].split(":")[0].strip().lower()
+    return head in ("feishu", "lark")
+
+
 # ------------------------------------------------------------------ 凭证封装
 
 
@@ -227,6 +233,9 @@ class ConnectorStore:
         self._status_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
         # 已经交给系统浏览器打开过的链接：同一个链接只弹一次
         self._opened_url: dict[str, str] = {}
+        # 「连上了」这一下要做的事，由宿主挂上来（飞书连上就接管对话入口）。
+        # 这里只是留个钩子：连接器不关心谁在用它的登录态。
+        self.on_ready: Any = None
 
     # ------------------------------------------------------------ 状态文件
 
@@ -1254,6 +1263,8 @@ class ConnectorStore:
             slot["stage"] = "checking"
             if str(auth.get("type") or "") == "key":
                 slot["stage"] = "ready" if self.status(cid) == "ready" else "need_key"
+                if slot["stage"] == "ready":
+                    self._fire_ready(cid)
                 return
             # CLI 自己报「还没配置应用」（如 lark-cli）→ 先跑它声明的初始化，链接照旧弹给人点
             body = self._status_json(cid, manifest)
@@ -1266,6 +1277,7 @@ class ConnectorStore:
             if self.cli_logged_in(cid, manifest):
                 slot["stage"] = "ready"
                 self._audit(cid, "connect", "already")
+                self._fire_ready(cid)
                 return
             if self._step_argv(manifest, "login"):
                 res = self._start_step(cid, manifest, "login")
@@ -1274,18 +1286,46 @@ class ConnectorStore:
                 return
             # 没声明登录命令：只能问它自己登没登
             slot["stage"] = "ready" if self.check(cid).get("status") == "ready" else "manual"
+            if slot["stage"] == "ready":
+                self._fire_ready(cid)
         except Exception as exc:  # noqa: BLE001 - 整条链失败要如实回给界面
             slot["stage"] = "failed"
             slot["error"] = str(exc)
 
+    def _fire_ready(self, cid: str) -> None:
+        """「这条连上了」之后宿主想做的事。
+
+        只在这一刻叫一次：装包、装程序、初始化、授权都走完了，
+        再往下就是业务侧接管（比如飞书连上即接管对话入口、往手机推选 Bot 卡片）。
+        """
+        hook = self.on_ready
+        if hook is None:
+            return
+        try:
+            hook(cid)
+        except Exception:  # noqa: BLE001 - 钩子炸了不能把连接流程一起带走
+            logger.warning("连上之后的钩子出错：%s", cid, exc_info=True)
+
     def _connect_payload(self, handle: str, slot: dict[str, Any]) -> dict[str, Any]:
+        qr = str(slot.get("qr") or "")
+        # 二维码本来是个本机文件路径，界面上没法直接显示。
+        # 转成 data URL 交给前端画出来，人拿手机扫就是了，不用去找文件。
+        qr_image = ""
+        if qr and not qr.startswith("data:"):
+            try:
+                blob = Path(qr).read_bytes()
+                if blob[:4] == b"\x89PNG":
+                    qr_image = "data:image/png;base64," + base64.b64encode(blob).decode("ascii")
+            except OSError:
+                qr_image = ""
         return {
             "ok": True,
             "id": handle,
             "stage": str(slot.get("stage") or ""),
             "status": self.status(handle),
             "url": str(slot.get("url") or ""),
-            "qr": str(slot.get("qr") or ""),
+            "qr": qr_image or (qr if qr.startswith("data:") else ""),
+            "qrPath": "" if qr_image else qr,
             "error": str(slot.get("error") or ""),
             "tail": "\n".join((slot.get("lines") or [])[-6:]) or str(slot.get("tail") or ""),
         }
@@ -1307,6 +1347,7 @@ class ConnectorStore:
             if res.get("status") == "ready":
                 slot["stage"] = "ready"
                 slot["error"] = ""
+                self._fire_ready(handle)
                 return self._connect_payload(handle, slot)
             tail = str(res.get("tail") or "")
             manifest = self.manifest(handle)
@@ -1318,8 +1359,18 @@ class ConnectorStore:
                     slot["error"] = self._cli_reason(body, tail) or "应用初始化没完成，再点一次「连接」"
                     self._audit(handle, "connect.setup", "failed")
                     return self._connect_payload(handle, slot)
-                # 初始化成了：停在这里，让用户再点一次连接去授权，不自动接着跑
+                # 初始化成了：一般停在这里，让用户再点一次连接去授权。
+                # 飞书例外——它初始化完紧接着就是授权（扫码/链接），
+                # 一次「连接」就该把两件事走完，不该让人再点第二下。
                 self._audit(handle, "connect.setup", "ok")
+                if _is_lark_conn(handle):
+                    slot["stage"] = "checking"
+                    slot["error"] = ""
+                    threading.Thread(
+                        target=self._connect_run, args=(handle,), daemon=True,
+                        name=f"conn-connect-{handle}-chain",
+                    ).start()
+                    return self._connect_payload(handle, slot)
                 slot["stage"] = "need_again"
                 slot["error"] = "应用已就绪，再点一次「连接」完成授权"
                 return self._connect_payload(handle, slot)

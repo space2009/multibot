@@ -203,6 +203,9 @@ def build_app() -> FastAPI:
         bot_of=bot_store.get,
         extra_bin_dir=DATA / "connectors" / "bin",
     )
+    # 「连接」里那条飞书刚连上，这一次连接就顺手把对话入口接好：
+    # 起事件消费 + 往他手机推「选一个 Bot」的卡片。用户不需要再记第二个入口。
+    connectors.on_ready = lark.after_connector_ready
     # 上一个后端留下的 worker 都是孤儿：先杀进程树再收账，别让它们继续改文件。
     workers.startup_reconcile()
     # 把 multibot 命令写到状态目录，对话回合的 CLI 靠 PATH 找到它拿 spawn/reply 这批工具。

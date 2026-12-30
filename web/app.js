@@ -4168,8 +4168,7 @@ const connState = {
   loaded: false,
   tab: (() => {
     try {
-      const saved = localStorage.getItem("capTab");
-      return saved === "conn" || saved === "lark" ? saved : "caps";
+      return localStorage.getItem("capTab") === "conn" ? "conn" : "caps";
     } catch (_) {
       return "caps";
     }
@@ -4177,7 +4176,7 @@ const connState = {
 };
 
 function setCapTab(tab) {
-  const want = tab === "conn" ? "conn" : tab === "lark" ? "lark" : "caps";
+  const want = tab === "conn" ? "conn" : "caps";
   connState.tab = want;
   try {
     localStorage.setItem("capTab", want);
@@ -4187,9 +4186,7 @@ function setCapTab(tab) {
   $$("#capTabs .m-tab").forEach((b) => b.classList.toggle("on", b.dataset.tab === want));
   $("#capPaneCaps").hidden = want !== "caps";
   $("#capPaneConn").hidden = want !== "conn";
-  $("#capPaneLark").hidden = want !== "lark";
   if (want === "conn" && !connState.loaded) loadConns();
-  if (want === "lark") loadLark();
 }
 
 function connBadge(status) {
@@ -4205,6 +4202,7 @@ async function loadConns() {
     const data = await api("/ai/connectors");
     connState.rows = data.connectors || [];
     connState.loaded = true;
+    await loadLark();
     note.textContent = data.error ? data.error : "";
     renderConns();
   } catch (err) {
@@ -4222,12 +4220,12 @@ function connLine(row) {
     return `正在装它自己的程序${cmd ? `（${cmd}）` : ""}，可能要一两分钟…`;
   }
   if (stage === "setup") {
-    if (p.qr) return `二维码在 ${p.qr}，扫一下就好`;
+    if (p.qr) return "用手机扫下面的二维码，扫一下就建好应用";
     if (p.url) return "等你在浏览器里完成它的应用初始化…";
     return "正在初始化它的应用配置…";
   }
   if (stage === "login") {
-    if (p.qr) return `二维码在 ${p.qr}，扫一下就好`;
+    if (p.qr) return "用手机扫下面的二维码，扫完就接上了";
     if (p.url) return "等你在浏览器里确认…";
     return "等你在它弹出的窗口里确认…";
   }
@@ -4242,7 +4240,11 @@ function connLine(row) {
 
 function connActions(row) {
   if (row.status === "ready") {
-    return `<button type="button" class="btn tiny ghost" data-act="remove">断开</button>`;
+    const push =
+      isFeishuRow(row) && larkState.status?.enabled
+        ? `<button type="button" class="btn tiny ghost" data-act="lark-push">重发卡片</button>`
+        : "";
+    return `${push}<button type="button" class="btn tiny ghost" data-act="remove">断开</button>`;
   }
   if (row.status === "connecting") {
     return `<button type="button" class="btn tiny ghost" data-act="cancel">取消</button>`;
@@ -4262,10 +4264,16 @@ function renderConns() {
   box.innerHTML = connState.rows
     .map((row) => {
       const line = connLine(row);
+      const qr = String((connState.progress[row.id] || {}).qr || "");
+      const qrTag = qr.startsWith("data:image/")
+        ? `<img class="conn-qr" alt="授权二维码" src="${qr}" />`
+        : "";
       return `<div class="cap-store-row conn-row" data-id="${escapeHtml(row.id)}">
         <div class="cap-store-main">
           <div class="cap-store-title">${escapeHtml(row.name)}${connBadge(row.status)}</div>
           ${line ? `<p class="conn-line">${escapeHtml(line)}</p>` : ""}
+          ${qrTag}
+          ${larkExtra(row)}
         </div>
         <div class="cap-store-actions">${connActions(row)}</div>
       </div>`;
@@ -4317,6 +4325,7 @@ function connPollStart(id) {
     renderConns();
     if (stage === "ready" || res.status === "ready") {
       connPollStop();
+      connState.progress[id] = {}; // 接上了就把二维码收掉，别让人以为还要再扫
       const row = connState.rows.find((r) => r.id === id);
       $("#connNote").textContent = `「${row?.name || id}」已连接`;
       await loadConns();
@@ -4368,6 +4377,10 @@ async function connAction(id, act, extra = {}) {
       await post("/ai/connectors/remove", { id });
       await loadConns();
       toast(`已断开「${row.name}」`);
+    } else if (act === "lark-push") {
+      const res = await post("/ai/lark/push", {});
+      await loadConns();
+      toast(res.bots ? "选 Bot 卡片已重发" : "还没有能接活的 Bot");
     }
   } catch (err) {
     note.textContent = `操作失败：${err.message}`;
@@ -4414,179 +4427,31 @@ $("#connList").addEventListener("click", async (e) => {
   await connAction(id, act);
 });
 
-/* ---------------- 飞书内置通道 ----------------
-   产品上只给人两步：点「连接飞书」扫码，手机上点一下选 Bot。
-   界面上不出现"绑定表"这种概念，默认 Bot 就是唯一要设的东西；
-   按会话单独指定收在「高级」里，平时没人会展开它。 */
+/* ---------------- 飞书：就是「连接」里那一条 ----------------
+   飞书不单独开入口。在「连接」里把它连上，这一次连接就顺手把对话入口接好：
+   起事件消费 + 往手机推一张「选一个 Bot」的卡片。
+   这里只负责把"已经接管了"这件事说出来，以及补一个「重发卡片」。 */
 
-const larkState = { busy: false, timer: 0, status: null };
-
-function larkUsable() {
-  return (state.bots || []).filter((b) => b.id && b.cliId && b.enabled !== false);
-}
-
-function larkSetBadge(text, tone) {
-  const el = $("#larkBadge");
-  if (!el) return;
-  el.textContent = text;
-  el.className = `conn-badge ${tone}`;
-}
+const larkState = { status: null };
 
 async function loadLark() {
-  if (!$("#larkBadge")) return;
   try {
-    const st = await api("/ai/lark/status");
-    larkState.status = st;
-    renderLark(st);
-  } catch (err) {
-    $("#larkHint").textContent = `读取失败：${err.message}`;
+    larkState.status = await api("/ai/lark/status");
+  } catch (_) {
+    larkState.status = null;
   }
 }
 
-function renderLark(st) {
-  const on = !!st.enabled && !!st.running;
-  larkSetBadge(on ? "已连接" : "未连接", on ? "on" : "off");
-  const btn = $("#larkToggle");
-  btn.textContent = on ? "断开" : "连接飞书";
-  btn.classList.toggle("primary", !on);
+const isFeishuRow = (row) => String(row?.id || "").startsWith("feishu");
 
-  const usable = larkUsable();
-  const want = String(st.defaultBotId || "");
-  $("#larkDefault").innerHTML = [`<option value="">还没选</option>`]
-    .concat(
-      usable.map(
-        (b) =>
-          `<option value="${escapeHtml(b.id)}"${b.id === want ? " selected" : ""}>${escapeHtml(
-            b.name || b.id,
-          )} · ${escapeHtml(b.cliId || "")}</option>`,
-      ),
-    )
-    .join("");
-  $("#larkDefault").disabled = !on || !usable.length;
-
-  const login = st.login || {};
-  const hint = $("#larkHint");
-  if (!st.hasCli) {
-    hint.textContent = "这台电脑上没找到可用的飞书 lark-cli：先到「连接」里把飞书连接器连上。";
-  } else if (!on) {
-    hint.textContent = "扫一次码，之后在飞书单聊里直接说话。";
-  } else if (login.state === "waiting") {
-    hint.textContent = "等你在手机上扫码…";
-  } else if (!st.onboarded) {
-    hint.textContent = "已连上，但还没把选 Bot 的卡片发到你手机：点一下「断开」再「连接飞书」。";
-  } else {
-    hint.textContent = "已连上：在飞书里直接给这个机器人说话就行。";
-  }
-
-  $("#larkLast").textContent = st.lastEventAt
-    ? `最近一条：${st.lastEventAt} · ${st.lastEventText || ""}`
-    : "还没有消息进来。";
-
-  const binds = Object.entries(st.bindings || {});
-  $("#larkBindCount").textContent = String(binds.length);
-  $("#larkBinds").innerHTML = binds.length
-    ? `<div class="lark-adv-body">${binds
-        .map(([chat, bot]) => {
-          const row = (state.bots || []).find((b) => b.id === bot);
-          return `<div class="lark-bind-row"><code>${escapeHtml(
-            String(chat).slice(0, 12),
-          )}…</code><span>${escapeHtml(row?.name || bot)}</span><span class="spacer"></span>
-          <button type="button" class="tiny-btn" data-lark-unbind="${escapeHtml(chat)}">解除</button></div>`;
-        })
-        .join("")}</div>`
-    : `<p class="conn-line">还没有单独指定的会话，全都走默认 Bot。</p>`;
+function larkExtra(row) {
+  const st = larkState.status;
+  if (!isFeishuRow(row) || row.status !== "ready" || !st?.enabled) return "";
+  const tail = st.onboarded
+    ? "飞书已接管：在飞书里直接给机器人说话就行（手机里已有选 Bot 卡片）"
+    : "还没把选 Bot 卡片发到手机：点「重发卡片」";
+  return `<p class="conn-line">${escapeHtml(tail)}</p>`;
 }
-
-function larkPollStop() {
-  if (larkState.timer) {
-    clearInterval(larkState.timer);
-    larkState.timer = 0;
-  }
-}
-
-function larkPollStart() {
-  larkPollStop();
-  larkState.timer = setInterval(async () => {
-    let res = {};
-    try {
-      res = await api("/ai/lark/login/status");
-    } catch (_) {
-      return; // 后端一时没应答就下一轮再看，别打断人扫码
-    }
-    if (res.state === "authorized") {
-      larkPollStop();
-      $("#larkQrBox").hidden = true;
-      $("#larkHint").textContent = "已授权：选 Bot 的卡片已经发到你手机上了。";
-      toast("飞书已连上，手机里会收到卡片");
-      await loadLark();
-      return;
-    }
-    if (res.state === "error") {
-      larkPollStop();
-      $("#larkQrBox").hidden = true;
-      $("#larkHint").textContent = res.message || "扫码没完成，再点一次「连接飞书」。";
-      await loadLark();
-    }
-  }, 2000);
-}
-
-async function larkConnect() {
-  if (larkState.busy) return;
-  larkState.busy = true;
-  try {
-    $("#larkHint").textContent = "正在向飞书要授权码…";
-    const res = await post("/ai/lark/login/start", {});
-    if (res.ok === false) throw new Error(res.reason || "要不到授权码");
-    $("#larkQr").src = res.qr || "";
-    $("#larkQrBox").hidden = !res.qr;
-    $("#larkHint").textContent = "用手机飞书扫上面的码（10 分钟内有效）。";
-    larkPollStart();
-  } catch (err) {
-    $("#larkHint").textContent = `连不上：${err.message}`;
-    toast(`连不上：${err.message}`);
-  } finally {
-    larkState.busy = false;
-  }
-}
-
-$("#larkToggle").addEventListener("click", async () => {
-  const on = !!larkState.status?.enabled;
-  try {
-    if (on) {
-      await post("/ai/lark/off", {});
-      larkPollStop();
-      $("#larkQrBox").hidden = true;
-      toast("已断开飞书");
-      await loadLark();
-    } else {
-      await larkConnect();
-    }
-  } catch (err) {
-    toast(`操作失败：${err.message}`);
-  }
-});
-
-$("#larkDefault").addEventListener("change", async (e) => {
-  try {
-    await post("/ai/lark/default", { botId: e.target.value });
-    toast("默认 Bot 已更新");
-    await loadLark();
-  } catch (err) {
-    toast(`保存失败：${err.message}`);
-  }
-});
-
-$("#larkBinds").addEventListener("click", async (e) => {
-  const btn = e.target.closest("button[data-lark-unbind]");
-  if (!btn) return;
-  try {
-    await post("/ai/lark/unbind", { chatId: btn.dataset.larkUnbind });
-    await loadLark();
-  } catch (err) {
-    toast(`解除失败：${err.message}`);
-  }
-});
-
 /* ---------------- Bot 编辑里的能力多选 ---------------- */
 
 async function fillEditorCaps(botId) {

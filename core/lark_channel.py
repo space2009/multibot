@@ -1,10 +1,12 @@
-"""飞书内置通道：扫码一次，之后在单聊里直接说话。
+"""飞书内置通道：「连接」里连上飞书，之后在单聊里直接说话。
 
-产品口径（定稿）：
+产品口径（定稿）：飞书不单独开入口，就在能力商店的「连接」里那一条。
+一次连接办完两件事：
 
-1. 点「连接飞书」→ 二维码 → 手机上扫一下；
-2. 系统立刻往这个人的单聊里推一张「选一个 Bot」的卡片；
-3. 点一下按钮 = 绑定成功，卡片原地变成「已连接」，之后直接说话就行。
+1. 连接器装好 lark-cli、跑完它自己的 ``auth login``（用户身份拿到）；
+2. 连上之后这里接管：起事件消费 + 往这个人的单聊推一张「选一个 Bot」的卡片。
+
+点一下卡片 = 绑定成功，卡片原地变成「已连接」，之后直接说话就行。
 
 入向走 lark-cli 的事件总线长连接（``event consume``），不需要公网入口、
 不占飞书回调地址；出向用 ``im +messages-reply`` / ``im +messages-send``。
@@ -17,7 +19,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import logging
 import os
@@ -38,46 +39,24 @@ CARD_EVENT = "card.action.trigger"
 REPLY_LIMIT = 1800
 TURN_TIMEOUT = 900
 CARD_LIMIT = 6          # 卡片上最多列几个 Bot，再多就把人眼睛压死了
-LOGIN_WAIT = 660        # 设备码有效期 600 秒，多留一点给回调
 
 STATUS_PATH = "/ai/lark/status"
 ON_PATH = "/ai/lark/on"
 OFF_PATH = "/ai/lark/off"
-BIND_PATH = "/ai/lark/bind"
-UNBIND_PATH = "/ai/lark/unbind"
-DEFAULT_PATH = "/ai/lark/default"
-LOGIN_START_PATH = "/ai/lark/login/start"
-LOGIN_STATUS_PATH = "/ai/lark/login/status"
 PUSH_PATH = "/ai/lark/push"
 
 _OPEN_ID_RE = re.compile(r"ou_[0-9a-zA-Z_-]{16,}")
 
 
+def _is_feishu(cid: str) -> bool:
+    """连接器 id 是不是飞书那条（可能带 @版本 / :handle 后缀）。"""
+    head = str(cid or "").split("@")[0].split(":")[0].strip().lower()
+    return head in ("feishu", "lark", "飞书")
+
+
 def _now() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
-
-def _json_obj(text: str) -> dict[str, Any]:
-    """从一段混杂输出里抠出第一个 JSON 对象（lark-cli 会夹更新提示）。"""
-    if not text:
-        return {}
-    text = text.strip()
-    try:
-        data = json.loads(text)
-        return data if isinstance(data, dict) else {}
-    except ValueError:
-        pass
-    for line in text.splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            data = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(data, dict):
-            return data
-    return {}
 
 
 class LarkChannel:
@@ -106,7 +85,6 @@ class LarkChannel:
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._cli_cache: list[str] | None = None
-        self._login: dict[str, Any] = {"state": "idle", "openId": "", "message": ""}
         self.last_error = ""
         self.last_event_at = ""
         self.last_event_text = ""
@@ -127,6 +105,7 @@ class LarkChannel:
         raw.setdefault("defaultBotId", "")
         raw.setdefault("openId", "")
         raw.setdefault("onboarded", False)
+        raw.setdefault("onboardedOpenId", "")
         bindings = raw.get("bindings")
         raw["bindings"] = bindings if isinstance(bindings, dict) else {}
         return raw
@@ -501,12 +480,6 @@ class LarkChannel:
             self._save()
         logger.info("飞书绑定 %s -> %s", chat_id[:12], bot_id)
 
-    def set_default(self, bot_id: str) -> dict[str, Any]:
-        with self._lock:
-            self._data["defaultBotId"] = bot_id
-            self._save()
-        return self.status()
-
     @staticmethod
     def _usable(bots: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """能接活的：启用着、并且绑了 CLI。没绑 CLI 的列出来只会让人点了没反应。"""
@@ -623,81 +596,47 @@ class LarkChannel:
             logger.warning("飞书改卡片失败：%s", self.last_error)
         return ok
 
-    # ---------- 扫码接入 ----------
+    # ---------- 连上之后接管 ----------
 
-    def login_start(self) -> dict[str, Any]:
+    def after_connector_ready(self, cid: str) -> None:
+        """「连接」里那条飞书刚连上：一次连接办完两件事。
+
+        1. 拿用户身份（连接器的 ``auth login`` 已经把 user token 落好，这里只读 open_id）；
+        2. 起通道 + 往他的单聊推一张「选一个 Bot」的卡片。
+
+        挂到 ``ConnectorStore.on_ready`` 上，所以用户仍然只在「连接」里点那一下，
+        不需要再记「飞书」这个页签，也不需要额外扫第二次码。
+        """
+        if not _is_feishu(cid):
+            return
         if not self._cli_argv():
-            return {"ok": False, "reason": "找不到可用的飞书 lark-cli：装飞书连接器先"}
-        ok, out = self._run(["auth", "login", "--no-wait", "--json", "--domain", "im"], timeout=90)
-        data = _json_obj(out)
-        url = str(data.get("verification_url") or "")
-        code = str(data.get("device_code") or "")
-        if not ok or not url or not code:
-            return {
-                "ok": False,
-                "reason": "飞书没给出授权链接",
-                "detail": (self.last_error or out)[:300],
-            }
-        png = self.state_dir / "lark-login.png"
-        qr = ""
-        q_ok, _q_out = self._run(
-            ["auth", "qrcode", url, "-o", str(png), "--size", "360"], timeout=60
-        )
-        if q_ok or png.exists():
-            try:
-                qr = "data:image/png;base64," + base64.b64encode(png.read_bytes()).decode("ascii")
-            except OSError:
-                qr = ""
-        with self._lock:
-            self._login = {
-                "state": "waiting",
-                "openId": "",
-                "message": "用手机飞书扫一下",
-                "url": url,
-                "startedAt": _now(),
-            }
-        threading.Thread(target=self._login_wait, args=(code,), name="lark-login", daemon=True).start()
-        return {
-            "ok": True,
-            "state": "waiting",
-            "url": url,
-            "qr": qr,
-            "expiresIn": int(data.get("expires_in") or 600),
-        }
-
-    def login_status(self) -> dict[str, Any]:
-        with self._lock:
-            return dict(self._login)
-
-    def _login_wait(self, code: str) -> None:
-        ok, out = self._run(["auth", "login", "--device-code", code, "--json"], timeout=LOGIN_WAIT)
-        open_id = self._open_id_of(out)
-        if not ok or not open_id:
-            with self._lock:
-                self._login.update(
-                    {
-                        "state": "error",
-                        "message": "扫码没完成，或者授权被取消；再点一次「连接飞书」",
-                    }
-                )
+            self.last_error = "飞书连上了，但没找到它的 lark-cli"
+            return
+        open_id = self._open_id_of("")
+        if not open_id:
+            self.last_error = "飞书连上了，但还没拿到用户身份（auth login 没走完）"
+            logger.warning(self.last_error)
             return
         with self._lock:
-            self._login.update({"state": "authorized", "openId": open_id, "message": "已授权"})
             self._data["openId"] = open_id
             self._save()
+        if not self.enabled:
+            self.enable()
+        if self._data.get("onboarded") and str(self._data.get("onboardedOpenId") or "") == open_id:
+            return  # 同一个人已经推过卡了，别再拿一张同样的卡砸他
         self.onboard(open_id)
 
     def _open_id_of(self, text: str) -> str:
         hit = _OPEN_ID_RE.search(text or "")
         if hit:
             return hit.group(0)
-        # 登录输出里没带就再问一次当前登录身份，别自己拼。
+        # 连接器登录过就有 user token，问一次当前身份即可，别自己拼 open_id。
         _ok, out = self._run(["whoami", "--as", "user"], timeout=30)
         hit = _OPEN_ID_RE.search(out or "")
         return hit.group(0) if hit else ""
 
     def onboard(self, open_id: str = "") -> dict[str, Any]:
-        """往这个人的单聊里推「选一个 Bot」的卡。扫码成功就自动做这一步。"""
+        """往这个人的单聊里推「选一个 Bot」的卡。连上飞书就自动做这一步。"""
         who = open_id or str(self._data.get("openId") or "")
         if not who:
             return {"ok": False, "reason": "还没授权，不知道发给谁"}
@@ -712,6 +651,8 @@ class LarkChannel:
         sent = self._send_card(user_id=who, card=self._card_picker(usable))
         with self._lock:
             self._data["onboarded"] = bool(sent)
+            if sent:
+                self._data["onboardedOpenId"] = who
             self._save()
         return {"ok": sent, "reason": "" if sent else self.last_error, "bots": len(usable)}
 
@@ -803,7 +744,7 @@ def attach_lark_routes(app: Any, *, channel: LarkChannel) -> None:
 
     @app.get(STATUS_PATH, name="lark.status")
     def lark_status() -> Any:
-        return {"ok": True, **channel.status(), "login": channel.login_status()}
+        return {"ok": True, **channel.status()}
 
     @app.post(ON_PATH, name="lark.on")
     def lark_on(payload: dict[str, Any] = Body(default={})) -> Any:  # noqa: B008
@@ -820,50 +761,9 @@ def attach_lark_routes(app: Any, *, channel: LarkChannel) -> None:
     def lark_off() -> Any:
         return {"ok": True, **channel.disable()}
 
-    @app.post(LOGIN_START_PATH, name="lark.login.start")
-    def lark_login_start() -> Any:
-        res = channel.login_start()
-        if not res.get("ok"):
-            return JSONResponse(status_code=502, content={"ok": False, **res})
-        return res
-
-    @app.get(LOGIN_STATUS_PATH, name="lark.login.status")
-    def lark_login_status() -> Any:
-        return {"ok": True, **channel.login_status(), **channel.status()}
-
-    @app.post(DEFAULT_PATH, name="lark.default")
-    def lark_default(payload: dict[str, Any] = Body(default={})) -> Any:  # noqa: B008
-        bot_id = str((payload or {}).get("botId") or "").strip()
-        if bot_id and not channel.bot_of(bot_id):
-            return JSONResponse(
-                status_code=404, content={"ok": False, "code": "unknown_bot", "botId": bot_id}
-            )
-        return {"ok": True, **channel.set_default(bot_id)}
-
     @app.post(PUSH_PATH, name="lark.push")
     def lark_push(payload: dict[str, Any] = Body(default={})) -> Any:  # noqa: B008
         res = channel.onboard(str((payload or {}).get("openId") or ""))
         if not res.get("ok"):
             return JSONResponse(status_code=502, content={"ok": False, **res})
         return res
-
-    @app.post(BIND_PATH, name="lark.bind")
-    def lark_bind(payload: dict[str, Any] = Body(default={})) -> Any:  # noqa: B008
-        chat_id = str((payload or {}).get("chatId") or "").strip()
-        bot_id = str((payload or {}).get("botId") or "").strip()
-        if not chat_id or not bot_id:
-            return JSONResponse(status_code=400, content={"ok": False, "code": "lark_bind_args"})
-        if not channel.bot_of(bot_id):
-            return JSONResponse(
-                status_code=404, content={"ok": False, "code": "unknown_bot", "botId": bot_id}
-            )
-        channel._bind(chat_id, bot_id)  # noqa: SLF001 - 同模块内的写入口
-        return {"ok": True, **channel.status()}
-
-    @app.post(UNBIND_PATH, name="lark.unbind")
-    def lark_unbind(payload: dict[str, Any] = Body(default={})) -> Any:  # noqa: B008
-        chat_id = str((payload or {}).get("chatId") or "").strip()
-        with channel._lock:  # noqa: SLF001
-            channel._data.get("bindings", {}).pop(chat_id, None)  # noqa: SLF001
-            channel._save()  # noqa: SLF001
-        return {"ok": True, **channel.status()}

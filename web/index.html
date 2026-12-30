@@ -491,7 +491,6 @@
   <div class="m-tabs" id="capTabs">
     <button type="button" class="m-tab on" data-tab="caps">技能</button>
     <button type="button" class="m-tab" data-tab="conn">连接</button>
-    <button type="button" class="m-tab" data-tab="lark">飞书</button>
   </div>
   <div id="capPaneCaps">
     <p class="note muted" id="capStoreNote">正在读取清单…</p>
@@ -500,27 +499,6 @@
   <div id="capPaneConn" hidden>
     <p class="note muted" id="connNote">正在读取连接器…</p>
     <div class="cap-store-list" id="connList"></div>
-  </div>
-  <div id="capPaneLark" hidden>
-    <div class="lark-head">
-      <span class="lark-name">飞书</span>
-      <span class="conn-badge off" id="larkBadge">未连接</span>
-      <span class="spacer"></span>
-      <button type="button" class="btn tiny primary" id="larkToggle">连接飞书</button>
-    </div>
-    <p class="conn-line" id="larkHint">扫一次码，之后在飞书单聊里直接说话。</p>
-    <div class="lark-qr-box" id="larkQrBox" hidden>
-      <img class="lark-qr" id="larkQr" alt="飞书授权二维码" />
-      <p class="conn-line">用手机飞书扫这个码，扫完手机里会收到一张选 Bot 的卡片。</p>
-    </div>
-    <label class="conn-field"><span>默认接管的 Bot</span>
-      <select id="larkDefault"><option value="">还没选</option></select>
-    </label>
-    <p class="conn-line" id="larkLast"></p>
-    <details class="lark-adv" id="larkAdv">
-      <summary>高级：按会话指定（<span id="larkBindCount">0</span>）</summary>
-      <div id="larkBinds"></div>
-    </details>
   </div>
 </dialog>
 
