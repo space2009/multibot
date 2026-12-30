@@ -224,6 +224,15 @@ class LarkChannel:
                 path = Path(self.extra_bin_dir) / name
                 if path.exists():
                     out.append(self._wrap_cmd([str(path)]))
+        # npm 全局装的那份是完整版（认 --as bot）。PATH 上可能先撞到一个
+        # 同名的 UAT 精简版（``--as bot is not permitted in this build``），
+        # 所以这里主动排到 PATH 前面，别被它顶掉。
+        appdata = os.environ.get("APPDATA") or ""
+        if appdata:
+            for name in ("lark-cli.cmd", "lark-cli"):
+                path = Path(appdata) / "npm" / name
+                if path.exists():
+                    out.append(self._wrap_cmd([str(path)]))
         home = Path(os.path.expanduser("~"))
         for guess in (
             home / ".workbuddy" / "binaries" / "node" / "cli-connector-packages" / "lark-cli.cmd",
@@ -264,7 +273,8 @@ class LarkChannel:
         except (OSError, subprocess.SubprocessError):
             return False
         out = (proc.stdout or "") + (proc.stderr or "")
-        return '"appId"' in out
+        # 真 lark-cli 会给 appId 和 bot 身份；精简版/UAT 版给不出 bot，直接淘汰。
+        return '"appId"' in out and '"bot"' in out
 
     @staticmethod
     def _wrap_cmd(parts: list[str]) -> list[str]:
@@ -275,7 +285,7 @@ class LarkChannel:
             return ["cmd", "/c", parts[0], *parts[1:]]
         return parts
 
-    def _run(self, args: list[str], timeout: int = 90) -> tuple[bool, str]:
+    def _run(self, args: list[str], timeout: int = 90, stdin_text: str | None = None) -> tuple[bool, str]:
         argv = self._cli_argv()
         if not argv:
             self.last_error = "找不到可用的飞书 lark-cli"
@@ -283,6 +293,7 @@ class LarkChannel:
         try:
             proc = subprocess.run(
                 argv + args,
+                input=stdin_text if stdin_text is not None else "",
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -563,19 +574,24 @@ class LarkChannel:
             ],
         }
 
-    def _write_tmp(self, name: str, payload: dict[str, Any]) -> Path:
-        path = self.state_dir / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        return path
+    @staticmethod
+    def _json_text(payload: dict[str, Any]) -> str:
+        """给 lark-cli 喂的 JSON 文本：中文别转义成 \\uXXXX，读日志时人能看懂。"""
+        return json.dumps(payload, ensure_ascii=False)
 
     def _send_card(self, chat_id: str = "", user_id: str = "", card: dict[str, Any] | None = None) -> bool:
+        """发卡走 stdin（``--content -``）。
+
+        早先是把卡片写成临时文件再 ``--content @路径``，新版 lark-cli 给 ``@文件``
+        加了白名单：只认当前工作目录、账号临时目录、家目录下的 ``files``，
+        数据目录放在 ``%APPDATA%`` 里就被判 "invalid file path" 直接拒发。
+        走 stdin 既不落文件也不进命令行，绕开白名单与引号转义两件事。
+        """
         if not card or not (chat_id or user_id):
             return False
-        path = self._write_tmp("lark-card-out.json", card)
-        args = ["im", "+messages-send", "--as", "bot", "--msg-type", "interactive", "--content", f"@{path}"]
+        args = ["im", "+messages-send", "--as", "bot", "--msg-type", "interactive", "--content", "-"]
         args += ["--chat-id", chat_id] if chat_id else ["--user-id", user_id]
-        ok, _out = self._run(args)
+        ok, _out = self._run(args, stdin_text=self._json_text(card))
         if not ok:
             logger.warning("飞书发卡片失败：%s", self.last_error)
         return ok
@@ -587,10 +603,10 @@ class LarkChannel:
         body = json.loads(json.dumps(card))
         if str(body.get("schema") or "") != "2.0":
             body["open_ids"] = [open_id] if open_id else []
-        path = self._write_tmp("lark-card-patch.json", {"token": token, "card": body})
         ok, _out = self._run(
-            ["api", "POST", "/open-apis/interactive/v1/card/update", "--as", "bot", "--data", f"@{path}"],
+            ["api", "POST", "/open-apis/interactive/v1/card/update", "--as", "bot", "--data", "-"],
             timeout=60,
+            stdin_text=self._json_text({"token": token, "card": body}),
         )
         if not ok:
             logger.warning("飞书改卡片失败：%s", self.last_error)
