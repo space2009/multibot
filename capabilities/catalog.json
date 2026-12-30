@@ -31,6 +31,14 @@
       "summary": "把网页按精确时刻截帧成片：页面写 window.film.frame(t)，无头 Chromium 定位渲染、ffmpeg 编码，同一时刻永远同一张图；也能纯 ffmpeg 拼素材、烧字幕、混音轨，或用 edit.json 摆位合成。",
       "url": "framekit-0.1.0.zip",
       "sha256": "06a5430c00d863510695a0af78c02aa69945cf93cf040e089072c144fdb7bcec"
+    },
+    {
+      "id": "live-auto-reply",
+      "name": "抖音直播间自动回复",
+      "version": "0.1.0",
+      "summary": "抖音「直播服务平台·主播版」直播间的评论全自动客服回复：常驻 worker 秒级采集评论→按客服口径用自带大模型生成→ego 浏览器填入发送并读回校验；三级节流、暂停开关、≤60字/禁链接、单实例防双写都在模板里。换房间/昵称/话术只改 config.json 与 prompt.txt/faq.md。只操作目标直播间输入框，不调外部大模型 API。",
+      "url": "live-auto-reply-0.1.0.zip",
+      "sha256": "a05913088a90211810809b0436f0a8fab6996c5580f8ee5d68c8af2c69718f87"
     }
   ]
 }
