@@ -263,6 +263,8 @@
   window.MBAuth = {
     ready,
     headers: () => (token() ? { Authorization: `Bearer ${token()}` } : {}),
+    // 图片靠 <img src> 取，带不了请求头：页面把票拼到地址上（后端只对只读图片放行 ?t=）。
+    token,
     wrap,
     refresh,
     me,

@@ -31,10 +31,13 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote
 
 PROG = "multibot"
 
 _TIMEOUT_DEFAULT = 30.0
+# 跟后端 uploads 的上限对齐：这边先拦一下，别等后端回 413 才说清楚。
+MAX_ATTACH_BYTES = 10 * 1024 * 1024
 
 
 class ToolError(RuntimeError):
@@ -119,6 +122,37 @@ def _call(
         return json.loads(body)
     except ValueError:
         return {"raw": body[:2000]}
+
+
+def _upload_bytes(raw: bytes, name: str) -> dict[str, Any]:
+    """传一次原始字节到 uploads（不走 JSON，也不做 base64 放大）。"""
+    api, tok = api_base(), token()
+    if not api or not tok:
+        raise ToolError(
+            "没有连上后端（缺 MULTIBOT_WORKER_API / MULTIBOT_WORKER_TOKEN）—— 我是被单独跑起来的，不在某轮对话里"
+        )
+    query = f"botId={quote(caller_bot())}&name={quote(name)}"
+    request = urllib.request.Request(f"{api}/ai/chat/upload?{query}", data=raw, method="POST")
+    request.add_header("X-Worker-Token", tok)
+    request.add_header("Content-Type", "application/octet-stream")
+    try:
+        with urllib.request.urlopen(request, timeout=60.0) as response:
+            body = response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        try:
+            payload = json.loads(detail)
+        except ValueError:
+            payload = {"reason": detail[:300]}
+        raise ToolError(
+            f"{payload.get('code') or 'http_' + str(exc.code)}：{payload.get('reason') or payload}"
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise ToolError(f"连不上后端（{api}）：{exc.reason}") from exc
+    try:
+        return json.loads(body)
+    except ValueError:
+        raise ToolError(f"后端回了看不懂的东西：{body[:200]}") from None
 
 
 def _row(result: Any, key: str = "worker") -> dict[str, Any]:
@@ -220,6 +254,44 @@ def _do_inbox(ns: argparse.Namespace) -> str:
         if body:
             lines.append("  " + body.replace("\n", "\n  "))
     return "\n".join(lines)
+
+
+def _do_attach(ns: argparse.Namespace) -> str:
+    """把一张本机图片贴到当前这轮对话里：图先落 uploads，再挂到这一轮的运行态。
+
+    以前 bot 只能把 ``C:\\...\\out.png`` 写进正文，主人在页面上只看到一个空行：
+    WebView 是 http 页面，本机路径当不了 src。走这条命令，图才会出现在回答下面。
+    """
+    raw_path = str(ns.file or "").strip()
+    if not raw_path:
+        raise ToolError("贴哪张图？--file 给个本机路径")
+    path = Path(raw_path).expanduser()
+    if not path.is_file():
+        raise ToolError(f"找不到文件：{path}")
+    size = path.stat().st_size
+    if size <= 0:
+        raise ToolError(f"这个文件是空的：{path.name}")
+    if size > MAX_ATTACH_BYTES:
+        raise ToolError(
+            f"图太大（{size // 1024 // 1024}MB）：单张上限 {MAX_ATTACH_BYTES // 1024 // 1024}MB"
+        )
+    row = _upload_bytes(path.read_bytes(), str(ns.name or path.name))
+    aid = str(row.get("id") or "")
+    if not aid:
+        raise ToolError("后端没给附件 id，没贴成")
+    name = str(row.get("name") or path.name)
+    chat_id = caller_chat()
+    if chat_id:
+        try:
+            _call("POST", "/ai/chat/attach", {"chatId": chat_id, "attachmentId": aid})
+            return _line(f"ok 已贴到这一轮：{name}", "主人在回答下面就能看到这张图")
+        except ToolError:
+            # 这一轮已经收尾（或运行态没挂上）：退回正文里放图，前端照样显示
+            pass
+    return _line(
+        f"ok 已存：{name}",
+        f"这一轮已经收尾，把这一句写进回答：![](/ai/uploads/{aid})",
+    )
 
 
 def _worker_lines(rows: list[dict[str, Any]]) -> str:
@@ -828,6 +900,18 @@ SPECS: list[dict[str, Any]] = [
             ("--status", {"choices": ["draft", "review", "approved"], "help": "收完置什么状态，默认 draft"}),
         ],
         "run": _do_assets,
+    },
+    {
+        "name": "attach",
+        "scope": "bot",
+        "usage": "attach --file <本机图片> [--name 显示名]",
+        "summary": "把一张图贴到当前这轮对话里，主人直接在回答下面看到图。"
+                   "产出的图要给人看就走它 —— 正文里写 C:\\... 的路径，主人在页面上只看到空行",
+        "args": [
+            ("--file", {"help": "要贴的图片路径（png/jpg/webp/gif）"}),
+            ("--name", {"help": "显示名，默认用文件名"}),
+        ],
+        "run": _do_attach,
     },
 ]
 

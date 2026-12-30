@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -35,6 +36,7 @@ LIVE_PATH = "/ai/chat/live"
 LOG_PATH = "/ai/chat/stream"
 PROCESS_PATH = "/ai/chat/process"
 UPLOAD_PATH = "/ai/chat/upload"
+ATTACH_PATH = "/ai/chat/attach"
 UPLOAD_FILE_PATH = "/ai/uploads/{attachment_id}"
 
 # 附件落盘位置（相对仓库根）：Bot 的 cwd 是自己的家，绝对路径才读得到。
@@ -671,6 +673,47 @@ def _summarize(value: Any, limit: int = 90) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _image_blocks(payload: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """assistant 快照里的图片块。
+
+    CLI 各家形状不同：Anthropic 是 ``{"type":"image","source":{...}}``，OpenAI 是
+    ``{"type":"image_url","image_url":{"url":...}}``，个别 CLI 干脆给 ``path``。
+    这里只负责把它们挑出来，怎么落盘交给 ``_image_attachment``。
+    """
+    return [
+        block
+        for block in _content_blocks(payload)
+        if str(block.get("type") or "") in {"image", "image_url"}
+    ]
+
+
+def _extension_for_media(media_type: str) -> str:
+    """image/png → .png；不认识的就按 png 存，至少能显示。"""
+    ext = str(media_type or "").split("/")[-1].split(";")[0].strip().lower()
+    if ext == "jpeg":
+        ext = "jpg"
+    return f".{ext}" if ext.isalnum() else ".png"
+
+
+def _guess_image_name(url: str, media_type: str = "") -> str:
+    """给外链 / base64 起个文件名：外链取路径尾段，取不到就用时间戳。"""
+    tail = str(url or "").split("?")[0].rstrip("/").split("/")[-1]
+    if tail and "." in tail and len(tail) <= 60:
+        return tail
+    stem = "image-" + datetime.now().strftime("%H%M%S")
+    return stem + _extension_for_media(media_type)
+
+
+def _decode_data_uri(uri: str) -> tuple[str, bytes]:
+    """``data:image/png;base64,....`` → (media_type, bytes)。解不开就是空。"""
+    try:
+        head, _, data = uri.partition(",")
+        media_type = head.split(":", 1)[-1].split(";")[0]
+        return media_type, base64.b64decode(data)
+    except Exception:  # noqa: BLE001 - 解不开就当这张图没给
+        return "", b""
+
+
 def _assistant_tools(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
     """assistant 快照里的 tool_use 块：id / name / 一行参数摘要。"""
     tools: list[dict[str, Any]] = []
@@ -762,6 +805,8 @@ class _TurnState:
         "last_full",
         "last_reasoning",
         "item_text",
+        "attachments",
+        "seen_images",
     )
 
     def __init__(self) -> None:
@@ -780,6 +825,10 @@ class _TurnState:
         # codex 的 item 是按 id 累积的（item.updated 会重发变长的全文），
         # 每条 item 单独记已经发到哪，避免同一段正文/思考重复上屏。
         self.item_text: dict[str, str] = {}
+        # 这一轮 bot 产出的图：assistant 快照里的 image / image_url 块落成附件行。
+        # 以前这类块被当成「不是 text」直接扔掉，前端就只剩一个空行。
+        self.attachments: list[dict[str, Any]] = []
+        self.seen_images: set[str] = set()
 
 
 class AgentChatService:
@@ -845,6 +894,9 @@ class AgentChatService:
         self.worker_api_provider: Callable[[], str] | None = None
         self.worker_token: str = ""
         self._running: dict[str, subprocess.Popen[bytes]] = {}
+        # 正在跑的那一轮的状态，按 chatId 挂在服务上：bot 用 `multibot attach` 贴图时，
+        # 路由要能找到「当前这一轮」把附件塞进收尾记录里（跑完就摘掉）。
+        self._turns: dict[str, _TurnState] = {}
         # 解析出来的 CLI 路径：扫描器整表探测一次要 3.5 秒（20 个候选逐个跑 --version），
         # 而且是在事件循环里同步跑的，扫的时候别的对话全卡住。路径一旦定下来就记死，
         # 命中只要一次 is_file（0.1ms 级）；文件没了才失效重扫。
@@ -1016,6 +1068,107 @@ class AgentChatService:
                 row["text"] = _read_text_file(file)
             return row
         return None
+
+    # ---------- 这一轮产出的图 ----------
+
+    def _image_attachment(self, block: Mapping[str, Any]) -> dict[str, Any] | None:
+        """一个图片块 → 能回显的附件行。
+
+        只有两种结局：外链原样给前端（浏览器自己去取），其余（base64、本机路径）
+        先落进 uploads 再给 id —— 前端认的就这两种，本地 ``C:\\...`` 当 src 是死路。
+        """
+        src = block.get("source")
+        src = src if isinstance(src, dict) else {}
+        url = ""
+        if isinstance(block.get("image_url"), dict):
+            url = str(block["image_url"].get("url") or "")
+        elif isinstance(block.get("image_url"), str):
+            url = block["image_url"]
+        url = url or str(src.get("url") or block.get("url") or "")
+        media_type = str(src.get("media_type") or block.get("media_type") or "")
+
+        if url.startswith("data:"):
+            media_type, raw = _decode_data_uri(url)
+            return self._save_image(raw, _guess_image_name(url, media_type))
+        if url.startswith(("http://", "https://")):
+            return {"url": url, "name": _guess_image_name(url, media_type), "kind": "image"}
+
+        if src.get("type") == "base64" and src.get("data"):
+            try:
+                raw = base64.b64decode(str(src["data"]))
+            except Exception:  # noqa: BLE001 - 坏 base64 不该拖垮整轮
+                return None
+            return self._save_image(raw, _guess_image_name("", media_type))
+
+        # 个别 CLI 直接给本机路径（``path`` / ``file``），读得到就落盘，读不到就放弃。
+        path = str(block.get("path") or block.get("file") or url or "").strip()
+        if not path:
+            return None
+        file = Path(path)
+        try:
+            if not file.is_file() or file.stat().st_size > MAX_UPLOAD_BYTES:
+                return None
+            return self._save_image(file.read_bytes(), file.name)
+        except OSError:
+            return None
+
+    def _save_image(self, raw: bytes, name: str) -> dict[str, Any] | None:
+        """落盘成附件行；落不了（太大/空的/不是图）就当这张没给。"""
+        if not raw or len(raw) > MAX_UPLOAD_BYTES:
+            return None
+        try:
+            row = self.save_attachment(name=name, raw=raw)
+        except ValueError:
+            return None
+        return {
+            "id": str(row.get("id") or ""),
+            "name": str(row.get("name") or name),
+            "kind": str(row.get("kind") or "image"),
+            "bytes": int(row.get("bytes") or len(raw)),
+        }
+
+    def _turn_images(self, st: _TurnState, payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """把快照里的图落成附件（同一张只落一次），返回这一行新落下的。"""
+        fresh: list[dict[str, Any]] = []
+        for block in _image_blocks(payload):
+            try:
+                row = self._image_attachment(block)
+            except Exception as exc:  # noqa: BLE001 - 落图失败不能拖垮一整轮
+                logger.warning("图片块落盘失败：%s", exc)
+                continue
+            if not row:
+                continue
+            key = str(row.get("url") or row.get("id") or "")
+            if not key or key in st.seen_images:
+                continue
+            st.seen_images.add(key)
+            st.attachments.append(row)
+            fresh.append(row)
+        return fresh
+
+    def attach_to_turn(self, chat_id: str, attachment_id: str) -> dict[str, Any] | None:
+        """把一张已经落盘的图挂到正在跑的这一轮上。
+
+        ``multibot attach`` 走这里：图先传到 uploads，再挂到当前回合，收尾时和正文
+        一起落库 —— 界面就把它画在回答下面。这一轮已经结束就返回 None，让 bot 改走
+        正文里的 ``![](/ai/uploads/<id>)``。
+        """
+        row = self.find_attachment(attachment_id)
+        if not row:
+            return None
+        st = self._turns.get(str(chat_id or ""))
+        if st is None:
+            return None
+        att = {
+            "id": str(row.get("id") or ""),
+            "name": str(row.get("name") or ""),
+            "kind": str(row.get("kind") or "image"),
+            "bytes": int(row.get("bytes") or 0),
+        }
+        if att["id"] not in st.seen_images:
+            st.seen_images.add(att["id"])
+            st.attachments.append(att)
+        return att
 
     def is_running(self, bot_id: str) -> bool:
         if bot_id in self._running:
@@ -1555,6 +1708,10 @@ class AgentChatService:
                             "summary": tool["summary"],
                             "status": "running",
                         })
+                    # 图片块：以前只认 text，图块被当成噪声扔掉，前端那边只剩空行。
+                    # 现在把它落成附件发出去，收尾时再跟正文一起落库。
+                    for row in self._turn_images(st, payload):
+                        events.append({"type": "attachment", "attachments": [row]})
                 elif ptype == "stream_event":
                     # 逐块增量（claude 带 --include-partial-messages 才有）。正文在这里
                     # 就发出去，随后那条完整 assistant 快照只用来对账、不重发：last_full
@@ -1942,6 +2099,9 @@ class AgentChatService:
         yield {"type": "status", "phase": "thinking", "text": "正在思考"}
 
         st = _TurnState()
+        # 挂出来给 `multibot attach` 用：bot 在跑到一半时才来贴图，路由按 chatId 找这一轮。
+        if chat_id:
+            self._turns[chat_id] = st
         queue: asyncio.Queue[tuple[str, bytes]] = asyncio.Queue()
         pump_loop = asyncio.get_running_loop()
         pumps: list[threading.Thread] = [
@@ -2044,6 +2204,10 @@ class AgentChatService:
             if aborted or proc.returncode is None:
                 _kill(proc)
             self._running.pop(key, None)
+            # CLI 已经退出就再没人能调 `multibot attach` 了：运行态在这里摘，不往后拖，
+            # 免得异常/取消提前退出时留一份没人清的挂载点。图已经收在 st 里，照常落库。
+            if chat_id:
+                self._turns.pop(chat_id, None)
 
         stderr_text = ""
         stderr_diagnostic = False
@@ -2093,6 +2257,8 @@ class AgentChatService:
                     # 思考合并成一段（超长截断），工具只留摘要：历史里不存参数全文。
                     "reasoning": "".join(st.reasoning_parts)[:8000],
                     "tools": st.tool_events[:20],
+                    # 这一轮产出的图（含 `multibot attach` 贴进来的）挂在回答下面回放。
+                    **({"attachments": st.attachments} if st.attachments else {}),
                 },
             )
 
@@ -2451,6 +2617,27 @@ def attach_agent_chat_routes(
             "kind": row["kind"],
             "bytes": row["bytes"],
         }
+
+    @app.post(ATTACH_PATH, name="ai.chat.attach")
+    def ai_chat_attach(payload: dict[str, Any]) -> Any:
+        """把已经传上来的图挂到正在跑的这一轮（`multibot attach` 的第二跳）。
+
+        为什么不直接让工具写 session 文件：那一轮还没收尾，落库在收尾时做；这里只把
+        附件塞进这一轮的运行态，收尾时和正文一起落 —— 顺序和「主人自己发的图」一致。
+        """
+        chat_id = str(payload.get("chatId") or "")
+        attachment_id = str(payload.get("attachmentId") or "")
+        row = service.attach_to_turn(chat_id, attachment_id)
+        if row is None:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "ok": False,
+                    "code": "turn_gone",
+                    "reason": "这一轮已经收尾（或图找不到）：把地址写进回答里，例如 ![](/ai/uploads/<id>)",
+                },
+            )
+        return {"ok": True, "chatId": chat_id, "attachment": row}
 
     @app.get(UPLOAD_FILE_PATH, name="ai.upload.file")
     def ai_upload_file(attachment_id: str) -> Any:

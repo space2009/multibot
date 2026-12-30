@@ -414,10 +414,25 @@ def _open_request(request: Request) -> bool:
     return any(path.startswith(p) for p in OPEN_PREFIXES)
 
 
+def _media_request(request: Request) -> bool:
+    """图片这类「页面直接用 <img> 取」的只读路由。
+
+    为什么单独认它们：``<img src>`` 带不上 ``Authorization`` 头，浏览器只发裸 GET。
+    所以这几条允许把票挂在 query（``?t=<access_token>``），且只放行 GET/HEAD ——
+    写接口（上传、删除、改状态）一律仍然只认 Bearer，票在地址栏里漏出去也改不了东西。
+    """
+    if request.method not in ("GET", "HEAD"):
+        return False
+    path = request.url.path
+    if path.startswith("/ai/uploads/"):
+        return True
+    return path.startswith("/ai/assets/") and path.endswith(("/thumb", "/raw"))
+
+
 def install_auth_gate(app: FastAPI, service: AuthService, *, worker_token: str = "") -> None:
     """挂全局鉴权中间件。
 
-    判定顺序写死：白名单 → ``x-worker-token`` → Bearer。
+    判定顺序写死：白名单 → ``x-worker-token`` → Bearer（只读图片允许用 ``?t=`` 带票）。
     worker token 必须排在用户 token 前面：bot 之间的 @ 接力是 worker 在回信，
     它身上没有用户 JWT，顺序反了接力当场断。
     """
@@ -432,6 +447,8 @@ def install_auth_gate(app: FastAPI, service: AuthService, *, worker_token: str =
 
         auth = request.headers.get("authorization") or ""
         token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if not token and _media_request(request):
+            token = str(request.query_params.get("t") or "").strip()
         if not token:
             return JSONResponse(
                 {"error": "token_invalid", "detail": "缺少访问令牌，请登录"},

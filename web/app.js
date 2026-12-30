@@ -98,6 +98,21 @@ try {
 // 令牌头：登录门（auth.js）装上之后每个请求都得带；没装就空对象（老页面/单元测试）。
 const authHeaders = () => (window.MBAuth ? window.MBAuth.headers() : {});
 
+// 图片要走 <img src>，浏览器不会给它带 Authorization 头，所以地址上挂一张票
+// （后端只对 GET 的 /ai/uploads/*、/ai/assets/*/thumb|raw 认 ?t=，写接口仍然只认头）。
+const mediaUrl = (path) => {
+  const tok = window.MBAuth && window.MBAuth.token ? window.MBAuth.token() : "";
+  if (!tok || !path) return path;
+  return path + (path.includes("?") ? "&" : "?") + "t=" + encodeURIComponent(tok);
+};
+
+// 附件行的取图地址：bot 给的是外链就直接用，其余一律是本机 uploads。
+const attachmentSrc = (a) => {
+  const raw = a.url || (a.id ? `/ai/uploads/${a.id}` : "");
+  if (!raw) return "";
+  return /^(https?:|data:|blob:)/i.test(raw) ? raw : mediaUrl(raw);
+};
+
 async function api(path, options = {}) {
   const opts = { ...options };
   // 头要合并而不是让 options 整体顶掉：以前 options.headers 一并就会丢 Content-Type
@@ -1436,7 +1451,7 @@ function buildAttachmentPreview(atts) {
   for (const a of atts) {
     if (a.kind === "image") {
       const img = document.createElement("img");
-      img.src = `/ai/uploads/${a.id}`;
+      img.src = attachmentSrc(a);
       img.alt = a.name || "图片";
       img.loading = "lazy";
       box.append(img);
@@ -1450,6 +1465,28 @@ function buildAttachmentPreview(atts) {
   return box;
 }
 
+/* 这一轮 bot 产出的图：挂在正文下面，跟历史回放同一个画法（addMessage 的 atts 分支）。
+   图是一张一张到的，所以按 id/url 去重、追加到同一块里，不每来一张就新起一块。 */
+function appendTurnAttachments(textEl, list) {
+  const atts = (list || []).filter((a) => a && (a.id || a.url));
+  if (!atts.length) return;
+  const host = textEl.parentElement || textEl;
+  let box = host.querySelector(".msg-atts.turn-atts");
+  if (!box) {
+    box = document.createElement("div");
+    box.className = "msg-atts turn-atts";
+    host.append(box);
+  }
+  const have = new Set([...box.children].map((n) => n.dataset.att));
+  const fresh = atts.filter((a) => !have.has(a.url || a.id));
+  if (!fresh.length) return;
+  const preview = buildAttachmentPreview(fresh);
+  [...preview.children].forEach((node, i) => {
+    node.dataset.att = fresh[i].url || fresh[i].id || "";
+    box.append(node);
+  });
+}
+
 function renderAttachments() {
   const box = $("#attachments");
   box.innerHTML = "";
@@ -1460,7 +1497,7 @@ function renderAttachments() {
     chip.title = a.name;
     if (a.kind === "image") {
       const img = document.createElement("img");
-      img.src = `/ai/uploads/${a.id}`;
+      img.src = attachmentSrc(a);
       img.alt = "";
       chip.append(img);
     } else {
@@ -1846,11 +1883,14 @@ function mdInline(src, ctx) {
   });
 
   /* 图片 */
-  s = s.replace(/!\[([^\]\n]*)\]\(\s*([^\s)]+)(?:\s+(?:&quot;|["'])([^&"'\)]*)(?:&quot;|["']))?\s*\)/g, (_, alt, url, title) =>
-    keep(
-      `<img src="${url}" alt="${alt}"${title ? ` title="${title}"` : ""} loading="lazy" decoding="async">`
-    )
-  );
+  s = s.replace(/!\[([^\]\n]*)\]\(\s*([^\s)]+)(?:\s+(?:&quot;|["'])([^&"'\)]*)(?:&quot;|["']))?\s*\)/g, (_, alt, url, title) => {
+    // 同源的图（/ai/uploads、/ai/assets）也走 mediaUrl 带上票：登录门开着时
+    // 裸 src 一律 401，bot 自己写 ![](/ai/uploads/x) 就会是破图。
+    const src = url.startsWith("/ai/") && !url.includes("?") ? mediaUrl(url) : url;
+    return keep(
+      `<img src="${src}" alt="${alt}"${title ? ` title="${title}"` : ""} loading="lazy" decoding="async">`
+    );
+  });
 
   /* 行内链接 */
   s = s.replace(
@@ -2852,6 +2892,13 @@ function handleEvent(ev) {
       $("#messages").append(box);
       scrollBottom();
       runOf(convKey()).running = false;
+      break;
+    }
+    case "attachment": {
+      // bot 这一轮产出的图：贴在正文下面，不再只剩一个本地路径换来的空行。
+      const b = liveBubble || ensureLiveBubble(ev.botId ? { id: ev.botId, name: ev.botName || "Bot" } : null);
+      appendTurnAttachments(b, ev.attachments || []);
+      scrollBottom();
       break;
     }
     case "done": {
@@ -4885,7 +4932,7 @@ function assetCardHtml(row) {
   const canThumb = kind === "video" || kind === "image";
   const id = escapeHtml(row.id);
   const thumb = canThumb
-    ? `<img src="/ai/assets/${encodeURIComponent(row.id)}/thumb" alt="" loading="lazy" />`
+    ? `<img src="${escapeHtml(mediaUrl(`/ai/assets/${encodeURIComponent(row.id)}/thumb`))}" alt="" loading="lazy" />`
     : `<span class="ph">${escapeHtml(ASSET_KIND_TEXT[kind] || kind)}</span>`;
   const dur = kind === "video" && row.duration ? `<span class="asset-dur">${fmtDuration(row.duration)}</span>` : "";
   const name = String(row.path || row.id || "").split(/[\\/]/).pop() || row.id;
@@ -4948,9 +4995,10 @@ async function openAssetView(id) {
   if (!box || !body || !id) return;
   assetViewId = id;
   const raw = `/ai/assets/${encodeURIComponent(id)}/raw`;
+  const rawUrl = mediaUrl(raw);
   $("#assetViewName").textContent = "读取中…";
   $("#assetViewPath").textContent = "";
-  $("#btnAssetDownload").setAttribute("href", raw + "?dl=1");
+  $("#btnAssetDownload").setAttribute("href", mediaUrl(raw + "?dl=1"));
   box.hidden = false;
   body.innerHTML = `<div class="asset-view-empty">读取中…</div>`;
   try {
@@ -4960,14 +5008,14 @@ async function openAssetView(id) {
     $("#assetViewPath").textContent = row.path || "";
     const kind = row.kind || "file";
     if (kind === "image") {
-      body.innerHTML = `<img src="${raw}" alt="" />`;
+      body.innerHTML = `<img src="${rawUrl}" alt="" />`;
     } else if (kind === "video") {
-      body.innerHTML = `<video controls autoplay src="${raw}"></video>`;
+      body.innerHTML = `<video controls autoplay src="${rawUrl}"></video>`;
     } else if (kind === "audio") {
-      body.innerHTML = `<audio controls src="${raw}"></audio>`;
+      body.innerHTML = `<audio controls src="${rawUrl}"></audio>`;
     } else if (kind === "text") {
       // 文本就地看：只取前 20 万字符，超大文件不往浏览器里灌
-      const text = await fetch(raw).then((r) => r.text());
+      const text = await fetch(rawUrl).then((r) => r.text());
       if (assetViewId !== id) return;
       body.innerHTML = `<pre>${escapeHtml(text.slice(0, 200000))}</pre>`;
     } else {
