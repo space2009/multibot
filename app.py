@@ -79,6 +79,7 @@ from core.cli_install import InstallManager, attach_cli_install_routes  # noqa: 
 from core.lark_channel import LarkChannel, attach_lark_routes  # noqa: E402
 from core.messages import MessageStore, attach_message_routes  # noqa: E402
 from core.notify import NotifyStore, attach_notify_routes  # noqa: E402
+from core.studio import StudioStore, attach_studio_routes  # noqa: E402
 from core.workers import WorkerRuntime  # noqa: E402
 from core.workers.routes import attach_worker_routes  # noqa: E402
 
@@ -367,6 +368,14 @@ def build_app() -> FastAPI:
     attach_asset_routes(app, store=assets)
     app.state.assets = assets
 
+    # 短剧创作台：剧集维度的业务层。真相落文件（成片\<品牌>\<产品>\剧情\<剧名>\），
+    # 账本只记"有哪些剧、这一集是哪一版"；派单仍然由编导 Bot 往下发，这里不起子进程。
+    # 配方从随包的 docs/recipes 铺到库根 _sys/recipes —— 换风格是换 JSON，不发版。
+    studio = StudioStore(assets=assets, crews=crews, chat=chat, bots=bot_store,
+                         seed_root=ROOT / "docs")
+    attach_studio_routes(app, studio=studio)
+    app.state.studio = studio
+
     # 账号底座：登录 / 会话 / 验签都归它，云端地址不出后端。
     # state 目录放本机 device-id 和离线宽限账本（auth-cache.json）。
     auth = AuthService(state_dir=state)
@@ -414,7 +423,7 @@ def build_app() -> FastAPI:
         地址里带上文件修改时间，改一次就换一个 URL，不可能再命中旧缓存。
         """
         html = (WEB / "index.html").read_text(encoding="utf-8")
-        for asset in ("style.css", "app.js", "notify.js"):
+        for asset in ("style.css", "app.js", "notify.js", "studio.css", "studio.js"):
             path = WEB / asset
             if path.is_file():
                 stamp = int(path.stat().st_mtime)

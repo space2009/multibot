@@ -1,10 +1,10 @@
 {
-  "version": "2.3.2",
+  "version": "2.3.3",
   "connectors": [
     {
       "id": "jimeng",
       "name": "即梦",
-      "version": "2.1.0",
+      "version": "2.1.1",
       "summary": "即梦画布：出图、出片、等任务、下产物。点「连接」装它官方 CLI，授权完就能用",
       "kind": "cli",
       "manifest": {
@@ -12,7 +12,7 @@
         "id": "jimeng",
         "name": "即梦",
         "vendor": "即梦AI",
-        "version": "2.1.0",
+        "version": "2.1.1",
         "summary": "即梦画布：出图、出片、等任务、下产物。点「连接」装它官方 CLI，授权完就能用",
         "kind": "cli",
         "entry": {
@@ -61,7 +61,7 @@
         "inject": {
           "path": true
         },
-        "skill": "# 即梦（dreamina-canvas）\n\n命令是 `dreamina-canvas`，所有子命令都支持 `--format json`。\n\n- 查账号与积分：`dreamina-canvas auth account --format json`\n- 列可用图片模型：`dreamina-canvas model ls --type image`\n- 建图节点并跑：`dreamina-canvas node create image --project-id <ID> --model <模型> --ratio <比例> --resolution <清晰度> --count <张数> --prompt \"<提示词>\" --run --non-interactive --format json`\n- 等任务：`dreamina-canvas operation wait <submitId> --project-id <ID> --format json`\n- 下产物：`dreamina-canvas resource download <资源ID> --project-id <ID> --output <本机路径> --format json`\n\n登录、积分、会员都由 CLI 自己管，报错原文直接回给派单方，不要自己编错误码。\n"
+        "skill": "# 即梦（dreamina-canvas）\n\n命令是 `dreamina-canvas`，所有子命令都支持 `--format json`。\n\n- 查账号与积分：`dreamina-canvas auth account --format json`\n- 列可用模型：`dreamina-canvas model ls --type image|video`\n- 出图：`dreamina-canvas node create image --project-id <ID> --model <模型> --ratio <比例> --resolution <清晰度> --count <张数> --prompt \"<提示词>\" --run --non-interactive --format json`\n- 出视频（参考生视频）：`dreamina-canvas node create video --mode m2v --project-id <ID> --model <模型> --duration <秒> --ratio <比例> --resolution <720P> --ref <首帧或素材引用> --prompt \"<提示词>\" --run --wait --non-interactive --format json`\n- 出视频（首尾帧）：`--mode first_last_frame --ref <首帧> [--ref <尾帧>]`，此模式会锁定输出宽高比，`--ratio` 必须 `adaptive`\n- 素材引用写法：prompt 与 `--ref` 里用 `{{node:node_xxx}}`、`{{res:resourceId}}`、`{{uri:…}}`、`{{vid:…}}`\n- 省钱三件：`--dry-run`（只校验出计划，不报价不扣分）、`--credit-ceiling <N>`（报价超上限就在运行前停）、`--submit-id <UUID>`（重试/续跑复用同一个，避免重复扣费）\n- 等任务：`dreamina-canvas operation wait <submitId> --project-id <ID> --format json`\n- 下产物：`dreamina-canvas resource download <资源ID> --project-id <ID> --output <本机路径> --format json`\n\n登录、积分、会员都由 CLI 自己管，报错原文直接回给派单方，不要自己编错误码。\n"
       }
     },
     {

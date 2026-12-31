@@ -387,6 +387,46 @@ create table if not exists publish_record (
     stat_date  text not null,
     primary key (film_id, channel, stat_date)
 );
+
+-- 14 剧集（短剧创作台的顶层：一个剧名 = 一个 project，下挂多集）
+--    真相同时在文件里（project.json 等），这张表只做"有哪些剧、排到第几集"的索引。
+create table if not exists drama_project (
+    project_id      text primary key,
+    name            text not null,              -- 剧名
+    brand_id        text,
+    brand_name      text,
+    product_id      text,
+    product_name    text,
+    crew_id         text,                       -- 承接生产的小组（drama7）
+    director_bot_id text,                       -- 编导 bot：派单只发给它
+    genre           text,                       -- 剧情
+    aspect          text,                       -- 9:16 / 16:9（首帧锁定后不能改）
+    fps             integer,
+    style           text,
+    recipe_id       text,                       -- 配方在 _sys/recipes/<id>.json
+    recipe_version  integer,
+    status          text not null default 'draft',
+    root_dir        text not null,              -- 成片\品牌\产品\剧情\剧名
+    created_at      text,
+    updated_at      text
+);
+create index if not exists ix_drama_project_status on drama_project(status);
+
+-- 15 集
+create table if not exists drama_episode (
+    episode_id      text primary key,
+    project_id      text not null references drama_project(project_id),
+    ep_no           integer not null,
+    title           text,
+    status          text not null default 'draft',   -- 阶段键：script|casting|…|approved
+    target_duration_s integer,
+    script_path     text,
+    final_asset_id  text,
+    locked_at       text,                            -- G1 锁稿时间
+    created_at      text,
+    updated_at      text
+);
+create unique index if not exists ux_drama_episode_no on drama_episode(project_id, ep_no);
 """
 
 # 老库补列：只加列，不动数据。新库建完就有这些列，这里是幂等的。
@@ -407,6 +447,15 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("version", "alter table asset add column version integer not null default 1"),
     ("ai_generated", "alter table asset add column ai_generated integer not null default 0"),
     ("owner_id", "alter table asset add column owner_id text"),
+)
+
+# 镜头级也要跟着长：创作台要按镜头记"这一镜重跑了几次、为什么失败、脸对不对"。
+# 归因靠这四个字段，缺了就只能整片重来——所以它们跟 film_shot 一起进老库。
+_SHOT_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("prompt_hash", "alter table film_shot add column prompt_hash text"),
+    ("attempts", "alter table film_shot add column attempts integer not null default 0"),
+    ("fail_class", "alter table film_shot add column fail_class text"),
+    ("face_check", "alter table film_shot add column face_check text"),
 )
 
 
@@ -560,6 +609,14 @@ class AssetsStore:
         cols = {r[1] for r in conn.execute("pragma table_info(asset)").fetchall()}
         for col, sql in _MIGRATIONS:
             if col not in cols:
+                try:
+                    conn.execute(sql)
+                except sqlite3.OperationalError:
+                    pass
+        # 镜头级四列：老库里 film_shot 没有这四列时补上，只加列不动数据
+        shot_cols = {r[1] for r in conn.execute("pragma table_info(film_shot)").fetchall()}
+        for col, sql in _SHOT_COLUMNS:
+            if col not in shot_cols:
                 try:
                     conn.execute(sql)
                 except sqlite3.OperationalError:

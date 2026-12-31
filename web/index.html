@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>MultiBot 协作</title>
 <link rel="stylesheet" href="/web/style.css" />
+<link rel="stylesheet" href="/web/studio.css" />
 </head>
 <body>
 
@@ -105,6 +106,22 @@
           </span>
         </li>
       </ul>
+
+      <!-- 剧集：短剧创作台的入口。一部剧一行，展开是它下面的集，每行带阶段状态点。
+           产物不在这里，落在库根 成片\<品牌>\<产品>\剧情\<剧名>\ 下，这里只是入口和闸门。 -->
+      <div class="side-label" data-fold="studio">
+        <span class="side-name">剧集</span>
+        <span class="side-r">
+          <span class="side-unread" hidden></span>
+          <button class="side-caret" type="button" aria-label="折叠剧集" aria-expanded="true">
+            <svg width="9" height="9" viewBox="0 0 9 9" fill="none"><path d="M1.6 2.9L4.5 6l2.9-3.1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <button id="btnNewStudio" class="side-add" title="新建剧集" aria-label="新建剧集">
+            <svg width="13" height="13" viewBox="0 0 14 14"><path d="M7 3v8M3 7h8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          </button>
+        </span>
+      </div>
+      <ul id="studioList" class="bots" data-fold-body="studio"></ul>
     </div>
 
     <div class="side-foot">
@@ -263,6 +280,40 @@
           <div class="asset-grid" id="assetGrid"></div>
           <div class="asset-foot" id="assetFoot"></div>
         </div>
+      </div>
+    </div>
+
+    <!-- 短剧创作台：主区视图，与资产库面板并列。打开时 chatPane 收起；
+         点回任何一个 Bot / 群聊就自动退出（studio.js 盯着 chatPane 的 hidden 变化）。 -->
+    <div id="studioPane" class="pane studio-pane" hidden>
+      <div class="studio-bar">
+        <button id="studioBack" class="studio-act" type="button">← 返回</button>
+        <div id="studioTitle" class="studio-title"><b>剧集</b><span>左侧选一部剧或新建一部</span></div>
+        <div id="studioPip" class="studio-pip"></div>
+        <div class="studio-actions">
+          <button id="studioStageScript" class="studio-act" type="button" title="让编导出作业单">分镜</button>
+          <button id="studioStageCasting" class="studio-act" type="button" title="让角色工位出定妆与音色">定妆</button>
+          <button id="studioG1" class="studio-act" type="button" title="人锁稿：分镜与台词定死">锁定作业单</button>
+          <button id="studioG2" class="studio-act" type="button" title="人定妆：锁图与音色的路径+指纹">定妆定稿</button>
+          <button id="studioG3" class="studio-act" type="button" title="人过审：入库并置 approved">过审入库</button>
+        </div>
+      </div>
+      <div class="studio-bar" style="border-top:none;padding-top:0">
+        <button id="studioNewEp" class="studio-act" type="button">新建一集</button>
+        <button data-studio-dispatch="firstframe" class="studio-act" type="button" title="角色工位出每镜首帧（首批 3 镜）">出首帧</button>
+        <button id="studioRelease" class="studio-act" type="button" title="首批 3 镜人工过目后放行">首帧放行</button>
+        <button data-studio-dispatch="visual" class="studio-act" type="button">画面开工</button>
+        <button data-studio-dispatch="subtitle" class="studio-act" type="button">核字幕</button>
+        <button data-studio-dispatch="editor" class="studio-act" type="button">合成</button>
+        <button data-studio-dispatch="qc" class="studio-act" type="button">质检</button>
+        <button id="studioReload" class="studio-act" type="button" title="重新读清单与这一集的板">刷新</button>
+      </div>
+      <div id="studioProgress" class="studio-progress"></div>
+      <div id="studioHint" class="studio-hint"></div>
+      <div class="studio-main">
+        <section class="studio-shots" id="studioShots"></section>
+        <section class="studio-preview" id="studioPreview"></section>
+        <aside class="studio-crew" id="studioCrew"></aside>
       </div>
     </div>
   </main>
@@ -743,5 +794,6 @@
 <script src="/web/app.js"></script>
 <script src="/web/notify.js"></script>
 <script src="/web/update.js"></script>
+<script src="/web/studio.js"></script>
 </body>
 </html>

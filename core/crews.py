@@ -536,6 +536,12 @@ class CrewStore:
             logger.warning("读连接器可用性失败 %s", cid, exc_info=True)
             return False
 
+    def _usable_status(self, status: str) -> bool:
+        """已有状态串能不能调，用的还是连接器那边那一份判定（不另立口径）。"""
+        from core.connectors import ConnectorStore
+
+        return ConnectorStore.usable(str(status or ""))
+
     def _any_connector_ready(self, need: list[str]) -> bool:
         return any(self._conn_usable(cid) for cid in need)
 
@@ -595,9 +601,14 @@ class CrewStore:
             "## 产物目录（唯一落点，别写在自己家里）",
             "",
             f"库根：`{self.media_root.parent}`（账本在它的 `_sys` 里，别去动）。",
-            f"这一场落到：`{self.media_root}\\<产品名>\\<片型>\\v<n>\\`；"
+            "两种片型落点不同，按这一场做的片型挑一条：",
+            "① **剧情 / 漫剧 / 短剧**：落到 `成片\\<品牌名>\\<产品名>\\剧情\\<剧名>\\epNN\\`，"
+            "一部剧一个剧名目录，一集一个 epNN（ep01、ep02…），**不用 v<n>**；"
+            "一镜一个文件，固定在 `media\\`、首帧在 `firstframe\\`、尝试台账在 `attempts\\`、"
+            "字幕在 `sub\\`、ASR 在 `asr\\`。",
+            "② **口播 / 混剪 / IP 塑片**：落到 `成片\\<产品名>\\<片型>\\v<n>\\`；"
             "产品名照库里 products 的名字写，片型是 口播/剧情/混剪/IP，v 从 1 起、这场就是新的一个 v。",
-            "里头固定这几个名字，别改名：`video.mp4` `cover.jpg` `script.json` "
+            "口播/混剪那一支固定这几个名字，别改名：`video.mp4` `cover.jpg` `script.json` "
             "`timing.json` `shots\\` `meta.json`。收工按这份扫一次就入库。",
             "槽位文件名、哪类素材算什么、收工怎么入库，全在资产库规范里，开工前读一遍：",
             f"`{os.environ.get('MULTIBOT_ASSET_SPEC') or 'docs/资产库规范.md'}`",
@@ -607,6 +618,18 @@ class CrewStore:
             " → ".join((crew.get("snapshot") or {}).get("flow") or []),
             "",
         ]
+        # 剧集落点：创作台每开一集就把当集绝对路径写进来，编导不用去猜 ep 号。
+        # 这一段每集重写，永远只有"当前这一集"是真的。
+        if crew.get("episodeRoot"):
+            lines += [
+                "## 当前剧集落点（创作台每开一集就重写这一段）",
+                "",
+                f"- 当集目录：`{crew['episodeRoot']}`",
+                f"- 当集作业单：`{crew['episodeRoot']}\\script.json`",
+                f"- 全剧角色卡：`{os.path.dirname(str(crew['episodeRoot']))}\\cast.json`",
+                "派单正文第一行仍要写当镜落点绝对路径：下游只认正文里的路径，不指望它翻这份文件。",
+                "",
+            ]
         # 通道缺件写在编导看得见的地方：开工前就该知道这一棒怎么降级，而不是跑到一半才发现。
         conn_bad = crew.get("missingConnectors") or {}
         if conn_bad:
@@ -630,6 +653,28 @@ class CrewStore:
             (home / "CREW.md").write_text("\n".join(lines), encoding="utf-8")
         except OSError:
             logger.warning("写 CREW.md 失败 crew=%s", crew.get("id"), exc_info=True)
+
+    def set_episode_root(self, crew_id: str, ep_dir: str) -> dict[str, Any]:
+        """把"当集落点"写进小组状态并重写 CREW.md 的那一段。
+
+        创作台每开一集调一次。为什么是重写而不是追加：编导每轮只带 12 条历史，
+        它记不住"上一集在哪"，CREW.md 里只能有当前这一集的绝对路径是真的。
+        """
+        data = self._state()
+        crew = data["crews"].get(str(crew_id or ""))
+        if not isinstance(crew, dict):
+            raise KeyError(f"没有这个小组：{crew_id}")
+        crew["episodeRoot"] = str(ep_dir or "")
+        self._save(data)
+        if self.bots is None:
+            return {"ok": True, "crewId": str(crew_id), "episodeRoot": str(ep_dir or "")}
+        available = {str(row.get("id")): row for row in self.bots.list()}
+        made = [
+            (str(key), str(bot_id), str((available.get(str(bot_id)) or {}).get("name") or ""))
+            for key, bot_id in (crew.get("slots") or {}).items()
+        ]
+        self._write_crew_md(crew, made)
+        return {"ok": True, "crewId": str(crew_id), "episodeRoot": str(ep_dir or "")}
 
     def get(self, crew_id: str) -> dict[str, Any] | None:
         data = self._state()
@@ -662,8 +707,11 @@ class CrewStore:
             need = [str(c) for c in (meta.get("requiresConnectors") or []) if str(c).strip()]
             conn_rows = [{"id": cid, "status": self._conn_status(cid)} for cid in need]
             # 任一条就绪就算这一棒有通道；都没就绪才报缺（列全部候选，方便人挑一个接）。
+            # 口径与建组时一致（usable：ready / connecting 都算），不再只看 == "ready"，
+            # 否则刚接上还在握手的通道会被误报成"没有可用通道"。
             missing_conn = (
-                [] if any(row["status"] == "ready" for row in conn_rows) else [row["id"] for row in conn_rows]
+                [] if any(self._usable_status(row["status"]) for row in conn_rows)
+                else [row["id"] for row in conn_rows]
             )
             members.append(
                 {
