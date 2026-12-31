@@ -53,6 +53,7 @@ OPEN_EXACT = (
     "/ai/auth/status",
     "/ai/auth/login",
     "/ai/auth/refresh",
+    "/ai/auth/contact",
     # /ai/auth/me 要 token 才能进（前端用它确认「还是我不是」），不放行
 )
 
@@ -377,6 +378,10 @@ class AuthService:
             doc.pop(_token_digest(token), None)
             self._write_cache(doc)
 
+    async def contact(self) -> dict[str, Any]:
+        """联系开发者配置：账号底座的公开接口，改二维码/微信号只改底座配置，客户端不用发版。"""
+        return await self._call("GET", "/v1/contact")
+
     async def _accept_session(self, session: dict[str, Any]) -> None:
         """登录/刷新成功后立刻记一次帐，让离线宽限马上可用。"""
         token = str(session.get("access_token") or "")
@@ -501,6 +506,14 @@ def attach_auth_routes(app: FastAPI, service: AuthService) -> None:
     @app.get("/ai/auth/status", name="auth.status")
     def auth_status() -> dict[str, Any]:
         return service.status()
+
+    @app.get("/ai/auth/contact", name="auth.contact")
+    async def auth_contact() -> Any:
+        """登录页「联系开发者」小卡片的数据源；云端地址不露给前端，底座没配也照常 200。"""
+        try:
+            return await service.contact()
+        except AuthError as exc:
+            return JSONResponse(exc.payload(), status_code=exc.status)
 
     @app.post("/ai/auth/login", name="auth.login")
     async def auth_login(payload: dict[str, Any]) -> Any:

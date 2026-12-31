@@ -68,7 +68,7 @@
           ? String(head.preview || head.name || "群里有人说话了")
           : `${head.name || "Bot"}：${String(head.preview || "有新内容")}`;
       try {
-        tauri.notification.sendNotification({ title: "多 Bot 协作", body });
+        tauri.notification.sendNotification({ title: "MultiBot 协作", body });
       } catch {
         /* 权限被系统收回时静默：红点还在，不打断人 */
       }

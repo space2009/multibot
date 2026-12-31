@@ -1987,3 +1987,44 @@ select {
   font: inherit; font-size: 12px; color: var(--accent);
   text-decoration: underline; cursor: pointer;
 }
+.gate-checks { display: flex; gap: 18px; margin: 2px 2px 2px; }
+.gate-check {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12.5px; color: var(--ink-2); cursor: pointer; user-select: none;
+}
+.gate-check input {
+  width: 14px; height: 14px; margin: 0;
+  accent-color: var(--accent); cursor: pointer;
+}
+.gate-link {
+  border: 0; padding: 0; background: none;
+  font: inherit; font-size: 12px; color: var(--accent);
+  text-decoration: underline; cursor: pointer;
+}
+
+/* 联系开发者：跟登录卡同款表面的小卡片，居中盖在登录卡上面 */
+.gate-contact {
+  position: fixed; z-index: 9001; left: 50%; top: 50%;
+  transform: translate(-50%, -50%);
+  width: 268px; padding: 14px 16px 16px;
+  border-radius: var(--r-lg); background: var(--surface);
+  border: 1px solid var(--line-2);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, .7) inset, 0 16px 44px rgba(28, 26, 22, .16);
+}
+[data-theme="dark"] .gate-contact { box-shadow: 0 1px 0 rgba(255, 255, 255, .06) inset, 0 16px 44px rgba(0, 0, 0, .4); }
+.gate-contact[hidden] { display: none; }
+.gc-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.gc-title { font-size: 13.5px; font-weight: 600; color: var(--ink); }
+.gc-close {
+  border: 0; padding: 0 2px; background: none;
+  font-size: 17px; line-height: 1; color: var(--ink-3); cursor: pointer;
+}
+.gc-close:hover { color: var(--ink); }
+.gc-body { display: grid; justify-items: center; gap: 8px; }
+.gc-qr {
+  display: block; width: 168px; height: 168px;
+  border-radius: var(--r-sm); background: #fff;
+  border: 1px solid var(--line-2); object-fit: contain;
+}
+.gc-note { margin: 0; font-size: 12px; line-height: 1.6; color: var(--ink-2); text-align: center; }
+.gc-id { font-size: 12.5px; color: var(--ink); word-break: break-all; text-align: center; }

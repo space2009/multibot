@@ -10,33 +10,97 @@
  *   logout()、profile()
  */
 (() => {
-  const KEY = "mb.auth";
+  const KEY = "mb.auth";        // 跨启动保留的登录态（勾了「自动登录」放这里）
+  const SKEY = "mb.auth.run";   // 只保这一次运行的登录态（没勾「自动登录」放这里，关程序就没了）
+  const PREFS = "mb.login";     // 登录页两个勾选 + 记住的账号密码
   const LOGIN_ID = "authGate";
   let refreshing = null;
   let timer = 0;
+  let persisted = true;         // 当前这份登录态是不是放在 localStorage
 
   const read = () => {
     try {
-      const raw = JSON.parse(localStorage.getItem(KEY) || "null");
+      const kept = localStorage.getItem(KEY);
+      const raw = JSON.parse(kept || sessionStorage.getItem(SKEY) || "null");
+      persisted = Boolean(kept);
       return raw && typeof raw === "object" ? raw : null;
     } catch {
       return null;
     }
   };
-  const write = (session) => {
+  const write = (session, keep) => {
     const next = { ...session };
     next.expires_at = Date.now() + Number(session.expires_in || 0) * 1000;
-    localStorage.setItem(KEY, JSON.stringify(next));
+    persisted = keep === undefined ? persisted : Boolean(keep);
+    if (persisted) {
+      localStorage.setItem(KEY, JSON.stringify(next));
+      sessionStorage.removeItem(SKEY);
+    } else {
+      sessionStorage.setItem(SKEY, JSON.stringify(next));
+      localStorage.removeItem(KEY);
+    }
     schedule(next);
     paintUser();
     return next;
   };
   const clear = () => {
     localStorage.removeItem(KEY);
+    sessionStorage.removeItem(SKEY);
     if (timer) clearTimeout(timer);
     timer = 0;
     paintUser();
   };
+
+  /* ---------- 「记住密码 / 自动登录」 ----------
+   * 记住密码：账号 + 密码存在本机（XOR + base64 混淆，不是明文），下次预填。
+   * 自动登录：勾上登录态跨启动保留；不勾只在本次运行有效，关掉程序下次要重新登录。
+   */
+  const MASK = "multibot-login";
+  const xorBytes = (bytes) => {
+    const out = new Uint8Array(bytes.length);
+    for (let i = 0; i < bytes.length; i += 1) {
+      out[i] = bytes[i] ^ MASK.charCodeAt(i % MASK.length);
+    }
+    return out;
+  };
+  const seal = (text) => {
+    try {
+      const bytes = xorBytes(new TextEncoder().encode(String(text)));
+      let bin = "";
+      bytes.forEach((b) => {
+        bin += String.fromCharCode(b);
+      });
+      return btoa(bin);
+    } catch {
+      return "";
+    }
+  };
+  const unseal = (text) => {
+    try {
+      const bin = atob(String(text || ""));
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      return new TextDecoder().decode(xorBytes(bytes));
+    } catch {
+      return "";
+    }
+  };
+  const readPrefs = () => {
+    try {
+      const raw = JSON.parse(localStorage.getItem(PREFS) || "null");
+      return raw && typeof raw === "object" ? raw : null;
+    } catch {
+      return null;
+    }
+  };
+  const writePrefs = (prefs) => {
+    try {
+      localStorage.setItem(PREFS, JSON.stringify(prefs));
+    } catch {
+      /* 存不下只影响下次预填，不拦登录 */
+    }
+  };
+  const dropPrefs = () => localStorage.removeItem(PREFS);
   const token = () => {
     const s = read();
     return s && s.access_token ? String(s.access_token) : "";
@@ -117,6 +181,30 @@
     return document.getElementById(LOGIN_ID);
   }
 
+  function gateForm() {
+    const el = gateEl();
+    return el ? el.querySelector("form") : null;
+  }
+
+  function gateField(name) {
+    const form = gateForm();
+    return form ? form.querySelector(`[name="${name}"]`) : null;
+  }
+
+  /* 按上次的勾选情况把账号密码预填回去；没有记录就按默认（记住密码勾上、自动登录不勾） */
+  function fillGate() {
+    const prefs = readPrefs();
+    const account = gateField("account");
+    const password = gateField("password");
+    const rememberBox = gateField("remember");
+    const autoBox = gateField("autologin");
+    const remember = prefs ? Boolean(prefs.remember) : true;
+    if (remember && account && !account.value) account.value = String(prefs.account || "");
+    if (remember && password && !password.value) password.value = unseal(prefs.password);
+    if (rememberBox) rememberBox.checked = remember;
+    if (autoBox) autoBox.checked = prefs ? Boolean(prefs.autologin) : false;
+  }
+
   function note(text) {
     const el = document.querySelector(`#${LOGIN_ID} .gate-note`);
     if (el) el.textContent = text || "";
@@ -127,6 +215,8 @@
     if (!el) return;
     el.hidden = false;
     document.body.classList.add("gated");
+    closeContact();
+    fillGate();
     const input = el.querySelector('input[name="account"]');
     if (message) note(message);
     if (input && !input.value) input.focus();
@@ -159,6 +249,10 @@
       note("账号和密码都要填");
       return;
     }
+    const autoBox = gateField("autologin");
+    const rememberBox = gateField("remember");
+    const keep = Boolean(autoBox && autoBox.checked);        // 自动登录：跨启动保留登录态
+    const remember = Boolean(rememberBox && rememberBox.checked);
     const btn = form.querySelector("button[type=submit]");
     btn.disabled = true;
     btn.textContent = "登录中…";
@@ -174,7 +268,12 @@
         note(CODE_TEXT[data.error] || data.detail || `登录失败（HTTP ${res.status}）`);
         return;
       }
-      write(data);
+      if (remember) {
+        writePrefs({ account, password: seal(password), remember: true, autologin: keep });
+      } else {
+        dropPrefs();
+      }
+      write(data, keep);
       hideGate();
       form.password.value = "";
       // 一次干净启动：登录前页面没取过任何数据，重载最省事也最不会留下半截状态。
@@ -187,13 +286,63 @@
     }
   }
 
+  /* ---------- 联系开发者：小卡片，内容由后端从账号底座 GET /v1/contact 转过来 ---------- */
+  function contactBox() {
+    return document.getElementById("gateContact");
+  }
+
+  function closeContact() {
+    const box = contactBox();
+    if (box) box.hidden = true;
+  }
+
+  function contactHtml(data) {
+    const esc = typeof escapeHtml === "function" ? escapeHtml : (t) => String(t ?? "");
+    const d = data && typeof data === "object" ? data : {};
+    if (!d.enabled) return '<p class="gc-note">开发者还没配置联系方式</p>';
+    const parts = [];
+    const qr = String(d.qr_image_url || "");
+    if (qr) parts.push(`<img class="gc-qr" alt="联系开发者二维码" src="${esc(qr)}" />`);
+    const wx = String(d.wechat_id || "");
+    if (wx) parts.push(`<p class="gc-id">微信：${esc(wx)}</p>`);
+    const tip = String(d.note || "");
+    if (tip) parts.push(`<p class="gc-note">${esc(tip)}</p>`);
+    if (!parts.length) parts.push('<p class="gc-note">开发者还没配置联系方式</p>');
+    return parts.join("");
+  }
+
+  async function openContact() {
+    const box = contactBox();
+    if (!box) return;
+    const body = box.querySelector(".gc-body");
+    box.hidden = false;
+    if (body) body.innerHTML = '<p class="gc-note">加载中…</p>';
+    try {
+      const res = await fetch("/ai/auth/contact");
+      const data = await res.json().catch(() => ({}));
+      if (body) body.innerHTML = contactHtml(data);
+    } catch {
+      if (body) body.innerHTML = '<p class="gc-note">连不上账号服务，稍后再试</p>';
+    }
+  }
+
   function bindGate() {
     const el = gateEl();
     if (!el) return;
     el.querySelector("form")?.addEventListener("submit", submitLogin);
     el.querySelector(".gate-forget")?.addEventListener("click", () => {
       clear();
+      closeContact();
       note("已清掉本机登录记录，重新登录就行");
+    });
+    el.querySelector(".gate-contact-open")?.addEventListener("click", openContact);
+    el.querySelector("[data-gc-close]")?.addEventListener("click", closeContact);
+    // 点卡片外面（遮罩本身）或按 Esc 都收起来
+    el.addEventListener("mousedown", (e) => {
+      if (e.target === el) closeContact();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeContact();
     });
   }
 

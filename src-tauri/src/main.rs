@@ -557,9 +557,9 @@ fn paint_taskbar_badge(_app: &AppHandle, _total: i64) {}
 fn apply_unread(app: &AppHandle, total: i64) {
     if let Some(tray) = app.tray_by_id("main") {
         let _ = tray.set_tooltip(Some(if total > 0 {
-            format!("多 Bot 协作 · {total} 条未读")
+            format!("MultiBot 协作 · {total} 条未读")
         } else {
-            "多 Bot 协作".to_string()
+            "MultiBot 协作".to_string()
         }));
         // 有未读就把托盘图标换成红点：托盘是常驻的，它得能一眼看出有没有事
         if let Some(icon) = tray_icon_with_dot(app, total) {
@@ -605,7 +605,7 @@ fn notify_new(app: &AppHandle, total: i64) {
     let _ = app
         .notification()
         .builder()
-        .title("多 Bot 协作")
+        .title("MultiBot 协作")
         .body(body)
         .show();
 }
@@ -641,7 +641,7 @@ fn main() {
             let tray_menu = Menu::with_items(app, &[&show_i, &quit_i])?;
             TrayIconBuilder::with_id("main")
                 .icon(app.default_window_icon().cloned().ok_or("缺少应用图标")?)
-                .tooltip("多 Bot 协作")
+                .tooltip("MultiBot 协作")
                 .menu(&tray_menu)
                 // 左键直接还原窗口，右键才出菜单
                 .show_menu_on_left_click(false)
@@ -705,7 +705,7 @@ fn main() {
                     "main",
                     WebviewUrl::External(url.parse().expect("后端地址不合法")),
                 )
-                .title("多 Bot 协作")
+                .title("MultiBot 协作")
                 .inner_size(1240.0, 840.0)
                 .min_inner_size(900.0, 620.0)
                 .center()
