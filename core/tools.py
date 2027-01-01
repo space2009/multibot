@@ -546,6 +546,38 @@ def _mask(value: str) -> str:
     return text[:4] + "…" + text[-4:]
 
 
+def _do_cap(ns: argparse.Namespace) -> str:
+    """能力：本机装了哪些、某个能力怎么用。装一次全机共用，跟是哪只 Bot 无关。"""
+    verb = str(ns.verb or "list").strip()
+    if verb == "list":
+        data = _call("GET", "/ai/caps")
+        rows = [r for r in (data.get("capabilities") or []) if isinstance(r, dict)] \
+            if isinstance(data, dict) else []
+        if not rows:
+            raise ToolError("这台机器上还没有装任何能力：让主人去 能力商店 →「技能」，点一下要用的那个")
+        out = [_line(str(r.get("id")), "v" + str(r.get("version") or ""),
+                     str(r.get("summary") or "")[:40]) for r in rows]
+        out.append("用法细节：cap show --id <能力>")
+        return "\n".join(out)
+
+    cid = str(ns.id or "").strip()
+    if not cid:
+        raise ToolError("要指定哪个能力：cap show --id <能力>")
+    if verb != "show":
+        raise ToolError(f"不认识的用法：{verb}（能用的：list / show）")
+
+    data = _call("GET", "/ai/caps/skill?id=" + cid)
+    if not isinstance(data, dict) or not data.get("ok"):
+        raise ToolError(f"没有这个能力：{cid}")
+    lines = [
+        _line(cid, "v" + str(data.get("version") or "")),
+        _line("说明书", str(data.get("path") or "")),
+        "",
+    ]
+    lines.append(str(data.get("skill") or "").strip() or "（这个能力没带说明书）")
+    return "\n".join(lines)
+
+
 def _do_assets(ns: argparse.Namespace) -> str:
     """资产库的四个动作：收素材、建品牌、建产品、把旧号换到正式产品号上。
 
@@ -871,6 +903,20 @@ SPECS: list[dict[str, Any]] = [
             ("--id", {"help": "连接器 id，例如 ark / bailian / jimeng / qianchuan"}),
         ],
         "run": _do_conn,
+    },
+    {
+        "name": "cap",
+        "scope": "bot",
+        "also": "worker",
+        "usage": "cap list | cap show --id <能力>",
+        "summary": "看本机装了哪些能力、某个能力怎么用：list 列装了什么，show 把它的 SKILL.md "
+                   "整篇打给你。能力装一次就全机一份，各 Bot 一样，不用逐只开",
+        "args": [
+            ("verb", {"nargs": "?", "default": "list", "choices": ["list", "show"],
+                      "help": "默认 list"}),
+            ("--id", {"help": "能力 id，例如 framekit / voiceclone"}),
+        ],
+        "run": _do_cap,
     },
     {
         "name": "assets",

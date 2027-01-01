@@ -4,7 +4,7 @@
 分层只有两条：
 
     extras/<id>/            装好的能力（manifest.json + skill/）
-    capabilities/state.json 装了什么、每只 Bot 用不用
+    capabilities/state.json 装了什么
 
 能力自述只有五个字段，宿主只认字段、不认名字：
 
@@ -31,16 +31,12 @@ import urllib.request
 import zipfile
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from core.remote import read_text as _read_remote
 
 # 官方商店源：唯一来源，用户不能改。
 DEFAULT_CATALOG = "https://raw.githubusercontent.com/space2009/multibot/main/capabilities/catalog.json"
-
-# 各家 CLI 认的 skill 目录（相对 Bot 家目录），与 bot_home.SKILL_TARGET_DIRS 一致。
-SKILL_TARGET_DIRS = (".claude/skills", ".agents/skills")
-
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
@@ -75,32 +71,6 @@ def _is_link(path: Path) -> bool:
     return bool(checker and checker())
 
 
-def _link_dir(link: Path, target: Path) -> bool:
-    """把能力 skill 接进 Bot 家目录；符号链接不行就退回 junction。
-
-    同名位置已经站着别的东西（用户自己的 skill）时不碰，也不假装接上了。
-    """
-    if os.path.lexists(str(link)):
-        return _is_link(link)
-    try:
-        link.parent.mkdir(parents=True, exist_ok=True)
-        os.symlink(target, link, target_is_directory=True)
-        return True
-    except (OSError, NotImplementedError):
-        pass
-    if os.name != "nt":
-        return False
-    try:
-        subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
-            check=True,
-            capture_output=True,
-        )
-        return True
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
 def _unlink_dir(link: Path) -> None:
     """只拆我们建的链接；真实目录一律不碰（那是用户自己的东西）。"""
     if not os.path.lexists(str(link)):
@@ -119,15 +89,9 @@ def _unlink_dir(link: Path) -> None:
 
 
 class CapabilityStore:
-    """能力的安装、卸载与启用。宿主不关心能力具体干什么。"""
+    """能力的安装、卸载与注入。宿主不关心能力具体干什么。"""
 
-    def __init__(
-        self,
-        data_dir: str | Path,
-        *,
-        home_of: Callable[[str], Path | None] | None = None,
-        bot_of: Callable[[str], Mapping[str, Any] | None] | None = None,
-    ) -> None:
+    def __init__(self, data_dir: str | Path) -> None:
         base = Path(data_dir) / "capabilities"
         base.mkdir(parents=True, exist_ok=True)
         self.base = base
@@ -136,22 +100,20 @@ class CapabilityStore:
         self.state_path = base / "state.json"
         self.tmp_dir = base / "tmp"
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
-        self.home_of = home_of
-        self.bot_of = bot_of
 
     # ---------------------------------------------------------------- 状态
 
     def _state(self) -> dict[str, Any]:
         if not self.state_path.is_file():
-            return {"installed": {}, "bots": {}}
+            return {"installed": {}}
         try:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
-            return {"installed": {}, "bots": {}}
+            return {"installed": {}}
         if not isinstance(data, dict):
-            return {"installed": {}, "bots": {}}
+            return {"installed": {}}
         data.setdefault("installed", {})
-        data.setdefault("bots", {})
+        data.pop("bots", None)
         return data
 
     def _save(self, data: dict[str, Any]) -> None:
@@ -183,6 +145,51 @@ class CapabilityStore:
             return None
         path = self.cap_dir(cap_id) / str(manifest.get("skill") or "skill")
         return path if path.is_dir() else None
+
+    # 与 ConnectorStore.skill_path / skill_text 同形（connectors.py:328-343）
+    def skill_file(self, cid: str) -> Path | None:
+        """能力自带的说明书：在包里，引擎不解析、只交出路径。"""
+        d = self.skill_dir(cid)
+        if d is None:
+            return None
+        f = d / "SKILL.md"
+        return f if f.is_file() else None
+
+    def skill_text(self, cid: str) -> str:
+        f = self.skill_file(cid)
+        if f is None:
+            return ""
+        try:
+            return f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+
+    def all_env(self) -> dict[str, str]:
+        """已装能力的技能目录，起进程时注入。装一次，所有 Bot 一样。"""
+        pairs: list[str] = []
+        for cap in self.installed():
+            d = self.skill_dir(cap["id"])
+            if d is not None:
+                pairs.append(f"{cap['id']}={d}")
+        if not pairs:
+            return {}
+        return {"MULTIBOT_CAPS": ";".join(pairs), "MULTIBOT_CAPS_DIR": str(self.root)}
+
+    def prune_legacy_links(self, homes: Iterable[Path]) -> int:
+        """一次性清理：拆掉旧版按 Bot 建的链接。
+
+        只拆我们建的那种链接（_is_link 判），真实目录一律不碰 —— 那是 Bot 自己的 skill。
+        """
+        ids = [row["id"] for row in self.installed()]
+        gone = 0
+        for home in homes:
+            for rel in (".claude/skills", ".agents/skills"):
+                for cid in ids:
+                    link = Path(home) / rel / cid
+                    if _is_link(link):
+                        _unlink_dir(link)
+                        gone += 1
+        return gone
 
     def installed(self) -> list[dict[str, Any]]:
         """已装能力：目录在、manifest 读得出来才算。"""
@@ -381,10 +388,6 @@ class CapabilityStore:
                 "installedAt": _now(),
             }
             self._save(data)
-            # 装好就把所有勾了它的 Bot 重新接一次（新增的能力才需要链接）。
-            for bot_id, per in (data.get("bots") or {}).items():
-                if (per or {}).get(cid, {}).get("enabled"):
-                    self._sync_links(bot_id)
             return self.manifest(cid) or {}
         finally:
             shutil.rmtree(staging, ignore_errors=True)
@@ -393,71 +396,10 @@ class CapabilityStore:
     def uninstall(self, cap_id: str) -> dict[str, Any]:
         cid = _cap_id(cap_id)
         data = self._state()
-        for bot_id in list((data.get("bots") or {}).keys()):
-            self._unlink(bot_id, cid)
-            per = data["bots"].get(bot_id) or {}
-            per.pop(cid, None)
         data["installed"].pop(cid, None)
         self._save(data)
         shutil.rmtree(self.cap_dir(cid), ignore_errors=True)
         return {"ok": True, "id": cid}
-
-    # ---------------------------------------------------------------- 每只 Bot
-
-    def bot_caps(self, bot_id: str) -> list[dict[str, Any]]:
-        """这只 Bot 视角的能力列表：装了的都列，带上启用状态。"""
-        data = self._state()
-        per = (data.get("bots") or {}).get(str(bot_id)) or {}
-        rows: list[dict[str, Any]] = []
-        for cap in self.installed():
-            cfg = dict(per.get(cap["id"]) or {})
-            rows.append({**cap, "enabled": bool(cfg.get("enabled"))})
-        return rows
-
-    def set_bot_cap(self, bot_id: str, cap_id: str, *, enabled: bool | None = None) -> dict[str, Any]:
-        cid = _cap_id(cap_id)
-        if self.manifest(cid) is None:
-            raise KeyError(f"没有这个能力：{cid}")
-        data = self._state()
-        bots = data.setdefault("bots", {})
-        per = bots.setdefault(str(bot_id), {})
-        cfg = dict(per.get(cid) or {})
-        if enabled is not None:
-            cfg["enabled"] = bool(enabled)
-        per[cid] = cfg
-        self._save(data)
-        self._sync_links(str(bot_id))
-        return {"ok": True, "id": cid, "enabled": bool(cfg.get("enabled"))}
-
-    def _sync_links(self, bot_id: str) -> list[str]:
-        """按启用清单重建该 Bot 的能力 skill 链接。禁用/卸载的要掐掉。"""
-        home = self.home_of(bot_id) if self.home_of else None
-        if home is None:
-            return []
-        data = self._state()
-        per = (data.get("bots") or {}).get(bot_id) or {}
-        made: list[str] = []
-        installed = {row["id"] for row in self.installed()}
-        for cid in installed:
-            enabled = bool((per.get(cid) or {}).get("enabled"))
-            skill = self.skill_dir(cid) if enabled else None
-            if skill is not None:
-                for rel in SKILL_TARGET_DIRS:
-                    if _link_dir(Path(home) / rel / cid, skill):
-                        made.append(f"{rel}/{cid}")
-            else:
-                self._unlink(bot_id, cid)
-        for cid in list(per.keys()):
-            if cid not in installed:
-                self._unlink(bot_id, cid)
-        return made
-
-    def _unlink(self, bot_id: str, cid: str) -> None:
-        home = self.home_of(bot_id) if self.home_of else None
-        if home is None:
-            return
-        for rel in SKILL_TARGET_DIRS:
-            _unlink_dir(Path(home) / rel / cid)
 
 
 # -------------------------------------------------------------------- 工具
@@ -495,13 +437,8 @@ def _find_manifest(root: Path) -> Path | None:
 # -------------------------------------------------------------------- 路由
 
 
-def attach_capability_routes(app: Any, *, store: CapabilityStore, bot_store: Any = None) -> None:
+def attach_capability_routes(app: Any, *, store: CapabilityStore) -> None:
     from fastapi.responses import JSONResponse
-
-    def _bot_ok(bot_id: str) -> bool:
-        if bot_store is None:
-            return True
-        return bot_store.get(bot_id) is not None
 
     @app.get("/capabilities", name="caps.list")
     def caps_list() -> dict[str, Any]:
@@ -527,26 +464,18 @@ def attach_capability_routes(app: Any, *, store: CapabilityStore, bot_store: Any
         except ValueError as exc:
             return JSONResponse(status_code=400, content={"ok": False, "reason": str(exc)})
 
-    @app.get("/bots/{bot_id}/capabilities", name="caps.bot.list")
-    def caps_bot_list(bot_id: str) -> dict[str, Any]:
-        return {"ok": True, "capabilities": store.bot_caps(bot_id)}
+    @app.get("/ai/caps", name="caps.ai.list")
+    def caps_ai_list() -> dict[str, Any]:
+        return {"ok": True, "capabilities": store.installed()}
 
-    @app.post("/bots/{bot_id}/capabilities/{cap_id}", name="caps.bot.set")
-    def caps_bot_set(bot_id: str, cap_id: str, payload: dict[str, Any]) -> Any:
-        if not _bot_ok(bot_id):
-            return JSONResponse(status_code=404, content={"ok": False, "reason": "没有这个 Bot"})
-        enabled = payload.get("enabled")
-        try:
-            result = store.set_bot_cap(
-                bot_id,
-                cap_id,
-                enabled=None if enabled is None else bool(enabled),
-            )
-        except KeyError as exc:
-            return JSONResponse(status_code=404, content={"ok": False, "reason": str(exc)})
-        except ValueError as exc:
-            return JSONResponse(status_code=400, content={"ok": False, "reason": str(exc)})
-        return {"ok": True, **result}
+    @app.get("/ai/caps/skill", name="caps.ai.skill")
+    def caps_ai_skill(id: str = "") -> Any:
+        cid = _cap_id(id)
+        if store.manifest(cid) is None:
+            return JSONResponse(status_code=404, content={"ok": False, "reason": f"没有这个能力：{cid}"})
+        d = store.skill_dir(cid)
+        return {"ok": True, "id": cid, "path": str((store.skill_file(cid) or "")),
+                "skill": store.skill_text(cid), "skillDir": str(d or "")}
 
 
 __all__ = [

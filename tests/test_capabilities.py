@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -72,8 +74,19 @@ def make_store(base: Path) -> tuple[CapabilityStore, Path]:
     home = base / "home"
     data.mkdir(parents=True)
     home.mkdir(parents=True)
-    store = CapabilityStore(data, home_of=lambda _bid: home, bot_of=lambda _bid: {"id": _bid})
+    store = CapabilityStore(data)
     return store, home
+
+
+def make_link(link: Path, target: Path) -> None:
+    """造一条旧版那种链接：符号链接不行就退回 junction。"""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return
+    except (OSError, NotImplementedError):
+        pass
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                   check=True, capture_output=True)
 
 
 def serve_local(store: CapabilityStore, archive: Path, cid: str = "demo", version: str = "0.1.0") -> None:
@@ -114,19 +127,20 @@ check("卸完 installed 空", store.installed() == [], str(store.installed()))
 check("卸完目录没了", not (store.root / "demo").exists(), "")
 check("卸完 state 里没留版本", not (store._state()["installed"] or {}).get("demo"), str(store._state()["installed"]))
 
-# ---------- 二、启用 → 两个 skill 目录各一条链接 → 卸载断干净 ----------
+# ---------- 二、装完不往 Bot 家目录建链接；注入靠 all_env ----------
 store2, home2 = make_store(base / "second")
+check("没装能力时 all_env 为空", store2.all_env() == {}, str(store2.all_env()))
 serve_local(store2, archive)
 store2.install("demo")
-store2.set_bot_cap("bot-a", "demo", enabled=True)
 for rel in (".claude/skills", ".agents/skills"):
-    check(f"启用后 {rel}/demo 在", (home2 / rel / "demo").exists(), "")
-store2.set_bot_cap("bot-a", "demo", enabled=False)
-check("禁用后 .claude/skills/demo 没了", not (home2 / ".claude/skills/demo").exists(), "")
-store2.set_bot_cap("bot-a", "demo", enabled=True)
+    check(f"装完 {rel}/demo 不出现", not os.path.lexists(str(home2 / rel / "demo")), "")
+env2 = store2.all_env()
+check("all_env 带 MULTIBOT_CAPS", "MULTIBOT_CAPS" in env2, str(env2))
+check("MULTIBOT_CAPS 指向已装 skill 目录",
+      f"demo={store2.skill_dir('demo')}" in env2["MULTIBOT_CAPS"], str(env2))
+check("all_env 带 MULTIBOT_CAPS_DIR", env2.get("MULTIBOT_CAPS_DIR") == str(store2.root), str(env2))
 store2.uninstall("demo")
-check("卸载后 .claude/skills/demo 没了", not (home2 / ".claude/skills/demo").exists(), "")
-check("卸载后 .agents/skills/demo 没了", not (home2 / ".agents/skills/demo").exists(), "")
+check("卸载后 all_env 回空", store2.all_env() == {}, str(store2.all_env()))
 
 # ---------- 三、sha256 不对必须拒绝 ----------
 store3, _home3 = make_store(base / "third")
@@ -183,21 +197,65 @@ for bad in ("", "..", "../.."):
     else:
         skip(f"uninstall({bad!r}) 必须拒绝", f"{why}；P0#3 未修")
 
-# ---------- 五、同名真实目录不许被顶掉，也不许被禁用删掉 ----------
+# ---------- 五、一次性清理：只拆旧链接，真实目录一律不碰 ----------
 store5, home5 = make_store(base / "fifth")
 serve_local(store5, archive)
 store5.install("demo")
 real = home5 / ".claude" / "skills" / "demo"
 real.mkdir(parents=True)
 (real / "notes.md").write_text("我自己的 skill", encoding="utf-8")
+link_home = base / "fifth" / "link_home"
+link = link_home / ".agents" / "skills" / "demo"
+link.parent.mkdir(parents=True)
+make_link(link, store5.skill_dir("demo"))
+check("预置的旧链接是链接", link.is_symlink() or bool(getattr(link, "is_junction", None) and link.is_junction()), "")
+check("预置的真实目录不是链接", real.is_dir() and not real.is_symlink()
+      and not (getattr(real, "is_junction", None) and real.is_junction()), "")
 
-store5.set_bot_cap("bot-a", "demo", enabled=True)
-check("同名真实目录不被链接顶掉", not real.is_symlink() and (real / "notes.md").is_file(), "")
-store5.set_bot_cap("bot-a", "demo", enabled=False)
-check("禁用后同名真实目录还在", real.is_dir() and not real.is_symlink(), "")
-check("禁用后同名目录里的文件还在", (real / "notes.md").is_file(), "")
+gone = store5.prune_legacy_links([home5, link_home])
+check("prune_legacy_links 只拆掉 1 条链接", gone == 1, str(gone))
+check("旧链接被拆掉", not os.path.lexists(str(link)), "")
+check("同名真实目录还在", real.is_dir() and not real.is_symlink(), "")
+check("同名目录里的文件还在", (real / "notes.md").is_file(), "")
+check("重复清理无副作用", store5.prune_legacy_links([home5, link_home]) == 0, "")
+
+# ---------- 六、说明书全文与 state.json 清理 ----------
+skill_body = "---\nname: demo\ndescription: 演示\n---\n"
+check("skill_file 指向包里 SKILL.md", store5.skill_file("demo") == store5.skill_dir("demo") / "SKILL.md", "")
+check("skill_text 返回 SKILL.md 全文", store5.skill_text("demo") == skill_body, repr(store5.skill_text("demo")))
+check("没装的能力 skill_text 为空", store5.skill_text("ghost") == "", "")
+store5.state_path.write_text(
+    json.dumps({"installed": {"demo": {"version": "0.1.0"}},
+                "bots": {"bot-a": {"demo": {"enabled": True}}}}, ensure_ascii=False),
+    encoding="utf-8",
+)
 store5.uninstall("demo")
-check("卸载后同名真实目录里的文件还在", (real / "notes.md").is_file(), "")
+check("旧 state.json 的 bots 段下次保存自然消失", "bots" not in store5._state(), str(store5._state()))
+
+# ---------- 七、路由：/ai/caps 与 /ai/caps/skill ----------
+from fastapi import FastAPI  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+from core.capabilities import attach_capability_routes  # noqa: E402
+
+app = FastAPI()
+attach_capability_routes(app, store=store5)
+client = TestClient(app)
+r = client.get("/ai/caps")
+check("/ai/caps 返回已装能力", r.status_code == 200 and r.json() == {"ok": True, "capabilities": []}, r.text)
+store5.install("demo")
+r = client.get("/ai/caps")
+rows = r.json().get("capabilities") or []
+check("/ai/caps 列出装上的能力", r.status_code == 200 and [x["id"] for x in rows] == ["demo"], r.text)
+r = client.get("/ai/caps/skill", params={"id": "demo"})
+body = r.json()
+check("/ai/caps/skill 带 id/path/skill/skillDir",
+      r.status_code == 200 and body.get("ok") is True and body.get("id") == "demo"
+      and body.get("path") == str(store5.skill_file("demo"))
+      and body.get("skillDir") == str(store5.skill_dir("demo"))
+      and body.get("skill") == skill_body, r.text[:300])
+r = client.get("/ai/caps/skill", params={"id": "ghost"})
+check("/ai/caps/skill 查不到要 404", r.status_code == 404 and r.json().get("ok") is False, r.text)
+check("旧的按 Bot 路由已不存在", client.get("/bots/bot-a/capabilities").status_code == 404, "")
 
 print()
 if FAILS:
