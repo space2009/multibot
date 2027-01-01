@@ -471,10 +471,12 @@ def attach_capability_routes(app: Any, *, store: CapabilityStore) -> None:
     @app.get("/ai/caps/skill", name="caps.ai.skill")
     def caps_ai_skill(id: str = "") -> Any:
         cid = _cap_id(id)
-        if store.manifest(cid) is None:
+        manifest = store.manifest(cid)
+        if manifest is None:
             return JSONResponse(status_code=404, content={"ok": False, "reason": f"没有这个能力：{cid}"})
         d = store.skill_dir(cid)
-        return {"ok": True, "id": cid, "path": str((store.skill_file(cid) or "")),
+        return {"ok": True, "id": cid, "version": str(manifest.get("version") or ""),
+                "path": str((store.skill_file(cid) or "")),
                 "skill": store.skill_text(cid), "skillDir": str(d or "")}
 
 
