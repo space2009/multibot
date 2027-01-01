@@ -21,10 +21,9 @@
   // 第一拍只认账不弹窗：开机时台账里本来就躺着上次没点开的几条，不能当新消息再弹一遍。
   let seeded = false;
 
-  /* 你此刻是不是正在看这个会话：会话对得上 + 窗口没藏 + 有焦点。 */
+  /* 你此刻是不是正在看这个会话：只看 Bot 私聊，会话对得上 + 窗口没藏 + 有焦点。 */
   function viewing(kind, ident) {
-    const now = kind === "bot" ? state.currentId : state.currentGroupId;
-    if (!now || now !== ident) return false;
+    if (kind !== "bot" || !state.currentId || state.currentId !== ident) return false;
     return !document.hidden && document.hasFocus();
   }
 

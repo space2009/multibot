@@ -131,23 +131,6 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     check("失败也记（预览退回原因）",
           store.state()["items"][0]["preview"] == "CLI 退出码 1", str(store.state()))
 
-print("群聊 bump")
-from core.agent_groups import GroupChatService, GroupStore  # noqa: E402
-
-with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-    root = Path(tmp)
-    bots = [{"id": "b1", "name": "配音", "enabled": True, "cliId": "claude"}]
-    store = GroupStore(root / "groups.json")
-    group = store.create("带货小组", ["b1"])
-    svc = GroupChatService(chat=None, store=store, bots=lambda: bots)
-    svc.notify = NotifyStore(root / "notify.json")
-    svc.notify.bump(
-        "group", group["id"], name="带货小组", preview="配音：" + "三段 wav 已落盘"
-    )
-    rows = svc.notify.state()["items"]
-    check("群会话记一条", len(rows) == 1 and rows[0]["kind"] == "group", str(rows))
-    check("预览带发言人", rows[0]["preview"] == "配音：三段 wav 已落盘", str(rows))
-
 print()
 print("全部通过" if FAILS == 0 else f"{FAILS} 项失败")
 sys.exit(0 if FAILS == 0 else 1)

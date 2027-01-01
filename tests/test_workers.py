@@ -314,7 +314,7 @@ names0 = {spec["name"] for spec in tools.visible(0)}
 names1 = {spec["name"] for spec in tools.visible(1)}
 check("对话回合能派活", "spawn" in names0)
 check("worker 回合看不到派活", "spawn" not in names1)
-check("worker 能提问、报进展、调外部通道、收素材", names1 == {"note", "ask", "conn", "assets"}, str(sorted(names1)))
+check("worker 能提问、报进展、调外部通道、收素材、看能力", names1 == {"note", "ask", "conn", "assets", "cap"}, str(sorted(names1)))
 check("worker 不能停别人/合工作树", not ({"stop", "merge", "prune", "output"} & names1))
 check("bot 能回答 worker 的提问", "answer" in names0)
 check("worker 拿不到 answer", "answer" not in names1)
