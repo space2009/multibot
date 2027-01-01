@@ -7,7 +7,6 @@ const $$ = (sel) => Array.prototype.slice.call(document.querySelectorAll(sel));
 
 const state = {
   bots: [],
-  groups: [],
   // 生产小组：一个组 = 预设铺出来的一排成员 Bot。成员仍是普通 Bot，只是归组显示。
   crews: [],
   editingCrewPreset: null,
@@ -17,9 +16,6 @@ const state = {
   hasNpm: true,
   installing: null,
   currentId: null,
-  // 群聊选中时 currentId 为 null、currentGroupId 有值：两种会话互斥。
-  currentGroupId: null,
-  editingGroupId: null,
   running: false,
   // 当前会话的运行态只是后端 live 的镜像；真正的事实源是 /ai/chat/live + 日志。
   // 视图（气泡、状态条、历史数组）随时可以整块拆掉重建，运行态不受影响。
@@ -52,7 +48,7 @@ const state = {
   workerText: {},
   // 后端认的「这一轮在跑」的 bot id：/ai/bots 的 running。切走也准。
   runningBots: new Set(),
-  // 人这一侧的未读：键是 "bot:<id>" / "group:<id>"，值是 { count, preview, at, name }。
+  // 人这一侧的未读：键是 "bot:<id>"，值是 { count, preview, at, name }。
   // 只有一处来源（/ai/notify），notify.js 每 5 秒刷一次，这里只负责画。
   unread: {},
   // 按 cliId 缓存探测器结果：模型清单要 spawn 一次 CLI，不能每敲一下就探
@@ -517,8 +513,7 @@ async function loadBots() {
     return;
   }
   const stillThere = state.bots.some((b) => b.id === state.currentId);
-  // 正在看群聊时不要被"重载 Bot 列表"踢回某个 Bot。
-  if (stillThere || currentGroup()) return;
+  if (stillThere) return;
   // 重开窗口/刷新回来，先回到上次那个会话，别把人扔到列表第一个。
   const last = preferredKey();
   const wanted = last.startsWith("bot:") ? state.bots.find((b) => `bot:${b.id}` === last) : null;
@@ -693,7 +688,7 @@ function renderBots() {
 
   for (const bot of loose) {
     const li = document.createElement("li");
-    li.className = "bot" + (bot.id === state.currentId ? " active" : "") + (bot.enabled ? "" : " off");
+    li.className = "bot" + (bot.id === state.currentId ? " active" : "");
     li.dataset.id = bot.id;
     li.title = bot.name;
 
@@ -709,7 +704,6 @@ function renderBots() {
     const meta = document.createElement("span");
     meta.className = "bot-s";
     const parts = [bot.cliId || "未绑 CLI", bot.level === "act" ? "执行" : "只读"];
-    if (!bot.enabled) parts.push("停用");
     if (botRunning(bot.id)) parts.push("运行中");
     meta.textContent = parts.join(" · ");
     txt.append(name, meta);
@@ -793,7 +787,6 @@ function renderBots() {
       }
     }
   }
-  renderGroups();
 }
 
 function workerOutRow(row) {
@@ -804,111 +797,6 @@ function workerOutRow(row) {
   li.append(pre);
   li.addEventListener("click", (e) => e.stopPropagation());
   return li;
-}
-
-/* ---------------- 群聊 ---------------- */
-
-function currentGroup() {
-  return state.groups.find((g) => g.id === state.currentGroupId) || null;
-}
-
-function botByName(name) {
-  return state.bots.find((b) => b.name === name) || null;
-}
-
-function memberNames(group) {
-  const names = (group?.members || [])
-    .map((id) => (state.bots.find((b) => b.id === id) || {}).name)
-    .filter(Boolean);
-  return names.join("、");
-}
-
-function renderGroups() {
-  const list = $("#groupList");
-  if (!list) return;
-  list.innerHTML = "";
-
-  for (const group of state.groups) {
-    const li = document.createElement("li");
-    li.className = "bot" + (group.id === state.currentGroupId ? " active" : "");
-    li.dataset.id = group.id;
-    li.title = group.name;
-
-    const av = document.createElement("span");
-    av.className = "av grp-av";
-    av.innerHTML =
-      '<svg width="14" height="14" viewBox="0 0 14 14" fill="none">' +
-      '<circle cx="4.6" cy="5.2" r="1.9" stroke="currentColor" stroke-width="1.3"/>' +
-      '<circle cx="9.4" cy="5.2" r="1.9" stroke="currentColor" stroke-width="1.3"/>' +
-      '<path d="M2.2 11.4c.5-1.7 1.9-2.6 4-2.6M11.8 11.4c-.5-1.7-1.9-2.6-4-2.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>';
-
-    const txt = document.createElement("span");
-    txt.className = "bot-txt";
-    const name = document.createElement("span");
-    name.className = "bot-n";
-    name.textContent = group.name;
-    const meta = document.createElement("span");
-    meta.className = "bot-s";
-    const parts = [memberNames(group) || "没有成员"];
-    if (group.id === state.currentGroupId && state.running) parts.push("运行中");
-    meta.textContent = parts.join(" · ");
-    txt.append(name, meta);
-
-    const more = document.createElement("button");
-    more.className = "bot-more";
-    more.title = "群设置";
-    more.innerHTML =
-      '<svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor">' +
-      '<circle cx="2.6" cy="7" r="1.15"/><circle cx="7" cy="7" r="1.15"/><circle cx="11.4" cy="7" r="1.15"/></svg>';
-
-    li.append(av, txt);
-    const badge = unreadBadge("group", group.id);
-    if (badge) li.append(badge);
-    li.append(more);
-
-    li.addEventListener("click", (e) => {
-      if (e.target.closest(".bot-more")) return;
-      selectGroup(group.id);
-    });
-    li.addEventListener("contextmenu", (e) => {
-      e.preventDefault();
-      state.menuBotId = null;
-      state.menuGroupId = group.id;
-      selectGroup(group.id);
-      showPop($("#groupMenu"), pointAnchor(e.clientX, e.clientY));
-    });
-    more.addEventListener("click", (e) => {
-      e.stopPropagation();
-      e.preventDefault();
-      state.menuGroupId = group.id;
-      const same = openPop === $("#groupMenu") && Date.now() - popOpenAt > 240;
-      if (same) {
-        hidePop();
-        return;
-      }
-      showPop($("#groupMenu"), more);
-    });
-
-    list.append(li);
-  }
-  syncFoldDots();
-}
-
-async function loadGroups() {
-  try {
-    const data = await api("/ai/groups");
-    state.groups = data.groups || [];
-  } catch {
-    state.groups = [];
-  }
-  renderGroups();
-}
-
-async function selectGroup(groupId) {
-  state.currentGroupId = groupId;
-  state.currentId = null;
-  if (typeof notifyRead === "function") notifyRead("group", groupId);
-  await enterConversation();
 }
 
 /* 进一个会话：先把视图整块拆掉重建，再问后端这一轮还在不在跑。
@@ -929,62 +817,14 @@ async function enterConversation() {
   state.followLatest = true;
   updateJumpLatest();
   restoreDraft(key);
-  if (state.currentGroupId) {
-    await loadGroupMessages();
-    await resumeGroupIfRunning();
-    return;
-  }
   // 模型/档位探测要 spawn 一次 CLI，和对话状态无关：并行去跑，不挡历史。
   loadOptions();
   await loadHistory();
   await syncRunning();
 }
 
-async function loadGroupMessages() {
-  const group = currentGroup();
-  if (!group) return;
-  const gid = group.id;
-  liveBubble = null;
-  try {
-    const data = await api(`/ai/groups/messages?groupId=${encodeURIComponent(gid)}`);
-    if (state.currentGroupId !== gid) return;
-    const rows = data.messages || [];
-    state.history = rows.map((row) => ({
-      role: row.role,
-      text: row.text,
-      author: row.author,
-    }));
-    if (!rows.length) {
-      $("#messages").innerHTML = emptyBlock(`「${group.name}」还没开过口，先抛个话题。`);
-      updateJumpLatest();
-      return;
-    }
-    $("#messages").innerHTML = "";
-    state.batching = true;
-    try {
-      for (const row of rows) {
-        if (row.role === "user") {
-          addMessage("user", row.text || "");
-          continue;
-        }
-        const who =
-          botByName(row.author) ||
-          (row.author ? { id: row.botId || "", name: row.author } : null);
-        addMessage("assistant", row.text || "", null, who);
-      }
-    } finally {
-      state.batching = false;
-    }
-    pinToBottom();
-  } catch (err) {
-    if (state.currentGroupId !== gid) return;
-    $("#messages").innerHTML = `<div class="err">读取群记录失败：${err.message}</div>`;
-  }
-}
-
 async function selectBot(botId) {
   state.currentId = botId;
-  state.currentGroupId = null;
   if (typeof notifyRead === "function") notifyRead("bot", botId);
   await enterConversation();
 }
@@ -1003,20 +843,8 @@ function renderHead() {
     paintAssetTitle();
     return;
   }
-  const group = currentGroup();
   const bot = currentBot();
   const input = $("#input");
-  // 群聊里没有"某一个 Bot 的模型/档位"，这一排 chip 收起来。
-  const hideChips = Boolean(group);
-  for (const id of ["#modelBtn", "#effortBtn", "#levelBtn"]) $(id).hidden = hideChips;
-
-  if (group) {
-    $("#whoName").textContent = group.name;
-    $("#whoRole").textContent = "群聊 · " + (memberNames(group) || "没有成员");
-    input.placeholder = `给「${group.name}」说点什么，@ 指定谁来答…`;
-    syncChips();
-    return;
-  }
   if (!bot) {
     $("#whoName").textContent = "未选择 Bot";
     $("#whoRole").textContent = "";
@@ -1065,117 +893,6 @@ $("#botMenu").addEventListener("click", (e) => {
         }
       }
     );
-  }
-});
-
-/* ---------------- 群聊菜单 / 新建群聊 ---------------- */
-
-$("#btnNewGroup").addEventListener("click", () => openGroupEditor(null));
-$("#btnGroupCancel").addEventListener("click", () => closeDlg($("#groupEditor")));
-
-$("#groupMenu").addEventListener("click", (e) => {
-  const item = e.target.closest(".pop-item");
-  if (!item) return;
-  hidePop();
-  const group = state.groups.find((g) => g.id === state.menuGroupId) || null;
-  if (!group) return;
-
-  if (item.dataset.act === "edit") {
-    openGroupEditor(group);
-  } else if (item.dataset.act === "del") {
-    askConfirm(
-      {
-        title: "删除群聊",
-        text: `确定删除「<b>${escapeHtml(group.name)}</b>」吗？`,
-        box: "这个群的对话记录和成员配置会一起删掉，Bot 本身不受影响。",
-        okLabel: "删除",
-      },
-      async () => {
-        try {
-          const data = await post("/ai/groups/delete", { groupId: group.id });
-          if (!data.ok) throw new Error(data.reason || "删除失败");
-          if (state.currentGroupId === group.id) state.currentGroupId = null;
-          await loadGroups();
-          if (!state.currentGroupId) {
-            if (state.bots.length) await selectBot(state.bots[0].id);
-            else {
-              renderHead();
-              $("#messages").innerHTML = emptyBlock("还没有 Bot，点左上角 + 新建一个。");
-            }
-          }
-          toast(`已删除群聊「${group.name}」`);
-        } catch (err) {
-          toast(`删除失败：${err.message}`);
-        }
-      }
-    );
-  }
-});
-
-function openGroupEditor(group) {
-  state.editingGroupId = group ? group.id : null;
-  $("#groupTitle").textContent = group ? "编辑群聊" : "新建群聊";
-  $("#groupNote").textContent = "";
-  $("#groupForm").elements.name.value = group ? group.name : "";
-
-  const box = $("#groupMembers");
-  box.innerHTML = "";
-  // 只有"能干活"的 Bot 能进群：启用 + 绑了 CLI。
-  const usable = state.bots.filter((b) => b.cliId && b.enabled !== false);
-  const chosen = new Set(group ? group.members || [] : usable.slice(0, 2).map((b) => b.id));
-  if (!usable.length) {
-    box.innerHTML = '<div class="member-s">还没有能进群的 Bot：先去建一个并绑上 CLI。</div>';
-  }
-  for (const bot of usable) {
-    const row = document.createElement("label");
-    row.className = "member";
-    const cb = document.createElement("input");
-    cb.type = "checkbox";
-    cb.value = bot.id;
-    cb.checked = chosen.has(bot.id);
-    const av = document.createElement("span");
-    av.className = "av " + botAvatarClass(bot);
-    av.textContent = initial(bot.name);
-    const n = document.createElement("span");
-    n.className = "member-n";
-    n.textContent = bot.name;
-    const s = document.createElement("span");
-    s.className = "member-s";
-    s.textContent = bot.cliId;
-    row.append(cb, av, n, s);
-    box.append(row);
-  }
-  openDlg($("#groupEditor"));
-}
-
-$("#groupForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const name = ($("#groupForm").elements.name.value || "").trim();
-  const members = $$("#groupMembers input:checked").map((el) => el.value);
-  if (!name) {
-    $("#groupNote").textContent = "群名必填";
-    return;
-  }
-  if (!members.length) {
-    $("#groupNote").textContent = "至少勾一个 Bot";
-    return;
-  }
-  const editing = state.editingGroupId;
-  try {
-    const data = editing
-      ? await post("/ai/groups/update", { groupId: editing, name, members })
-      : await post("/ai/groups/create", { name, members });
-    closeDlg($("#groupEditor"));
-    await loadGroups();
-    if (editing) {
-      renderHead();
-      toast("群聊已更新");
-    } else {
-      await selectGroup(data.group.id);
-      toast(`群聊「${name}」建好了`);
-    }
-  } catch (err) {
-    $("#groupNote").textContent = err.message;
   }
 });
 
@@ -2239,7 +1956,6 @@ async function readStream(response, onEvent) {
    3. 视图随时可以整块拆掉重建，重建的顺序固定：历史 → 接流。 */
 
 function convKey() {
-  if (state.currentGroupId) return `group:${state.currentGroupId}`;
   if (state.currentId) return `bot:${state.currentId}`;
   return "";
 }
@@ -2333,7 +2049,7 @@ async function openLive(key, chatId, after = 0) {
 /* 问后端：这一轮还在不在跑。这条函数是所有「回来」的唯一入口。 */
 async function syncRunning({ quiet = false } = {}) {
   const key = convKey();
-  if (!key || state.currentGroupId) return; // 群聊另一条路（准备移除）
+  if (!key) return;
   if (state.busy) return; // 本地刚提交，等它自己落
   if (state.syncing) return;
   state.syncing = true;
@@ -2949,46 +2665,12 @@ function handleEvent(ev) {
       scrollBottom();
       break;
     }
-    /* ---- 群聊：这一轮叫了谁、谁在说、谁被跳过 ---- */
-    case "group": {
-      hideStatus();
-      liveBubble = null;
-      const names = (ev.queue || []).map((m) => m.name).join("、");
-      const line = document.createElement("div");
-      line.className = "relay";
-      line.textContent = names ? `↳ 这一轮由 ${names} 接` : "↳ 这一轮没人接";
-      $("#messages").append(line);
-      scrollBottom();
-      break;
-    }
-    case "member": {
-      hideStatus();
-      liveBubble = null;
-      showStatus(`${ev.botName || "它"} 正在说…`);
-      break;
-    }
-    case "skip": {
-      hideStatus();
-      const line = document.createElement("div");
-      line.className = "relay relay-off";
-      line.textContent = `↳ 跳过 ${ev.botName || "它"}：${ev.reason || "它正忙"}`;
-      $("#messages").append(line);
-      scrollBottom();
-      break;
-    }
-    case "end": {
-      hideStatus();
-      liveBubble = null;
-      runOf(convKey()).running = false;
-      break;
-    }
     default:
       break;
   }
 }
 
 async function send() {
-  if (state.currentGroupId) return sendGroup();
   const bot = currentBot();
   const input = $("#input");
   const text = input.value.trim();
@@ -3115,122 +2797,16 @@ async function send() {
   }
 }
 
-/* 群聊：一轮 */
-let groupAbort = null;
-
-async function sendGroup() {
-  const group = currentGroup();
-  const input = $("#input");
-  const text = input.value.trim();
-  if (!group || !text) return;
-  if (state.running) return;
-
-  const gid = group.id;
-  const empty = $("#messages").querySelector(".empty");
-  if (empty) empty.remove();
-
-  addMessage("user", text);
-  state.history.push({ role: "user", text });
-  liveBubble = null;
-  input.value = "";
-  closeAt();
-  autoGrow();
-  setRunning(true);
-  $("#hint").textContent = "";
-  showStatus("把话带到群里");
-
-  const controller = new AbortController();
-  groupAbort = controller;
-  // 每个成员的回答单独攒一条历史：切换成员时把上一条落下来。
-  let speaker = "";
-  let said = "";
-  const flush = () => {
-    if (speaker && said.trim()) {
-      state.history.push({ role: "assistant", author: speaker, text: said });
-    }
-    speaker = "";
-    said = "";
-  };
-
-  try {
-    const res = await fetch("/ai/groups/chat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...authHeaders() },
-      body: JSON.stringify({ groupId: gid, message: text }),
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      throw new Error(data.reason || data.code || `HTTP ${res.status}`);
-    }
-    await readStream(res, (ev) => {
-      if (state.currentGroupId !== gid) return;
-      if (ev.type === "member") {
-        flush();
-        speaker = ev.botName || "";
-      } else if (ev.type === "delta" && ev.botId) {
-        said += ev.text || "";
-      }
-      handleEvent(ev);
-    });
-    flush();
-  } catch (err) {
-    if (err.name !== "AbortError" && state.currentGroupId === gid) {
-      const box = document.createElement("div");
-      box.className = "err";
-      box.textContent = err.message;
-      $("#messages").append(box);
-    }
-  } finally {
-    if (state.currentGroupId === gid) {
-      hideStatus();
-      setRunning(false);
-    }
-    if (groupAbort === controller) groupAbort = null;
-  }
-}
-
-/* 群聊正在跑时切回来：每个成员是各自一条流，没法从中间接回，
-   所以只轮询到跑完，再把这轮完整记录拉一遍。 */
-async function resumeGroupIfRunning() {
-  const group = currentGroup();
-  if (!group) return;
-  const gid = group.id;
-  try {
-    const live = await api(`/ai/groups/live?groupId=${encodeURIComponent(gid)}`);
-    if (state.currentGroupId !== gid || !live.running) return;
-    setRunning(true);
-    showStatus("这个群还在跑，等这一轮说完…");
-    while (state.currentGroupId === gid) {
-      await new Promise((r) => setTimeout(r, 2000));
-      if (state.currentGroupId !== gid) return;
-      const now = await api(`/ai/groups/live?groupId=${encodeURIComponent(gid)}`);
-      if (!now.running) break;
-    }
-    if (state.currentGroupId !== gid) return;
-    hideStatus();
-    await loadGroupMessages();
-  } catch {
-    /* 接不上就当没在跑 */
-  } finally {
-    if (state.currentGroupId === gid) {
-      hideStatus();
-      setRunning(false);
-    }
-  }
-}
-
 /* ---------------- 对话右键菜单 ---------------- */
 
 function historyToMarkdown() {
-  const group = currentGroup();
   const bot = currentBot();
-  const fallback = group ? group.name : bot?.name || "Bot";
-  const lines = [group ? `# 群聊「${group.name}」的对话` : `# 和 ${fallback} 的对话`, ""];
+  const fallback = bot?.name || "Bot";
+  const lines = [`# 和 ${fallback} 的对话`, ""];
   for (const row of state.history) {
     // 系统代发的开场不是对话内容，导出时跳过，别让「我」多出一句没说过的话。
     if (row.synthetic) continue;
-    // 群里的每条回答标它的发言人；私聊里接力过来的也标名字。
+    // 接力过来的也标名字。
     const who = row.role === "user" ? "我" : row.author || fallback;
     lines.push(`**${who}**`, "");
     lines.push(String(row.text || "").trim() || "（无正文）", "");
@@ -3256,10 +2832,9 @@ $("#convMenu").addEventListener("click", async (e) => {
   if (!item) return;
   hidePop();
   const act = item.dataset.act;
-  const group = currentGroup();
   const bot = currentBot();
-  if (!bot && !group) return;
-  const who = group ? group.name : bot?.name || "Bot";
+  if (!bot) return;
+  const who = bot?.name || "Bot";
 
   if (act === "copy") {
     const md = historyToMarkdown();
@@ -3305,13 +2880,8 @@ $("#convMenu").addEventListener("click", async (e) => {
       },
       async () => {
         try {
-          if (group) {
-            await post("/ai/groups/clear", { groupId: group.id });
-            await selectGroup(group.id);
-          } else {
-            await post("/ai/sessions/clear", { botId: bot.id });
-            await selectBot(bot.id);
-          }
+          await post("/ai/sessions/clear", { botId: bot.id });
+          await selectBot(bot.id);
           toast("对话已清空");
         } catch (err) {
           toast(`清空失败：${err.message}`);
@@ -3331,7 +2901,6 @@ function fillEditor(bot) {
   f.namedItem("task").value = bot?.task || "";
   f.namedItem("defaultModel").value = bot?.defaultModel || "";
   f.namedItem("level").value = bot?.level || "act";
-  f.namedItem("enabled").checked = bot ? Boolean(bot.enabled) : true;
   $("#btnDelete").hidden = !bot;
   $("#editorNote").textContent = "";
 
@@ -3347,7 +2916,6 @@ function fillEditor(bot) {
   cliSelect.value = bot?.cliId || "";
 
   applyEditorOptions(bot?.cliId || "", bot?.defaultModel || "", bot?.defaultEffort || "");
-  fillEditorCaps(bot ? bot.id : "");
 }
 
 function openEditor(bot, focusName) {
@@ -3410,14 +2978,12 @@ $("#editorForm").addEventListener("submit", async (e) => {
     level: f.namedItem("level").value,
     defaultModel: f.namedItem("defaultModel").value.trim(),
     defaultEffort: f.namedItem("defaultEffort").value,
-    enabled: f.namedItem("enabled").checked,
   };
   if (state.editingId) payload.id = state.editingId;
 
   try {
     const data = await post("/ai/bots", payload);
     if (!data.ok) throw new Error(data.reason || "保存失败");
-    await saveEditorCaps(data.bot.id);
     closeDlg($("#editor"));
     state.currentId = data.bot.id;
     await loadBots();
@@ -3478,15 +3044,11 @@ const atPop = $("#atPop");
 const atState = { open: false, items: [], index: 0, start: 0, end: 0 };
 
 function atCandidates(query) {
-  const group = currentGroup();
   const cur = currentBot();
   const q = String(query || "").toLowerCase();
-  // 群聊里只列群成员（@ 非成员等于没 @，干脆不列）；私聊里排除自己。
-  const pool = group
-    ? state.bots.filter((b) => (group.members || []).includes(b.id))
-    : state.bots.filter((b) => b.id !== cur?.id);
-  return pool
-    .filter((b) => b.enabled !== false && b.cliId && String(b.name || "").trim())
+  // 排除自己。
+  return state.bots
+    .filter((b) => b.id !== cur?.id && b.cliId && String(b.name || "").trim())
     .map((b) => {
       const name = String(b.name).toLowerCase();
       const rank = !q ? 0 : name.startsWith(q) ? 0 : name.includes(q) ? 1 : -1;
@@ -3617,15 +3179,6 @@ $("#input").addEventListener("input", () => {
 });
 
 $("#btnStop").addEventListener("click", async () => {
-  const group = currentGroup();
-  if (group) {
-    try {
-      await post("/ai/groups/abort", { groupId: group.id });
-    } catch (err) {
-      $("#hint").textContent = err.message;
-    }
-    return;
-  }
   const bot = currentBot();
   if (!bot) return;
   const key = `bot:${bot.id}`;
@@ -4161,7 +3714,7 @@ $("#capStoreList").addEventListener("click", async (e) => {
       {
         title: "卸载能力",
         text: `确定卸载「<b>${escapeHtml(item?.name || row.dataset.id)}</b>」吗？`,
-        box: "装在本机的这份会被删掉，所有 Bot 的勾选同时失效。",
+        box: "本机这份会被删掉，所有 Bot 立刻都用不了。",
         okLabel: "卸载",
       },
       () => storeAction(row.dataset.id, "remove"),
@@ -4475,48 +4028,6 @@ function larkExtra(row) {
     : "还没把选 Bot 卡片发到手机：点「重发卡片」";
   return `<p class="conn-line">${escapeHtml(tail)}</p>`;
 }
-/* ---------------- Bot 编辑里的能力多选 ---------------- */
-
-async function fillEditorCaps(botId) {
-  const box = $("#edCaps");
-  box.innerHTML = `<span class="cap-hint">读取已安装能力…</span>`;
-  try {
-    const inst = (await api("/capabilities")).capabilities || [];
-    state.capInstalled = inst.map((c) => c.id);
-    const mine = botId
-      ? ((await api(`/bots/${encodeURIComponent(botId)}/capabilities`)).capabilities || [])
-      : [];
-    const on = new Set(mine.filter((c) => c.enabled).map((c) => c.id));
-    if (!inst.length) {
-      box.innerHTML = `<span class="cap-hint">还没装任何能力。保存后点左下角「能力商店」装一个，再回来勾。</span>`;
-      return;
-    }
-    box.innerHTML = inst
-      .map(
-        (c) => `<label class="cap-choice"><input type="checkbox" value="${escapeHtml(c.id)}"${on.has(c.id) ? " checked" : ""} />
-          <span>${escapeHtml(c.name)}</span><em>v${escapeHtml(c.version)}</em></label>`,
-      )
-      .join("");
-  } catch (err) {
-    box.innerHTML = `<span class="cap-hint">读不到能力列表：${escapeHtml(err.message)}</span>`;
-  }
-}
-
-async function saveEditorCaps(botId) {
-  const boxes = $$("#edCaps input[type=checkbox]");
-  if (!boxes.length) return;
-  const on = new Set(boxes.filter((b) => b.checked).map((b) => b.value));
-  for (const cid of state.capInstalled || []) {
-    try {
-      await post(`/bots/${encodeURIComponent(botId)}/capabilities/${encodeURIComponent(cid)}`, {
-        enabled: on.has(cid),
-      });
-    } catch (err) {
-      /* 单个能力失败不拦保存 */
-    }
-  }
-}
-
 /* ---------------- CLI 管理 ---------------- */
 
 function renderCliPanel() {
@@ -4699,7 +4210,7 @@ async function syncRunningBots() {
 }
 
 /* ---------------- 侧栏区块折叠 ---------------- */
-// 三个区块（Bots / 小组 / 群聊）各自可折，状态记在 localStorage：收起来的那几类
+// 三个区块（Bots / 小组 / 资产库）各自可折，状态记在 localStorage：收起来的那几类
 // 下次打开还是收着的。标题行整行可点，只有 + 不算（那是新建）。
 
 const SIDE_FOLD_KEY = "multibot.side.folds";
@@ -4736,15 +4247,14 @@ function setSideFold(key, folded) {
    但它平时出现在小组下面，就算小组的。 */
 function foldDotTotals() {
   const inCrew = crewMemberIds();
-  const totals = { bots: 0, crews: 0, groups: 0, assets: 0 };
+  const totals = { bots: 0, crews: 0, assets: 0 };
   for (const [key, row] of Object.entries(state.unread || {})) {
     const n = Number(row && row.count) || 0;
     if (!n) continue;
     const cut = key.indexOf(":");
     const kind = cut < 0 ? key : key.slice(0, cut);
     const ident = cut < 0 ? "" : key.slice(cut + 1);
-    if (kind === "group") totals.groups += n;
-    else if (kind === "bot") totals[inCrew.has(ident) ? "crews" : "bots"] += n;
+    if (kind === "bot") totals[inCrew.has(ident) ? "crews" : "bots"] += n;
   }
   return totals;
 }
@@ -5355,7 +4865,6 @@ async function assetIngest() {
   watchBackground();
   // Bot 列表不等 CLI 探测：探测本机十几个 CLI 要几秒，等它首屏就白着。
   const clis = loadClis();
-  await loadGroups();
   // 小组先读：Bots 列表要靠它把组内成员过滤掉，顺序反了会先闪一下重复行
   await loadCrews();
   await loadBots();
