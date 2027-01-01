@@ -54,6 +54,15 @@
   border-color: var(--accent, #3b82f6);
   color: var(--accent, #3b82f6);
 }
+.studio-act.studio-danger {
+  color: #c0392b;
+  border-color: #e3b3ad;
+}
+.studio-act.studio-danger:hover {
+  background: #c0392b;
+  border-color: #c0392b;
+  color: #fff;
+}
 .studio-act.on {
   background: var(--accent, #3b82f6);
   border-color: var(--accent, #3b82f6);

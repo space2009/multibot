@@ -511,7 +511,13 @@
   }
 
   async function doLogout() {
-    if (!confirm("退出登录？")) return;
+    const ok = await askConfirm({
+      title: '退出登录',
+      text: '确定退出当前账号吗？',
+      okLabel: '退出',
+      danger: false,
+    });
+    if (!ok) return;
     togglePanel(false);
     try {
       await fetch("/ai/auth/logout", {

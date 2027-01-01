@@ -340,7 +340,10 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   const dlg = document.querySelector("dialog[open]");
-  if (dlg) closeDlg(dlg);
+  if (dlg) {
+    if (dlg === confirmDialog) settleConfirm(false);
+    closeDlg(dlg);
+  }
 });
 
 /* ---------------- 弹窗进出场 ---------------- */
@@ -363,6 +366,7 @@ function closeDlg(dlg) {
 $$("dialog.editor").forEach((dlg) => {
   dlg.addEventListener("cancel", (e) => {
     e.preventDefault();
+    if (dlg === confirmDialog) settleConfirm(false);
     closeDlg(dlg);
   });
   // 点遮罩关闭：dialog 本体之外的点击落在 dialog 元素上。
@@ -379,7 +383,10 @@ $$("dialog.editor").forEach((dlg) => {
   dlg.addEventListener("click", (e) => {
     const fromBackdrop = downOnBackdrop;
     downOnBackdrop = false;
-    if (e.target === dlg && fromBackdrop) closeDlg(dlg);
+    if (e.target === dlg && fromBackdrop) {
+      if (dlg === confirmDialog) settleConfirm(false);
+      closeDlg(dlg);
+    }
   });
   dlg.querySelectorAll("[data-close]").forEach((btn) => {
     btn.addEventListener("click", () => closeDlg(dlg));
@@ -390,7 +397,10 @@ $$("dialog.editor").forEach((dlg) => {
 
 const confirmDialog = $("#confirmDialog");
 let confirmHandler = null;
+let confirmResolve = null;
 
+// 回调式旧调用：传 onOk，点确定执行它；异步流程不传 onOk，改 await 返回的 Promise，
+// 点确定 resolve(true)，取消 / 点遮罩 / Esc resolve(false)。两条路互不干扰。
 function askConfirm({ title, text, box, okLabel, danger = true }, onOk) {
   $("#confirmTitle").textContent = title || "确认";
   $("#confirmText").innerHTML = text || "";
@@ -408,12 +418,25 @@ function askConfirm({ title, text, box, okLabel, danger = true }, onOk) {
   confirmHandler = onOk || null;
   openDlg(confirmDialog);
   setTimeout(() => ok.focus(), 90);
+  return new Promise((resolve) => {
+    confirmResolve = resolve;
+  });
 }
 
-$("#confirmCancel").addEventListener("click", () => closeDlg(confirmDialog));
+function settleConfirm(ok) {
+  const resolve = confirmResolve;
+  confirmResolve = null;
+  confirmHandler = null;
+  if (resolve) resolve(ok);
+}
+
+$("#confirmCancel").addEventListener("click", () => {
+  settleConfirm(false);
+  closeDlg(confirmDialog);
+});
 $("#confirmOk").addEventListener("click", async () => {
   const fn = confirmHandler;
-  confirmHandler = null;
+  settleConfirm(true);
   closeDlg(confirmDialog);
   if (fn) await fn();
 });

@@ -161,9 +161,13 @@
       const notes = (info.notes || '').trim() || '（这个版本没有写更新说明）';
       // 静默更新已经下好的，直接问装不问下载
       if (stagedVersion() !== info.version) {
-        const go = window.confirm(
-          '发现新版本 ' + info.version + '\n\n' + notes + '\n\n现在下载？'
-        );
+        const go = await askConfirm({
+          title: '发现新版本 v' + info.version,
+          text: escapeHtml(notes),
+          box: '你的 Bot、对话和任务数据都在用户数据目录里，不会被覆盖。',
+          okLabel: '下载更新',
+          danger: false,
+        });
         if (!go) {
           reset();
           return;
@@ -173,11 +177,15 @@
         localStorage.setItem('update.staged', info.version);
       }
 
-      const install = window.confirm(
-        info.silent
-          ? '紧急版本 ' + info.version + ' 已下载完成。\n\n现在安装？应用会自动关闭，装完自动打开新版本。\n（不现在装也行，下次启动会自动安装）\n（你的 Bot、对话和任务数据都在用户数据目录里，不会被覆盖）'
-          : '更新包已下载完成。\n\n现在安装？应用会自动关闭，装完自动打开新版本。\n（你的 Bot、对话和任务数据都在用户数据目录里，不会被覆盖）'
-      );
+      const install = await askConfirm({
+        title: info.silent ? '安装紧急版本 v' + info.version : '安装更新 v' + info.version,
+        text: info.silent
+          ? '紧急版本已下载完成，现在安装？应用会自动关闭，装完自动打开新版本。'
+          : '更新包已下载完成，现在安装？应用会自动关闭，装完自动打开新版本。',
+        box: '不现在装也行，下次启动会自动安装；你的 Bot、对话和任务数据都在用户数据目录里，不会被覆盖。',
+        okLabel: '立即安装',
+        danger: false,
+      });
       if (!install) {
         setText('已下载，待安装');
         btn.disabled = false;
@@ -188,7 +196,9 @@
       setText('安装中…');
       await invoke('install_update');
     } catch (err) {
-      window.alert('更新失败：' + (err && err.message ? err.message : err));
+      if (typeof toast === 'function') {
+        toast('更新失败：' + (err && err.message ? err.message : err));
+      }
       reset();
     }
   });

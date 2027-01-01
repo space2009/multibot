@@ -50,6 +50,7 @@ logger = logging.getLogger(__name__)
 
 STUDIO_PROJECTS = "/ai/studio/projects"
 STUDIO_PROJECT = "/ai/studio/projects/{project_id}"
+STUDIO_PROJECT_CREW = "/ai/studio/projects/{project_id}/crew"
 STUDIO_EPISODES = "/ai/studio/projects/{project_id}/episodes"
 STUDIO_EPISODE = "/ai/studio/episodes/{episode_id}"
 STUDIO_DISPATCH = "/ai/studio/episodes/{episode_id}/dispatch"
@@ -254,6 +255,22 @@ class StudioStore:
                 return member
         return {}
 
+    def _crew_required(self, crew_id: str) -> tuple[str, str]:
+        """剧集必须挂在一个有编导的小组上，返回 (crewId, 编导 bot id)。
+
+        为什么强制：派单、返工、首帧放行全都发给编导；挂不上小组的剧集
+        连一个动作都发不出去，建出来就是个死目录。
+        """
+        cid = str(crew_id or "").strip()
+        if not cid:
+            raise StudioError("先选一个生产小组：剧集不挂小组，派单没处派")
+        if self.crews is None:
+            raise StudioError("没有小组服务，建不了剧集")
+        director = self._crew_director(cid)
+        if not director or not director.get("botId"):
+            raise StudioError(f"小组 {cid} 里没有编导工位，换个小组")
+        return cid, str(director["botId"])
+
     def create_project(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         name = str(payload.get("name") or "").strip()
         if not name:
@@ -263,9 +280,7 @@ class StudioStore:
         )
         recipe_id = str(payload.get("recipeId") or DEFAULT_RECIPE)
         recipe = self.ensure_recipe(recipe_id)
-        crew_id = str(payload.get("crewId") or "")
-        director = self._crew_director(crew_id)
-        director_bot = str(director.get("botId") or payload.get("directorBotId") or "")
+        crew_id, director_bot = self._crew_required(str(payload.get("crewId") or ""))
         root = self.project_root(brand_name, product_name, name)
         if (root / "project.json").is_file():
             raise StudioError(f"这个剧已经存在：{root}")
@@ -318,6 +333,77 @@ class StudioStore:
         for _ in range(max(1, min(want_episodes, 60))):
             self.create_episode(project_id, {})
         return self.project_detail(project_id)
+
+    def bind_crew(self, project_id: str, crew_id: str) -> dict[str, Any]:
+        """给已经建出来的剧补绑/换组：早期没强绑的存量剧靠这个救回来。"""
+        row = self._project_row(project_id)
+        cid, director_bot = self._crew_required(crew_id)
+        root = Path(str(row["root_dir"]))
+        project = _read_json(root / "project.json", {}) or {}
+        project["crewId"] = cid
+        project["directorBotId"] = director_bot
+        _write_json(root / "project.json", project)
+        with self._conn() as conn:
+            conn.execute(
+                "update drama_project set crew_id = ?, director_bot_id = ?, updated_at = ?"
+                " where project_id = ?",
+                (cid, director_bot, _now(), str(project_id)),
+            )
+            last = conn.execute(
+                "select script_path from drama_episode where project_id = ?"
+                " order by ep_no desc limit 1",
+                (str(project_id),),
+            ).fetchone()
+        # 已经开出来的集要把落点写进新组的 CREW.md：编导换了组，得知道当前这集在哪。
+        script_path = str((dict(last) if last else {}).get("script_path") or "")
+        if script_path and self.crews is not None:
+            try:
+                self.crews.set_episode_root(cid, str(Path(script_path).parent))
+            except Exception:  # noqa: BLE001 - 写不进 CREW.md 不该让补绑失败
+                logger.warning("补绑后写当集落点失败 crew=%s", cid, exc_info=True)
+        return self.project_detail(project_id)
+
+    def _stray_files(self, root: Path) -> list[Path]:
+        """"资源文件"= 骨架之外的任何文件。
+
+        骨架只有三样：project.json、cast.json、以及还没写镜头的 epNN/script.json
+        （立项时自动铺的空作业单）。定妆图、首帧、音轨、成片、写进了镜头的作业单
+        都算资源——一旦有，就不许删剧集。
+        """
+        if not root.is_dir():
+            return []
+        out: list[Path] = []
+        for path in sorted(root.rglob("*")):
+            if path.is_dir():
+                continue
+            if path.parent == root and path.name in {"project.json", "cast.json"}:
+                continue
+            if path.parent.parent == root and path.name == "script.json":
+                script = _read_json(path, {}) or {}
+                if not script.get("shots"):
+                    continue
+            out.append(path)
+        return out
+
+    def delete_project(self, project_id: str) -> dict[str, Any]:
+        """删剧集：目录里还有素材就不给删，让人先搬走再回来删。
+
+        为什么不连带删：这个库是资产库，成片、定妆图、首帧都算资产，一次误点
+        删掉的可能是跑了几小时的东西。所以只允许删"空壳"——除 project.json /
+        cast.json 之外没有文件。想清空就先自己搬走，删的动作只处理空目录。
+        """
+        row = self._project_row(project_id)
+        root = Path(str(row["root_dir"]))
+        strays = self._stray_files(root)
+        if strays:
+            sample = "、".join(str(p.relative_to(root)) for p in strays[:5])
+            more = "" if len(strays) <= 5 else f" 等 {len(strays)} 处"
+            raise StudioError(f"目录里还有文件，先搬走再删：{sample}{more}")
+        with self._conn() as conn:
+            conn.execute("delete from drama_episode where project_id = ?", (str(project_id),))
+            conn.execute("delete from drama_project where project_id = ?", (str(project_id),))
+        shutil.rmtree(root, ignore_errors=True)
+        return {"ok": True, "projectId": str(project_id), "removedDir": str(root)}
 
     def list_projects(self) -> list[dict[str, Any]]:
         with self._conn() as conn:
@@ -958,6 +1044,20 @@ def attach_studio_routes(app: Any, *, studio: StudioStore) -> None:
     def studio_project(project_id: str) -> Any:
         try:
             return {"ok": True, **studio.project_detail(project_id)}
+        except (StudioError, ValueError, OSError) as exc:
+            return _fail(exc)
+
+    @app.post(STUDIO_PROJECT_CREW, name="studio.project.crew")
+    def studio_project_crew(project_id: str, payload: dict[str, Any]) -> Any:
+        try:
+            return {"ok": True, **studio.bind_crew(project_id, str(payload.get("crewId") or ""))}
+        except (StudioError, ValueError, OSError) as exc:
+            return _fail(exc)
+
+    @app.delete(STUDIO_PROJECT, name="studio.project.delete")
+    def studio_project_delete(project_id: str) -> Any:
+        try:
+            return studio.delete_project(project_id)
         except (StudioError, ValueError, OSError) as exc:
             return _fail(exc)
 

@@ -484,11 +484,18 @@
   async function gate(key) {
     const p = state.project && state.project.project;
     if (!p) return;
-    const ok = window.confirm(
-      key === "G1" ? "锁稿后分镜与台词不再改（要改就回编导重出作业单）。确认锁稿？"
-      : key === "G2" ? "定妆定稿：把 cast.json 里的定妆图与音色按当前文件指纹锁死。换脸换声要重新过这一关。确认？"
-      : "过审入库：把这一集写进资产账并置 approved。确认？"
-    );
+    const gateText =
+      key === "G1"
+        ? "锁稿后分镜与台词不再改（要改就回编导重出作业单）。"
+        : key === "G2"
+          ? "定妆定稿：把 cast.json 里的定妆图与音色按当前文件指纹锁死。换脸换声要重新过这一关。"
+          : "过审入库：把这一集写进资产账并置 approved。";
+    const ok = await askConfirm({
+      title: key === "G1" ? "确认锁稿" : key === "G2" ? "确认定妆定稿" : "确认过审入库",
+      text: gateText,
+      okLabel: "确认通过",
+      danger: false,
+    });
     if (!ok) return;
     try {
       const res = await post(API + "/gates/" + key, {
@@ -561,7 +568,7 @@
     return dlg;
   }
 
-  async function newProjectDialog() {
+  async function crewOptions() {
     let crews = [];
     try {
       const data = await req("/ai/crews");
@@ -569,6 +576,20 @@
       if (!crews.length) crews = data.crews || [];
     } catch (_) {
       crews = [];
+    }
+    return crews.map((c) => ({
+      value: c.id,
+      label: c.name + (c.presetId ? " · " + c.presetId : ""),
+      name: c.name,
+    }));
+  }
+
+  async function newProjectDialog() {
+    const crews = await crewOptions();
+    if (!crews.length) {
+      // 剧集必须挂在小组上才派得出单，所以没有小组就先别建，免得又建出个空壳。
+      hint("先去「小组」建一个 drama7 生产小组，回来再建剧集。", true);
+      return;
     }
     dialog("新建剧集", [
       { name: "name", label: "剧名", placeholder: "例如：深夜茶馆" },
@@ -580,16 +601,18 @@
       { name: "style", label: "风格", value: "写实" },
       { name: "episodes", label: "先建几集", value: "1" },
       {
-        name: "crewId", label: "承接小组", type: "select", value: crews[0] ? crews[0].id : "",
-        options: [{ value: "", label: "暂不绑（先建目录，之后再说）" }].concat(
-          crews.map((c) => ({ value: c.id, label: c.name + (c.presetId ? " · " + c.presetId : "") }))
-        ),
+        name: "crewId", label: "承接小组（必选）", type: "select", value: crews[0].value,
+        options: crews,
       },
       {
         name: "hook", label: "钩子（黄金 3 秒）", type: "textarea", placeholder: "开场怎么抓人，一句话",
-        note: "画幅一旦出首帧就不能改；阈值与常量块在配方文件里，不在这里改。",
+        note: "剧集必须挂在一个有编导的小组上：派单、返工、首帧放行都发给那个编导。画幅一旦出首帧就不能改；阈值与常量块在配方文件里，不在这里改。",
       },
     ], async (form) => {
+      if (!form.crewId) {
+        hint("得选一个承接小组，不选就建不了。", true);
+        return;
+      }
       try {
         const res = await post(API + "/projects", form);
         say("剧集已建：" + (res.project ? res.project.name : form.name));
@@ -599,6 +622,61 @@
         hint("建剧失败：" + err.message, true);
       }
     });
+  }
+
+  async function bindCrewDialog() {
+    const p = state.project && state.project.project;
+    if (!p) return;
+    const crews = await crewOptions();
+    if (!crews.length) {
+      hint("现在一个小组都没有，先去「小组」建 drama7 再来绑。", true);
+      return;
+    }
+    dialog("改承接小组", [
+      {
+        name: "crewId", label: "换成哪个小组", type: "select", value: p.crewId || crews[0].value,
+        options: crews,
+      },
+      {
+        name: "_", label: "", value: "",
+        note: "换组之后派单发给新组的编导，新组的 CREW.md 里会写上这一集在哪；已经出的首帧和画面不重跑。",
+      },
+    ], async (form) => {
+      try {
+        const res = await post(API + "/projects/" + encodeURIComponent(p.id) + "/crew", {
+          crewId: form.crewId,
+        });
+        state.project = res;
+        paintHeader();
+        await loadWorkers();
+        say("已改承接到 " + ((res.crew || {}).director ? res.crew.director.name : form.crewId));
+      } catch (err) {
+        hint("改承组失败：" + err.message, true);
+      }
+    });
+  }
+
+  async function deleteProject() {
+    const p = state.project && state.project.project;
+    if (!p) return;
+    const ok = await askConfirm({
+      title: "删掉这部剧",
+      text: "只删空壳：目录里除 project.json / cast.json 之外还有任何文件（定妆图、首帧、成片、作业单）就不给删，会告诉你在哪。真删之前先自己把文件搬走。",
+      okLabel: "确认删",
+    });
+    if (!ok) return;
+    try {
+      await req(API + "/projects/" + encodeURIComponent(p.id), { method: "DELETE" });
+      state.project = null;
+      state.episodeId = "";
+      state.board = null;
+      state.expanded.delete(p.id);
+      await loadProjects();
+      closePane();
+      say("剧集已删：" + p.name);
+    } catch (err) {
+      hint("删不掉：" + err.message, true);
+    }
   }
 
   function retryDialog(shotId) {
@@ -713,6 +791,11 @@
     if (g3) g3.addEventListener("click", () => gate("G3"));
     const rel = $s("#studioReload");
     if (rel) rel.addEventListener("click", () => { loadProjects(); refreshBoard(); loadWorkers(); });
+
+    const bindBtn = $s("#studioBindCrew");
+    if (bindBtn) bindBtn.addEventListener("click", bindCrewDialog);
+    const delBtn = $s("#studioDeleteProject");
+    if (delBtn) delBtn.addEventListener("click", deleteProject);
 
     // 分镜行 / 中栏按钮 / worker 展开：统一在面板上做事件委托
     const body = pane();
