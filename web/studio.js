@@ -475,7 +475,8 @@
       say("已派给编导：" + stage + (res.started ? "" : "（编导没起轮）"));
       await refreshBoard();
     } catch (err) {
-      hint("派不出去：" + err.message, true);
+      // 后端已经带「派不出去：」前缀，这里别再套一层，否则会显示成两遍
+      hint(err.message, true);
     } finally {
       state.busy = false;
     }

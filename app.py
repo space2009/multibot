@@ -304,6 +304,8 @@ def build_app() -> FastAPI:
                 await asyncio.sleep(3)
 
         sweeper = asyncio.ensure_future(_sweep_loop())
+        # 派单是同步路由（跑在线程池里），那边没有 running loop，开轮时要用这个主循环。
+        chat.bind_loop(asyncio.get_running_loop())
         # 飞书通道要拿到事件循环才能在消费线程里把消息排进协程。
         # 上次是开着的话，这里直接接着跑，不用人再去点一次。
         lark.bind_loop(asyncio.get_running_loop())

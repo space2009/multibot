@@ -903,6 +903,11 @@ class AgentChatService:
         self._paths: dict[str, str] = {}
         # 每一轮的后台 task：SSE 断开不影响它，abort 时按 bot 找出来取消。
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+        # 开轮要起后台 task，而调度它的调用方有一半在 FastAPI 线程池里（studio 的
+        # 派单路由、群聊接力都是同步 def），那里没有 running loop，直接
+        # ``ensure_future`` 会抛「There is no current event loop in thread」。
+        # 启动时由 lifespan 把主循环记下来，跨线程就用它起任务。
+        self._loop: asyncio.AbstractEventLoop | None = None
         # FastAPI 的写端点跑在线程池里，调度器又会在事件循环里 append；
         # 同一个 JSON 的读改写必须串行，否则「清 A、写 B」会互相覆盖。
         self._sessions_lock = threading.RLock()
@@ -1432,6 +1437,43 @@ class AgentChatService:
         async for event in self.read(chat_id):
             yield event
 
+    def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """记下主事件循环：同步路由（线程池里跑的）开轮时要用它起后台 task。"""
+        self._loop = loop
+
+    def _spawn(self, chat_id: str, coro: Any) -> Any:
+        """把一轮挂到事件循环上，返回能 ``cancel()`` / ``done()`` 的句柄。
+
+        调用方不一定在事件循环线程里：studio 的派单路由是同步 ``def``，FastAPI
+        把它丢进 AnyIO 线程池，那里没有 running loop，``ensure_future`` 会直接抛
+        「There is no current event loop in thread」。所以分三步走：
+        本线程有循环就本地起；不是就在主循环上跨线程起；都没有才算真错。
+
+        起不来时把刚 ``begin`` 的这一轮落成 failed —— 否则日志里会留一行
+        ``status=running`` 的僵尸轮，此后 15 分钟内这个 Bot 派什么都会被
+        BotBusy 挡住，而界面上又看不到任何输出。
+        """
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        try:
+            if running is not None:
+                return running.create_task(coro)
+            loop = self._loop
+            if loop is not None and not loop.is_closed():
+                return asyncio.run_coroutine_threadsafe(coro, loop)
+            raise RuntimeError("后端的事件循环还没起来，这一轮开不了")
+        except Exception:
+            coro.close()
+            try:
+                self.journal.finish_if_running(
+                    chat_id, status="failed", reason="起不了后台任务"
+                )
+            except Exception:  # noqa: BLE001 - 收尾失败不能盖住原始错误
+                logger.warning("开轮失败后落状态失败 chat=%s", chat_id, exc_info=True)
+            raise
+
     def start(
         self,
         *,
@@ -1466,7 +1508,8 @@ class AgentChatService:
             effort=effort or "",
             prompt=message,
         )
-        task = asyncio.ensure_future(
+        task = self._spawn(
+            chat_id,
             self._drive(
                 chat_id,
                 bot_id=bot_id,
@@ -1483,7 +1526,7 @@ class AgentChatService:
                 turn_key=turn_key,
                 depth=depth,
                 origin=origin,
-            )
+            ),
         )
         self._tasks[chat_id] = task
         task.add_done_callback(lambda _t: self._tasks.pop(chat_id, None))
