@@ -48,8 +48,15 @@ a = Analysis(
         # 宿主版本从 package.json 读（能力商店的 minHost 校验要用）。
         # 不带上，_host_version() 永远是 0.0.0，什么能力都装不上。
         (str(ROOT / "package.json"), "."),
-        # 预设清单与预设包：远程清单读不到时靠这份兜底（小组商店不掉线）。
-        (str(ROOT / "capabilities"), "capabilities"),
+        # 能力包照旧随包；**小组预设不随包**（crew-*.zip / crew-catalog.json / crew-presets\）。
+        # 小组预设只是几 KB 编排定义，联网从商店拉即可；随包反而会留一份过期副本，
+        # 断网时被 `_fetch_zip` 的本地分支优先命中，装出一份建不了组的旧预设。
+        # 断网建不了组可以接受：这个软件的其余功能本来就全依赖网络。
+        *[
+            (str(ROOT / "capabilities" / name), "capabilities")
+            for name in sorted(p.name for p in (ROOT / "capabilities").iterdir())
+            if not name.startswith("crew-")
+        ],
         # 连接器清单：同上，远程读不到时用这份兜底，否则「连接」tab 永远是空的。
         (str(ROOT / "connectors"), "connectors"),
         # 资产库规范：Bot 判断"什么素材放哪、怎么收"的唯一说明。

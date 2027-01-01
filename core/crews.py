@@ -229,27 +229,36 @@ class CrewStore:
     # ---------------------------------------------------------------- 清单
 
     def _read_catalog(self) -> tuple[list[dict[str, Any]], str]:
-        """远程优先，本地兜底。返回 (清单, 来源说明)。"""
+        """远程为主，开发机上的本地清单兜底。返回 (清单, 来源说明)。
+
+        小组预设**不随包发**（见 ``packaging/backend.spec``）：装好的程序里没有
+        ``capabilities/crew-catalog.json``，断网就是既读不到远程、也没有本地那份，
+        这时候明确说「联网才能建组」，别让人对着路径发愣。
+        """
         raw, error = "", ""
         try:
             raw = _read_remote(self.catalog_url, timeout=8)
         except Exception as exc:  # noqa: BLE001 - 断网 / DNS / 证书，全都退本地
-            error = f"远程清单读不到（{exc}），用本地那份"
+            error = f"远程清单读不到（{exc}）"
 
         data = None
         if raw:
             try:
                 data = json.loads(raw)
             except json.JSONDecodeError:
-                error = "远程清单不是合法 JSON，用本地那份"
+                error = "远程清单不是合法 JSON"
         origin = ""
         if isinstance(data, dict):
             origin = self.catalog_url.rsplit("/", 1)[0]
         else:
             local = _read_json(self.local_catalog)
             if local is None:
-                return [], error or f"本地清单也不在：{self.local_catalog}"
+                return [], (
+                    f"{error}；本机也没有本地清单（小组预设不随包发），"
+                    "联网后重试才能建组"
+                )
             data = local
+            error = f"{error}，用本地那份"
             origin = ""  # 本地清单的 url 按 capabilities/ 目录解析
 
         items = data.get("crews") if isinstance(data, dict) else None
@@ -395,13 +404,32 @@ class CrewStore:
 
     # ---------------------------------------------------------------- 小组
 
+    def _latest_version(self, preset_id: str) -> str:
+        """商店里这条预设的最新版本；读不到清单就返回空串（当成"不校验升级"）。"""
+        try:
+            entry = self._entry(preset_id)
+        except Exception:  # noqa: BLE001 - 断网等，不该挡住房里的旧预设
+            logger.warning("查预设最新版本失败 preset=%s", preset_id, exc_info=True)
+            return ""
+        return str((entry or {}).get("version") or "")
+
     def ensure_preset(self, preset_id: str) -> dict[str, Any]:
-        """取预设详情；没装就装一次。建组弹窗拿工位表用这个。"""
+        """取预设详情：没装就装，装过但商店有新版就先升级。
+
+        为什么升级要放在这里：``preset()`` 只读磁盘上那份副本，装了就不再问商店，
+        结果远端发了新版，本机永远用旧的（编导 2803 字那版就是这么卡住的）。
+        升级失败不拦建组——手上那份还能用，总比什么都建不出来强。
+        """
         pid = _crew_id(preset_id)
         preset = self.preset(pid)
         if preset is None:
             self.install(pid)
             preset = self.preset(pid)
+        elif _newer(self._latest_version(pid), str(preset.get("version") or "0.0.0")):
+            try:
+                preset = self.install(pid) or self.preset(pid)
+            except Exception:  # noqa: BLE001 - 见 docstring
+                logger.warning("预设升级失败，继续用本地版本 preset=%s", pid, exc_info=True)
         if preset is None:
             raise ValueError(f"商店里没有这个预设：{pid}")
         return preset
@@ -427,9 +455,8 @@ class CrewStore:
         if len(group_name) > CREW_NAME_MAX:
             raise ValueError(f"小组名最长 {CREW_NAME_MAX} 个字")
         pid = _crew_id(preset_id)
-        if self.preset(pid) is None:
-            self.install(pid)  # 顺手装：不让用户先装再建
-        preset = self.preset(pid)
+        # 顺手装/顺手升：不让用户先装再建，也不让建组建在过期预设上
+        preset = self.ensure_preset(pid)
         if preset is None:
             raise ValueError(f"预设装不上：{pid}")
 
