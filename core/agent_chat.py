@@ -857,6 +857,8 @@ class AgentChatService:
         # 连接器注入：已就绪的第三方 CLI / Key / MCP 配置（由 ConnectorStore.all_env 给）。
         # 只做注入，引擎不替它发任何请求。
         self.connector_env_provider: Callable[[], dict[str, str]] | None = None
+        # 能力注入：已装能力的 skill 目录清单，和连接器同一处交给子进程。
+        self.caps_env_provider: Callable[[], dict[str, str]] | None = None
         # 对话附件落在这里：Agent 拿绝对路径自己去读，不靠 CLI 的多模态参数。
         self.uploads_dir = self.project_root / UPLOADS_DIR
         self.sessions_path = Path(sessions_path)
@@ -1968,12 +1970,16 @@ class AgentChatService:
         # 连接器注入：第三方命令靠 PATH 找（shim 目录），Key/MCP 配置靠环境变量交给它。
         # 注入失败不该挡住这一轮对话——缺通道就让它自己回话说缺什么。
         extra: dict[str, str] = {}
-        if self.connector_env_provider is not None:
+        for provider, label in (
+            (self.connector_env_provider, "连接器"),
+            (self.caps_env_provider, "能力"),
+        ):
+            if provider is None:
+                continue
             try:
-                extra = {str(k): str(v) for k, v in (self.connector_env_provider() or {}).items()}
-            except Exception:  # noqa: BLE001 - 连接器坏了不影响对话
-                logger.warning("连接器注入失败", exc_info=True)
-                extra = {}
+                extra.update({str(k): str(v) for k, v in (provider() or {}).items()})
+            except Exception:  # noqa: BLE001 - 注入坏了不影响这一轮
+                logger.warning("%s注入失败", label, exc_info=True)
         conn_path = extra.pop("PATH", "")
         # 工具命令靠 PATH 找到：装到 PATH 最前面，子进程里直接敲 multibot。
         parts: list[str] = []

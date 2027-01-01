@@ -196,7 +196,7 @@ class CrewStore:
                     "level": str(item.get("level") or "act").strip(),
                     "defaultModel": str(item.get("defaultModel") or ""),
                     "defaultEffort": str(item.get("defaultEffort") or ""),
-                    # 这一棒本职要用的能力：建组时自动从能力商店装上并只给这只 Bot 开链接
+                    # 建组时确保这些能力装在本机（全局一份，不按工位）
                     "caps": [str(c).strip() for c in (item.get("caps") or []) if str(c).strip()],
                     # 这一棒要的外部通道：任一条就绪即可（多写几个 = 任选其一）
                     "requiresConnectors": [
@@ -491,7 +491,6 @@ class CrewStore:
                             or slot["defaultEffort"]
                             or ""
                         ),
-                        "enabled": bool(row_ov.get("enabled", True)),
                     }
                 )
                 made.append((key, str(created["id"]), title))
@@ -573,9 +572,9 @@ class CrewStore:
         return any(self._conn_usable(cid) for cid in need)
 
     def _grant_caps(self, bot_id: str, wanted: list[str]) -> tuple[list[str], list[str]]:
-        """给工位装上它本职要用的能力（从能力商店装 + 只给这只 Bot 开链接）。
+        """确保工位本职要用的能力已装在本机。
 
-        装不上不算建组失败：工位照样在，缺件记进 missingCaps，编导按 degrade 收口。
+        能力是全局一份，不按工位开链接；装不上不算建组失败，缺件记进 missingCaps。
         """
         if self.caps is None or not wanted:
             return [], []
@@ -585,10 +584,9 @@ class CrewStore:
             try:
                 if self.caps.manifest(cid) is None:
                     self.caps.install(cid)
-                self.caps.set_bot_cap(bot_id, cid, enabled=True)
                 ok.append(cid)
             except Exception as exc:  # noqa: BLE001 - 单个能力装不上不该拖垮建组
-                logger.warning("装能力失败 bot=%s cap=%s", bot_id, cid, exc_info=True)
+                logger.warning("装能力失败 cap=%s", cid, exc_info=True)
                 bad.append(f"{cid}（{exc}）")
         return ok, bad
 
@@ -748,7 +746,6 @@ class CrewStore:
                     "name": str((bot or {}).get("name") or ""),
                     "cliId": str((bot or {}).get("cliId") or ""),
                     "level": str((bot or {}).get("level") or ""),
-                    "enabled": bool((bot or {}).get("enabled", False)),
                     "missing": bot is None,
                     "caps": list(caps_ok.get(key) or meta.get("caps") or []),
                     "missingCaps": list(caps_bad.get(key) or []),

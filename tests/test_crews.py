@@ -191,13 +191,12 @@ def test_snapshot_survives_preset_change(tmp: Path) -> None:
 
 
 def test_create_grants_slot_caps(tmp: Path) -> None:
-    """建组顺手把每棒本职能力装上：装在能力商店，链接只开到这只 Bot。"""
+    """建组顺手把每棒本职能力装上：装在能力商店，全局一份不按工位授权。"""
 
     class FakeCaps:
         def __init__(self) -> None:
             self.have: set[str] = set()
             self.installs: list[str] = []
-            self.grants: list[tuple[str, str]] = []
 
         def manifest(self, cid: str):
             return {"id": cid} if cid in self.have else None
@@ -207,10 +206,6 @@ def test_create_grants_slot_caps(tmp: Path) -> None:
             self.have.add(cid)
             return {"ok": True, "id": cid}
 
-        def set_bot_cap(self, bot_id: str, cid: str, *, enabled: bool = True):
-            self.grants.append((bot_id, cid))
-            return {"ok": True, "id": cid, "enabled": enabled}
-
     data = tmp / "data"
     bots = AgentBotStore(data / "state" / "bots.json", home_base=data / "home")
     caps = FakeCaps()
@@ -218,12 +213,9 @@ def test_create_grants_slot_caps(tmp: Path) -> None:
     crew = crews.create("video6", "带能力组", {})
     members = {m["key"]: m for m in crew["members"]}
 
-    # 预设里声明的能力全装上了，且只开给对应那两只 Bot
+    # 预设里声明的能力全装上了，整组只 install 这 2 个、不按工位授权
     assert caps.installs == ["voiceclone", "framekit"], caps.installs
-    granted = dict((cid, bid) for bid, cid in caps.grants)
-    assert granted["voiceclone"] == members["voice"]["botId"]
-    assert granted["framekit"] == members["editor"]["botId"]
-    assert len(caps.grants) == 2, "其它工位不该被塞能力"
+    assert len(caps.installs) == 2, "其它工位不该被塞能力"
     assert members["voice"]["caps"] == ["voiceclone"]
     assert members["editor"]["caps"] == ["framekit"]
     assert members["director"]["caps"] == []
@@ -231,7 +223,7 @@ def test_create_grants_slot_caps(tmp: Path) -> None:
 
     # 装失败不当建组失败：缺件如实记进 missingCaps
     class BrokenCaps(FakeCaps):
-        def set_bot_cap(self, bot_id: str, cid: str, *, enabled: bool = True):
+        def install(self, cid: str):
             raise RuntimeError("网络不通")
 
     crews2 = CrewStore(

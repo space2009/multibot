@@ -61,11 +61,6 @@ from core.agent_chat import (  # noqa: E402
     attach_agent_chat_routes,
 )
 from core.agent_cli import AgentCliScanner, attach_agent_cli_routes  # noqa: E402
-from core.agent_groups import (  # noqa: E402
-    GroupChatService,
-    GroupStore,
-    attach_group_routes,
-)
 from core.agent_options import attach_agent_options_routes  # noqa: E402
 from core.assets import (  # noqa: E402
     AssetsStore,
@@ -114,9 +109,13 @@ def build_app() -> FastAPI:
     bot_store.ensure_all_homes()
 
     # 能力宿主：程序里不写任何具体能力，装什么全看 extras/ 与商店清单。
-    capabilities = CapabilityStore(DATA, home_of=bot_store.home_of, bot_of=bot_store.get)
-    for row in bot_store.list():
-        capabilities._sync_links(str(row.get("id") or ""))
+    capabilities = CapabilityStore(DATA)
+
+    # 旧版按 Bot 建的 skill 链接：启动时清一次，之后不再产生。
+    homes = [h for h in (bot_store.home_of(str(r.get("id") or "")) for r in bot_store.list()) if h]
+    gone = capabilities.prune_legacy_links(homes)
+    if gone:
+        logger.info("清掉旧版按 Bot 建的能力链接 %s 条", gone)
 
     # 连接器：把外部程序接成一条能跑的命令。包里不放凭证，凭证进 vault。
     # 清单默认走远程热更；自建镜像或本地调试时用 MULTIBOT_CONNECTOR_CATALOG 指一份。
@@ -148,17 +147,19 @@ def build_app() -> FastAPI:
         return str((bot_store.get(bot_id) or {}).get("task") or "")
 
     def _cap_context(bot_id: str) -> str:
-        """只给本 bot 已启用能力的 id / 用途。"""
+        """本机装了的能力：装一次，所有 Bot 都看得到。路径给绝对的，别让它按 cwd 猜。"""
         try:
-            enabled = [r for r in capabilities.bot_caps(bot_id) if r.get("enabled")]
+            rows = capabilities.installed()
         except Exception:  # noqa: BLE001 - 采不到就不带这段
             return ""
-        if not enabled:
+        if not rows:
             return ""
-        lines = ["已启用能力（就是你自家 skills/ 下的 skill）："]
-        for row in enabled:
-            lines.append(f"- {row['id']}：{row.get('summary') or row.get('name')}")
-        lines.append("用的时候按自家 skills/<id>/SKILL.md 自己跑；缺依赖或缺模型就直接回话引导去装。")
+        lines = ["已装能力（本机一份，所有 Bot 共用）："]
+        for row in rows:
+            f = capabilities.skill_file(row["id"])
+            lines.append(f"- {row['id']}：{row.get('summary') or row.get('name')}｜{f or '（无说明书）'}")
+        lines.append("要用先读那份 SKILL.md 再照它跑；要全文看 `multibot cap show --id <能力>`。"
+                     "缺依赖或缺通道就直接回话引导去装。")
         return "\n".join(lines)
 
     chat = AgentChatService(
@@ -169,7 +170,7 @@ def build_app() -> FastAPI:
         role_provider=_role_of,
         home_resolver=bot_store.home_of,
         level_provider=bot_store.level,
-        # 对话里的 @ 接力要用到"还有哪些 Bot 能干活"（enabled + 已绑 CLI）。
+        # 对话里的 @ 接力要用到"还有哪些 Bot 能干活"（已绑 CLI）。
         bot_provider=bot_store.list,
         # 后台 worker 收工后的回报：在下一轮对话开头注入一次（见 WorkerRuntime.notice_text）。
         notice_provider=lambda bid: holder["workers"].notice_text(bid),
@@ -217,6 +218,7 @@ def build_app() -> FastAPI:
     # 把 multibot 命令写到状态目录，对话回合的 CLI 靠 PATH 找到它拿 spawn/reply 这批工具。
     # 连接器注入同一处交给它：已连接的第三方命令/Key/MCP 配置就是这么到 worker 手上的。
     chat.connector_env_provider = connectors.all_env
+    chat.caps_env_provider = capabilities.all_env
     try:
         chat.tools_bin = workers.write_tool_shims()
         chat.worker_api = workers.api_base()
@@ -225,14 +227,6 @@ def build_app() -> FastAPI:
     except OSError:
         logger.warning("写 multibot 命令失败，本版没有派活工具", exc_info=True)
 
-    # 群聊：几个 Bot + 一段共用对话。发言顺序、上下文裁剪都在 GroupChatService 里。
-    groups = GroupChatService(
-        chat=chat,
-        store=GroupStore(state / "groups.json"),
-        bots=bot_store.list,
-        home_resolver=bot_store.home_of,
-    )
-    groups.notify = notify
     # 小组整组删：成员 Bot 一起删，它们名下的未读跟着抹（不然红点永远点不到）。
     crews.notify = notify
     # 同一件事的另一半：成员删了，它的会话历史也别留（在 sessions.json 里成残页）。
@@ -249,13 +243,13 @@ def build_app() -> FastAPI:
             - 正在跑就不叫：那一轮开头本来就会把它们注入进 prompt，插进去只会打架；
             - 叫醒用的正是那段正文，所以在这里已经被取走，``_build_prompt``
               再取是空的，同一段不会说两遍；
-            - 停用 / 没绑 CLI / BotBusy 一律跳过，不能因为叫不醒就把内容丢了再叫一遍。
+            - 没绑 CLI / BotBusy 一律跳过，不能因为叫不醒就把内容丢了再叫一遍。
             - 进展（worker 的 note）不叫醒：``pending`` 只数完工回报和待答提问，
               一条"我还在干"不值得起一轮。
             """
             for bot in bot_store.list():
                 bot_id = str(bot.get("id") or "")
-                if not bot_id or not bot.get("enabled", True):
+                if not bot_id:
                     continue
                 if not bot.get("cliId"):
                     continue
@@ -353,9 +347,8 @@ def build_app() -> FastAPI:
     )
     attach_agent_options_routes(app, bot_store=bot_store)
     attach_agent_chat_routes(app, service=chat, bot_store=bot_store)
-    attach_group_routes(app, service=groups, bot_store=bot_store)
     attach_crew_routes(app, store=crews)
-    attach_capability_routes(app, store=capabilities, bot_store=bot_store)
+    attach_capability_routes(app, store=capabilities)
     attach_connector_routes(app, store=connectors)
     attach_worker_routes(app, runtime=workers)
     app.state.workers = workers
