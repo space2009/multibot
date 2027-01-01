@@ -131,6 +131,14 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     check("失败也记（预览退回原因）",
           store.state()["items"][0]["preview"] == "CLI 退出码 1", str(store.state()))
 
+    before = store.state()["total"]
+    chat3 = svc.journal.begin(bot_id="b1~wk-abc")
+    svc._note_unread(bot_id="b1~wk-abc", chat_id=chat3, status="done", reason="")
+    after = store.state()
+    check("worker 的合成 id 不记未读（界面上没有那行，记了点不掉）",
+          after["total"] == before and all("~" not in row["id"] for row in after["items"]),
+          str(after))
+
 print()
 print("全部通过" if FAILS == 0 else f"{FAILS} 项失败")
 sys.exit(0 if FAILS == 0 else 1)

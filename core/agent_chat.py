@@ -1605,7 +1605,13 @@ class AgentChatService:
 
         在不在看由前端判（它知道窗口隐藏与焦点），这里只管记账 —— 一厢情愿地猜
         只会变成"正看着还弹通知"。``aborted`` 是主人自己掐的，不算新东西。
+
+        worker 用合成 id（``<父id>~<workerId>``）跑，那条会话在界面上没有对应行：
+        记了就是一条既点不到、也永远不会被标已读的未读，总数还被它一直顶着。
+        worker 的动静由侧栏父行下面的子行负责，这里不记账。
         """
+        if "~" in str(bot_id):
+            return
         if self.notify is None or status not in ("done", "failed", "error"):
             return
         try:
