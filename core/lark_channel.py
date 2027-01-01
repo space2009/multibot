@@ -493,10 +493,10 @@ class LarkChannel:
 
     @staticmethod
     def _usable(bots: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """能接活的：启用着、并且绑了 CLI。没绑 CLI 的列出来只会让人点了没反应。"""
+        """能接活的：绑了 CLI。没绑 CLI 的列出来只会让人点了没反应。"""
         return [
             b for b in bots
-            if b.get("id") and b.get("cliId") and b.get("enabled", True)
+            if b.get("id") and b.get("cliId")
         ]
 
     def _default_bot(self, usable: list[dict[str, Any]]) -> dict[str, Any] | None:

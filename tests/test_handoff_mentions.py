@@ -8,11 +8,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from core.handoff import find_target, mask, pick_target  # noqa: E402
 
 BOTS = [
-    {"id": "b1", "name": "架构师", "enabled": True, "cliId": "claude"},
-    {"id": "b2", "name": "质检", "enabled": True, "cliId": "codex"},
-    {"id": "b3", "name": "质检二", "enabled": True, "cliId": "codex"},
-    {"id": "b4", "name": "停用", "enabled": False, "cliId": "codex"},
-    {"id": "b5", "name": "没绑", "enabled": True, "cliId": None},
+    {"id": "b1", "name": "架构师", "cliId": "claude"},
+    {"id": "b2", "name": "质检", "cliId": "codex"},
+    {"id": "b3", "name": "质检二", "cliId": "codex"},
+    {"id": "b4", "name": "没绑二", "cliId": None},
+    {"id": "b5", "name": "没绑", "cliId": None},
+    {"id": "b6", "name": "老停用", "enabled": False, "cliId": "codex"},
 ]
 
 CASES = [
@@ -26,8 +27,9 @@ CASES = [
     ("引用行里不算", "> @质检 说的", None, None),
     ("邮箱不算", "发到 a@质检.com", None, None),
     ("不能 @ 自己", "@架构师 我自己来", "b1", None),
-    ("停用的不算", "@停用 你看下", None, None),
+    ("没绑 CLI 的不算（二）", "@没绑二 你看下", None, None),
     ("没绑 CLI 的不算", "@没绑 你看下", None, None),
+    ("存量 enabled=false 仍可 @", "@老停用 你看下", None, "b6"),
     ("没有 @", "就这样吧", None, None),
     ("@everyone 不是成员", "@everyone 集合", None, None),
 ]

@@ -58,8 +58,11 @@ with tempfile.TemporaryDirectory() as tmp:
     bound = store.upsert({"id": plain["id"], "name": "没绑 CLI", "cliId": "claude"})
     check("后绑 CLI 不补首轮", bound.get("firstRun") is False)
 
-    off = store.upsert({"name": "停用", "cliId": "claude", "enabled": False})
-    check("新建但停用 → false", off.get("firstRun") is False)
+    legacy_off = store.upsert({"name": "老字段停用", "cliId": "claude", "enabled": False})
+    check(
+        "存量 enabled=false 不再拦首轮、且不再写回该字段 → true",
+        legacy_off.get("firstRun") is True and "enabled" not in legacy_off,
+    )
 
 # 老行的 JSON 里没有这个字段：等于已经初始化过，升级不能让它自己冒出一句问候。
 with tempfile.TemporaryDirectory() as tmp:
