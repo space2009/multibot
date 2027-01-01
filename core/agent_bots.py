@@ -24,7 +24,6 @@ logger = logging.getLogger(__name__)
 
 BOTS_PATH = "/ai/bots"
 BOTS_DELETE_PATH = "/ai/bots/delete"
-BOTS_TOGGLE_PATH = "/ai/bots/toggle"
 
 # Bot id 会拼进家目录的目录名，只认这套：bot- + 3~16 位字母数字。
 # 老数据里也有 bot-0001 这种四位尾号的，别把门槛收得比存量还窄。
@@ -46,7 +45,6 @@ DEFAULT_BOTS: list[dict[str, Any]] = [
         "id": "bot-0001",
         "name": "助手",
         "task": "你是一个助手：把交给你的事做完，拿不准就问，别猜。",
-        "enabled": True,
         "level": DEFAULT_LEVEL,
         "cliId": None,
         "defaultModel": "",
@@ -202,16 +200,14 @@ class AgentBotStore:
 
         cli = payload.get("cliId", existing.get("cliId"))
         cli_id = str(cli) if isinstance(cli, str) and cli else None
-        enabled = bool(payload.get("enabled", existing.get("enabled", True)))
         # 首轮：只有「新建且当下就能跑」的 Bot 才给首轮；编辑一律沿用原值。
         # 老行没有这个字段等于没初始化过，不回填 —— 否则升级后老 Bot 会自己冒出
         # 一句问候，把主人的会话顶掉。
-        first_run = bool(existing.get("firstRun")) if existed else (bool(cli_id) and enabled)
+        first_run = bool(existing.get("firstRun")) if existed else bool(cli_id)
         row = {
             "id": bot_id,
             "name": name,
             "task": _role_text(payload.get("task"), existing.get("task")),
-            "enabled": enabled,
             "level": level,
             "cliId": cli_id,
             "firstRun": first_run,
@@ -281,16 +277,6 @@ class AgentBotStore:
         except Exception:  # noqa: BLE001 - 刷家失败不能挡住这一轮收尾
             pass
 
-    def toggle(self, bot_id: str, enabled: bool | None = None) -> dict[str, Any]:
-        data = self._load()
-        row = data["bots"].get(bot_id)
-        if row is None:
-            raise ValueError(f"没有这个 Bot：{bot_id}")
-        row["enabled"] = (not bool(row.get("enabled"))) if enabled is None else bool(enabled)
-        row["updatedAt"] = _now_iso()
-        self._save(data)
-        return self._wire(row)
-
     def remove(self, bot_id: str) -> dict[str, Any]:
         """删配置行，并把整个家一起删掉（SOUL / MEMORY / skills）。
 
@@ -357,17 +343,6 @@ def attach_bot_routes(
                 logger.warning("首轮开场没起来 bot=%s", bot.get("id"), exc_info=True)
         return {"ok": True, "bot": bot}
 
-    @app.post(BOTS_TOGGLE_PATH, name="bots.toggle")
-    def toggle_bot(payload: dict[str, Any]) -> dict[str, Any]:
-        bot_id = str(payload.get("botId") or "").strip()
-        if not bot_id:
-            return {"ok": False, "reason": "botId 必填"}
-        enabled = payload.get("enabled")
-        try:
-            return {"ok": True, "bot": store.toggle(bot_id, None if enabled is None else bool(enabled))}
-        except ValueError as exc:
-            return {"ok": False, "reason": str(exc)}
-
     @app.post(BOTS_DELETE_PATH, name="bots.delete")
     def delete_bot(payload: dict[str, Any]) -> dict[str, Any]:
         bot_id = str(payload.get("botId") or "").strip()
@@ -395,7 +370,6 @@ def attach_bot_routes(
 __all__ = [
     "BOTS_DELETE_PATH",
     "BOTS_PATH",
-    "BOTS_TOGGLE_PATH",
     "BOT_ID_RE",
     "DEFAULT_BOTS",
     "DEFAULT_LEVEL",

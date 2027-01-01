@@ -11,8 +11,8 @@ from core.agent_chat import AgentChatService  # noqa: E402
 from core.messages import MessageStore  # noqa: E402
 
 BOTS = [
-    {"id": "b1", "name": "架构师", "enabled": True, "cliId": "claude"},
-    {"id": "b2", "name": "质检", "enabled": True, "cliId": "codex"},
+    {"id": "b1", "name": "架构师", "cliId": "claude"},
+    {"id": "b2", "name": "质检", "cliId": "codex"},
 ]
 
 

@@ -6,7 +6,7 @@
     主人 → A 跑一轮 →（主人 @ 了 B，或 A 的回复里 @ 了 B）→ B 跑一轮 → 回答贴回同一个对话流
 
 解析口径：
-- 只认"能干活"的 Bot：enabled 且有 cliId；
+- 只认"能干活"的 Bot：绑了 cliId 的；
 - 名字大小写不敏感、最长优先、后面必须是非词字符（空白/标点/行尾）；
 - 代码块、行内代码、引用行里的 @ 不算（否则 Bot 举例就会误触发）。
 """
@@ -83,7 +83,7 @@ def _roster(bots: Iterable[Mapping[str, Any]], *, exclude: str = "") -> list[dic
         name = str(row.get("name") or "").strip()
         if not bot_id or not name or bot_id == exclude:
             continue
-        if not row.get("enabled", True) or not row.get("cliId"):
+        if not row.get("cliId"):
             continue
         out.append({"id": bot_id, "name": name})
     return out
