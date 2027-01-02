@@ -431,6 +431,9 @@ def _media_request(request: Request) -> bool:
     path = request.url.path
     if path.startswith("/ai/uploads/"):
         return True
+    if path == "/ai/studio/file":
+        # 创作节点的产物预览：图片/视频靠 <img>/<video> 的裸 GET 取，带不上头
+        return True
     return path.startswith("/ai/assets/") and path.endswith(("/thumb", "/raw"))
 
 

@@ -196,6 +196,23 @@
         <span id="hint" class="hint"></span>
       </form>
 
+      <!-- 创作节点条：贴在输入框正上方的一条，只有一行。平时是八格总览，
+           点某一格变成这一格的产物清单（同一行横向滚动），点「返回」回到总览。
+           剧属于编导 Bot：project.json 里写了别人的 bot_id 就不在这显示。 -->
+      <div id="nodeStrip" class="node-strip" hidden>
+        <div id="nodeStripMain" class="ns-rail"></div>
+      </div>
+
+      <!-- 点节点往上弹的产物窗：文字显示内容，图片显示缩略图，视频直接能播 -->
+      <div id="nodePop" class="node-pop" hidden>
+        <div class="np-head">
+          <b id="nodePopTitle"></b>
+          <span id="nodePopSub"></span>
+          <button id="nodePopClose" class="np-x" type="button" aria-label="关闭">×</button>
+        </div>
+        <div id="nodePopBody" class="np-body"></div>
+      </div>
+
       <!-- 输入 @ 时贴着输入框上方弹出，列出能被叫醒的 Bot -->
       <div id="atPop" class="at-pop" hidden></div>
 
@@ -253,18 +270,7 @@
       </div>
     </div>
 
-    <!-- 创作节点浮层：新形态下没有独立创作台页面，进度直接浮在编导的对话上。
-         数据来自 GET /ai/studio/scan（后端扫盘），点节点展开产物，产物只读展示。 -->
-    <div id="nodeLayer" class="node-layer" hidden>
-      <div class="node-head">
-        <div class="node-title"><b id="nodeProject">剧集</b><span id="nodeSub"></span></div>
-        <button id="nodeClose" class="node-act" type="button" aria-label="收起节点">收起</button>
-      </div>
-      <div id="nodeEpisodes" class="node-eps"></div>
-      <div id="nodeNodes" class="node-nodes"></div>
-      <div id="nodeFiles" class="node-files" hidden></div>
     </div>
-  </main>
 </div>
 
 <!-- ============ Bot 操作菜单（··· 与右键共用） ============ -->

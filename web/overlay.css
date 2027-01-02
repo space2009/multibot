@@ -1,136 +1,285 @@
-/* 创作节点浮层。新形态下没有独立创作台页面：进度贴在编导对话右下角，
-   数据全部来自 GET /ai/studio/scan（扫盘），产物文件只能定位不能预览。
-   样式只服务三件事：这一步到哪了 / 这一集几镜过了几镜 / 闸门该谁点。 */
+/* 创作节点条：贴在输入框正上方的一条，高度固定一行，横向滚动不换行。
+   总览态 = 剧名·集 + 八格进度；单格态 = 这一格的产物文件名 + 返回。
+   剧属于编导 Bot，别的 Bot 的界面不显示（后端 scan 按 project.json.bot_id 过滤）。
+   样式只服务三件事：一眼看出这集到哪了 / 点一下看这一格的产物 / 不挡对话。 */
 
-.node-layer {
+.node-strip {
   position: absolute;
-  right: 18px;
-  /* 抬到输入框（.composer absolute bottom:0 + 18px 外边距 + 约 100px 高）上面，别压住打字的地方 */
-  bottom: 132px;
-  width: min(420px, 64vw);
-  max-height: 56vh;
+  left: 22px;
+  right: 22px;
+  /* 抬到输入框正上方：18px 是 composer 的外边距，8px 是这一条和它之间的呼吸 */
+  bottom: calc(18px + var(--composer-h, 96px) + 8px);
+  height: 32px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  background: var(--glass-bg, rgba(253, 252, 250, .58));
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  border: 1px solid var(--line-2, rgba(28, 26, 22, .13));
+  border-radius: 10px;
+  padding: 0 6px 0 11px;
+  font-size: 11.5px;
+  color: var(--ink-2, #5F5C55);
+  z-index: 4;
+  overflow: hidden;
+}
+.node-strip[hidden] { display: none; }
+
+/* 八格之间那条短横：CSS 画的，不往文字里塞字符 */
+.ns-dash {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 1px;
+  background: var(--line-2, rgba(28, 26, 22, .13));
+}
+
+.ns-rail {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  height: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: nowrap;
+  scrollbar-width: thin;
+}
+.ns-rail::-webkit-scrollbar { height: 3px; }
+.ns-rail::-webkit-scrollbar-thumb { background: var(--line-2, rgba(28, 26, 22, .13)); border-radius: 3px; }
+
+.ns-proj {
+  flex: 0 0 auto;
+  color: var(--ink, #1C1B18);
+  font-weight: 600;
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ns-sep {
+  flex: 0 0 auto;
+  width: 1px;
+  height: 13px;
+  background: var(--line-2, rgba(28, 26, 22, .13));
+}
+
+/* 每一格前面一枚状态环（13px SVG，三笔画：底环 / 进度弧 / 底下的实心圆 + 白勾）。
+   未开始 = 只有浅底环；进行中 = 底环 + 按 count/total 走的深色弧；完成 = 实心深圆 + 白勾。
+   用 SVG 画而不是字符，环压在毛玻璃上也不透底；字色分三层：完成中等、未开始最淡、当前最深。 */
+.ns-chip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-3, #8C8880);
+  border-radius: 7px;
+  padding: 3px 7px;
+  font-size: 11.5px;
+  line-height: 1;
+  cursor: pointer;
+}
+.ns-mark { flex: 0 0 auto; display: block; overflow: visible; }
+.ns-mark .ring { stroke: rgba(28, 26, 22, .17); }
+.ns-mark .arc { stroke: var(--ink-3, #8C8880); transition: stroke-dashoffset .28s ease; }
+.ns-mark .disc { fill: var(--ink, #1C1B18); opacity: 0; }
+.ns-mark .tick { stroke: #fff; opacity: 0; }
+.ns-mark.filled .ring,
+.ns-mark.filled .arc { opacity: 0; }
+.ns-mark.filled .disc,
+.ns-mark.filled .tick { opacity: 1; }
+
+.ns-chip:hover { background: var(--accent-soft, rgba(107, 100, 89, .10)); color: var(--ink-2, #5F5C55); }
+.ns-chip.done { color: var(--ink-2, #5F5C55); }
+.ns-chip.cur { color: var(--ink, #1C1B18); font-weight: 600; }
+.ns-chip.on {
+  background: var(--accent-soft-2, rgba(107, 100, 89, .18));
+  color: var(--ink, #1C1B18);
+}
+/* 一点产物都没有的步骤：置灰、点不动（当前那格仍保留加粗，但不给点） */
+.ns-chip.idle,
+.ns-chip.idle:hover,
+.ns-chip.idle.cur { color: var(--ink-3, #8C8880); background: transparent; opacity: .5; cursor: default; }
+.ns-chip.idle .ns-mark .ring { stroke: rgba(28, 26, 22, .1); }
+
+/* 单格态：返回 + 这一格的名字 + 产物文件名 */
+.ns-back {
+  flex: 0 0 auto;
+  border: none;
+  background: transparent;
+  color: var(--ink-3, #8C8880);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 2px 4px;
+  line-height: 1;
+}
+.ns-back:hover { color: var(--ink, #1C1B18); }
+
+/* ---- 点节点往上弹的产物窗 ---- */
+.node-pop {
+  position: absolute;
+  left: 22px;
+  right: 22px;
+  /* 条的底 = 18+composer+8，条高 32，再留 6 的空 → 46 就是条的顶再往上 6 */
+  bottom: calc(18px + var(--composer-h, 96px) + 46px);
+  max-height: 46vh;
   display: flex;
   flex-direction: column;
   background: var(--raised, #fff);
   border: 1px solid var(--line-2, rgba(28, 26, 22, .13));
   border-radius: 12px;
-  box-shadow: 0 10px 32px rgba(28, 26, 22, .14);
-  font-size: 12px;
-  color: var(--ink, #1C1B18);
-  z-index: 30;
+  box-shadow: 0 14px 36px rgba(28, 26, 22, .16);
+  z-index: 6;
   overflow: hidden;
 }
-.node-layer[hidden] { display: none; }
+.node-pop[hidden] { display: none; }
 
-.node-head {
+.np-head {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 8px;
-  padding: 9px 11px;
+  padding: 9px 12px;
   border-bottom: 1px solid var(--line, rgba(28, 26, 22, .075));
   flex: 0 0 auto;
-  cursor: pointer;
 }
-.node-layer.folded .node-head { border-bottom: none; }
-.node-layer.folded .node-eps,
-.node-layer.folded .node-nodes,
-.node-layer.folded .node-files { display: none; }
-
-.node-title { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-.node-title b {
-  font-size: 12.5px; font-weight: 600;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.node-title span { font-size: 11px; color: var(--ink-3, #8C8880); }
-
-.node-act {
+.np-head b { font-size: 12.5px; }
+.np-head span { font-size: 11px; color: var(--ink-3, #8C8880); }
+.np-x {
   margin-left: auto;
-  border: 1px solid var(--line-2, rgba(28, 26, 22, .13));
+  border: none;
   background: transparent;
-  color: var(--ink-2, #5F5C55);
-  border-radius: 7px;
-  padding: 3px 9px;
-  font-size: 11px;
+  color: var(--ink-3, #8C8880);
+  font-size: 16px;
+  line-height: 1;
   cursor: pointer;
-  flex: 0 0 auto;
+  padding: 0 2px;
 }
-.node-act:hover { background: var(--accent-soft, rgba(107, 100, 89, .10)); }
+.np-x:hover { color: var(--ink, #1C1B18); }
 
-.node-eps {
-  display: flex; gap: 6px; flex-wrap: wrap;
-  padding: 8px 11px 0;
-  flex: 0 0 auto;
-}
-.node-ep {
-  border: 1px solid var(--line-2, rgba(28, 26, 22, .13));
-  background: transparent;
-  color: var(--ink-2, #5F5C55);
-  border-radius: 999px;
-  padding: 2px 10px;
-  font-size: 11px;
-  cursor: pointer;
-}
-.node-ep.on { background: var(--accent-soft-2, rgba(107, 100, 89, .18)); color: var(--ink, #1C1B18); }
-
-.node-nodes {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 6px;
-  padding: 9px 11px;
-  overflow: auto;
-  flex: 0 1 auto;
-}
-.node-chip {
-  border: 1px solid var(--line, rgba(28, 26, 22, .075));
-  background: var(--surface, #FBFAF8);
-  border-radius: 8px;
-  padding: 6px 7px;
-  text-align: left;
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-.node-chip:hover { border-color: var(--line-2, rgba(28, 26, 22, .13)); }
-.node-chip.on { border-color: var(--accent, #6B6459); }
-.node-chip .nm { font-size: 11px; color: var(--ink-2, #5F5C55); }
-.node-chip .ct { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.node-chip.done .ct { color: var(--ok, #4F7A5E); }
-.node-chip.todo .ct { color: var(--ink-3, #8C8880); }
-
-.node-files {
-  border-top: 1px solid var(--line, rgba(28, 26, 22, .075));
-  padding: 8px 11px 10px;
+.np-body {
+  padding: 10px 12px 12px;
   overflow: auto;
   flex: 1 1 auto;
   min-height: 0;
 }
-.node-files h5 {
-  margin: 0 0 6px;
-  font-size: 11px;
-  font-weight: 600;
+.np-grid {
+  display: grid;
+  /* 单格给固定上限：列宽不再跟着弹窗无限拉宽，缩略图和视频就都是这个尺寸 */
+  grid-template-columns: repeat(auto-fill, minmax(118px, 168px));
+  gap: 8px;
+}
+/* 成片只有一条，单开一列大一点，也别铺满整个弹窗 */
+.np-grid.solo { grid-template-columns: minmax(0, 300px); }
+.np-grid.solo .np-item video { aspect-ratio: 9 / 16; }
+.np-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.np-item img,
+.np-item video {
+  width: 100%;
+  border-radius: 8px;
+  background: var(--bg, #E9E7E1);
+  display: block;
+}
+.np-item img { aspect-ratio: 3 / 4; object-fit: cover; cursor: zoom-in; }
+.np-item video { aspect-ratio: 3 / 4; object-fit: contain; background: #000; max-height: 44vh; }
+.np-name {
+  font-size: 10.5px;
+  color: var(--ink-3, #8C8880);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.np-name:hover { color: var(--ink, #1C1B18); text-decoration: underline; }
+.np-text {
+  margin: 0;
+  font: 11.5px/1.6 ui-monospace, "Cascadia Mono", Consolas, monospace;
   color: var(--ink-2, #5F5C55);
-  display: flex; align-items: center; gap: 6px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 34vh;
+  overflow: auto;
 }
-.node-file {
-  display: flex; align-items: center; gap: 8px;
-  padding: 3px 0;
-  color: var(--ink-2, #5F5C55);
-}
-.node-file span {
-  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.node-file button {
-  margin-left: auto;
-  border: none; background: transparent; color: var(--ink-3, #8C8880);
-  font-size: 11px; cursor: pointer; padding: 0 2px;
-  flex: 0 0 auto;
-}
-.node-file button:hover { color: var(--ink, #1C1B18); text-decoration: underline; }
-.node-empty { color: var(--ink-3, #8C8880); padding: 2px 0; }
+.np-note { color: var(--ink-3, #8C8880); font-size: 11.5px; }
 
-/* ---- 对话里的确认卡片（编导弹的闸门） ---- */
+/* 分镜：一行一镜。镜号 | 场·时长·景别·角色 | 台词（长了省略，悬停看全） */
+.np-shots { display: flex; flex-direction: column; }
+.np-shot {
+  display: grid;
+  grid-template-columns: 40px 168px minmax(0, 1fr);
+  gap: 10px;
+  align-items: baseline;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--line, rgba(28, 26, 22, .075));
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.np-shot:last-child { border-bottom: none; }
+.np-sid { color: var(--ink, #1C1B18); font-weight: 600; font-variant-numeric: tabular-nums; }
+.np-smeta { color: var(--ink-3, #8C8880); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.np-sline { color: var(--ink-2, #5F5C55); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.np-sline.mute { color: var(--ink-3, #8C8880); }
+
+/* 定妆：一张定妆图一个角色 */
+.np-cast {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+  gap: 10px;
+}
+.np-role { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.np-role img,
+.np-role-ph {
+  width: 100%;
+  aspect-ratio: 3 / 4;
+  border-radius: 8px;
+  background: var(--bg, #E9E7E1);
+  display: block;
+  object-fit: cover;
+}
+.np-role img { cursor: zoom-in; }
+.np-role-ph { display: grid; place-items: center; font-size: 11px; color: var(--ink-3, #8C8880); }
+.np-role-name { font-size: 11.5px; color: var(--ink, #1C1B18); font-weight: 600; }
+.np-role-look {
+  font-size: 10.5px;
+  color: var(--ink-3, #8C8880);
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* 点缩略图就地看大图：挂到 body 上、盖住整页，点一下关掉 */
+.np-light {
+  position: fixed;
+  inset: 0;
+  background: rgba(20, 19, 17, .86);
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  cursor: zoom-out;
+  z-index: 9999;
+}
+.np-light img {
+  /* 大图不是铺满屏幕：常规看图器的做法是单边不超过视口的 ~84%，再压一个像素上限，
+     免得分辨率高的屏上图片被拉到比实物还大。竖图（1080×1920）在 1440×900 窗口里约 425×756。 */
+  width: auto;
+  height: auto;
+  max-width: min(84vw, 720px);
+  max-height: min(84vh, 1160px);
+  border-radius: 8px;
+  object-fit: contain;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, .35);
+}
+
+/* ---- 对话里的确认卡片（编导弹的闸门）。卡片是消息，不是浮层 ---- */
 .gate-card {
   margin: 8px 0 2px;
   border: 1px solid var(--line-2, rgba(28, 26, 22, .13));

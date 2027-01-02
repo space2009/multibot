@@ -44,6 +44,14 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
+
+# 路由签名里要认 Request（FastAPI 靠类型注解判断"这是原始请求"），而
+# ``from __future__ import annotations`` 会把注解留成字符串、在模块全局里找这个名字，
+# 所以不能只在函数内部 import，必须放在模块级。
+try:  # 只跑业务层时没有 fastapi 也不该炸
+    from fastapi import Request
+except ImportError:  # pragma: no cover
+    Request = Any  # type: ignore[assignment,misc]
 from typing import Any, Iterable, Mapping
 
 logger = logging.getLogger(__name__)
@@ -935,19 +943,59 @@ class StudioStore:
         has_script = (ep / "script.json").is_file()
         has_cast = (proj / "cast.json").is_file()
         has_manifest = (ep / "manifest.json").is_file()
+        # 成片就是 ep 根那份 video.mp4（剪辑 worker 的产物，见 SKILL 第五节的阶段表）
+        video = [p.name for p in sorted(ep.glob("*.mp4")) if p.is_file()]
+        def _rel(p: str) -> str:
+            """产物路径统一成相对库根，前端拼 URL 用；出不了库就原样回去。"""
+            if not p:
+                return ""
+            try:
+                return str(Path(p).resolve().relative_to(Path(self.library).resolve()))
+            except Exception:
+                return str(p)
+
+        # 分镜和定妆在弹窗里要给「镜头」「角色」本身，不是一份 JSON 原文
+        shots_brief: list[dict[str, Any]] = []
+        if isinstance(shots, list):
+            for s in shots:
+                if not isinstance(s, dict):
+                    continue
+                vis = s.get("visual") if isinstance(s.get("visual"), dict) else {}
+                shots_brief.append({
+                    "id": str(s.get("id") or ""),
+                    "scene": str(s.get("scene_id") or ""),
+                    "dur": s.get("dur_s") or 0,
+                    "chars": [str(c) for c in (s.get("chars") or []) if str(c).strip()],
+                    "size": str(vis.get("size") or ""),
+                    "camera": str(vis.get("camera") or ""),
+                    "line": str(s.get("line") or ""),
+                })
+        chars_brief: list[dict[str, Any]] = []
+        if isinstance(chars, list):
+            for c in chars:
+                if not isinstance(c, dict):
+                    continue
+                chars_brief.append({
+                    "id": str(c.get("id") or c.get("name") or ""),
+                    "name": str(c.get("name") or c.get("id") or ""),
+                    "look": str(c.get("look") or ""),
+                    "image": _rel(str(c.get("image") or "")),
+                    "locked": bool(c.get("locked")),
+                })
+
         nodes = [
             {"key": "story", "name": "剧本", "count": 1 if has_story else 0, "total": 1,
              "files": ["story.md"] if has_story else []},
             {"key": "script", "name": "分镜", "count": total, "total": total,
-             "files": ["script.json"] if has_script else []},
+             "files": ["script.json"] if has_script else [], "shots": shots_brief},
             {"key": "casting", "name": "定妆", "count": cast_total, "total": cast_total,
-             "files": ["cast.json"] if has_cast else []},
+             "files": ["cast.json"] if has_cast else [], "chars": chars_brief},
             {"key": "firstframe", "name": "首帧", "count": len(ff), "total": total, "files": ff[:12]},
             {"key": "visual", "name": "画面", "count": len(media), "total": total, "files": media[:12]},
             {"key": "subtitle", "name": "字幕", "count": len(subs), "total": total, "files": subs[:12]},
             {"key": "editor", "name": "合成", "count": 1 if has_manifest else 0, "total": 1,
              "files": ["manifest.json"] if has_manifest else []},
-            {"key": "qc", "name": "质检", "count": 1 if state.get("qc") else 0, "total": 1, "files": []},
+            {"key": "final", "name": "成片", "count": 1 if video else 0, "total": 1, "files": video[:4]},
         ]
         return {
             "name": ep.name,
@@ -958,6 +1006,39 @@ class StudioStore:
             "shots": total,
             "updatedAt": str(state.get("updated_at") or ""),
         }
+
+    # ---- 产物文件：文字回内容，图片/视频回原始字节（视频要能拖，所以带 Range） ----
+
+    IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+    VIDEO_EXT = (".mp4", ".mov", ".webm", ".m4v")
+
+    def resolve_file(self, rel: str) -> Path:
+        """把产物路径认下来：相对库根或绝对路径都行，但不许出库（防越界读盘）。"""
+        text = str(rel or "").strip()
+        if not text:
+            raise StudioError("要带文件路径")
+        raw = Path(text)
+        path = (raw if raw.is_absolute() else self.library / text).resolve()
+        root = self.library.resolve()
+        if path != root and root not in path.parents:
+            raise StudioError("这个路径不在资产库里")
+        if not path.is_file():
+            raise StudioError(f"文件不在了：{path.name}")
+        return path
+
+    def file_kind(self, path: Path) -> str:
+        ext = path.suffix.lower()
+        if ext in self.IMAGE_EXT:
+            return "image"
+        if ext in self.VIDEO_EXT:
+            return "video"
+        return "text"
+
+    def read_text_file(self, path: Path, limit: int = 20000) -> str:
+        try:
+            return path.read_text(encoding="utf-8", errors="replace")[:limit]
+        except OSError as exc:
+            raise StudioError(f"读不了：{exc}") from exc
 
     def apply_card(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """卡片点完做两件事：把闸门状态写进 ``state.json``，再给编导回一句话。
@@ -1498,6 +1579,54 @@ def attach_studio_routes(app: Any, *, studio: StudioStore) -> None:
             return studio.scan(botId)
         except (StudioError, ValueError, OSError) as exc:
             return _fail(exc)
+
+    @app.get("/ai/studio/file", name="studio.file")
+    def studio_file(request: Request, rel: str = "") -> Any:
+        """看产物：文字回 JSON 内容，图片/视频回原始字节。
+
+        图片走 ``<img src>``、视频走 ``<video src>``，都带不上 Authorization 头，
+        所以这条允许把票挂在 ``?t=``（auth 那边已把它记进只读白名单）。
+        """
+        from fastapi.responses import FileResponse, StreamingResponse
+
+        from .assets import media_type_of, parse_range
+
+        try:
+            path = studio.resolve_file(rel)
+        except (StudioError, ValueError, OSError) as exc:
+            return _fail(exc)
+
+        kind = studio.file_kind(path)
+        size = path.stat().st_size
+        if kind == "text":
+            try:
+                text = studio.read_text_file(path)
+            except StudioError as exc:
+                return _fail(exc)
+            return {"ok": True, "kind": "text", "name": path.name, "size": size, "text": text}
+
+        mtype = media_type_of(path)
+        headers: dict[str, str] = {"Accept-Ranges": "bytes"}
+        span = parse_range(request.headers.get("range") or "", size)
+        if span is None:
+            return FileResponse(str(path), media_type=mtype, headers=headers)
+        start, end = span
+        length = end - start + 1
+
+        def body():
+            with path.open("rb") as fh:
+                fh.seek(start)
+                left = length
+                while left > 0:
+                    chunk = fh.read(min(512 * 1024, left))
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+                    yield chunk
+
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        headers["Content-Length"] = str(length)
+        return StreamingResponse(body(), status_code=206, media_type=mtype, headers=headers)
 
     @app.post("/ai/studio/card", name="studio.card")
     def studio_card(payload: dict[str, Any]) -> Any:
