@@ -22,7 +22,7 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
 
-  const STAGE_KEYS = ["script", "casting", "firstframe", "visual", "subtitle", "editor", "qc"];
+  const STAGE_KEYS = ["story", "script", "casting", "firstframe", "visual", "subtitle", "editor", "qc"];
 
   const state = {
     projects: [],
@@ -30,6 +30,8 @@
     episodeId: "",
     board: null,
     shotId: "",
+    story: null,          // 这一集的剧本（story.md）与其解析结果
+    storyEditing: false,  // 剧本页是否在「改字」模式
     expanded: new Set(),
     timer: 0,
     busy: false,
@@ -241,13 +243,173 @@
     const ep = (state.project && (state.project.episodes || []).find((e) => e.id === state.episodeId)) || null;
     const cur = stageIndex((state.board && state.board.episode && state.board.episode.status) || (ep && ep.status) || "");
     const labels = {
-      script: "立项·分镜", casting: "定妆", firstframe: "首帧", visual: "画面出镜",
+      story: "剧本", script: "立项·分镜", casting: "定妆", firstframe: "首帧", visual: "画面出镜",
       subtitle: "字幕", editor: "剪辑", qc: "质检·审片",
     };
     box.innerHTML = STAGE_KEYS.map((key, idx) => {
       const cls = idx < cur ? "done" : idx === cur ? "now" : "";
       return '<span class="studio-step ' + cls + '"><i></i>' + labels[key] + "</span>";
     }).join("");
+  }
+
+  // ---------------------------------------------------------------- 剧本
+
+  async function loadStory(opts) {
+    if (!state.episodeId) {
+      state.story = null;
+      paintStory();
+      return;
+    }
+    try {
+      const data = await req(API + "/episodes/" + encodeURIComponent(state.episodeId) + "/story");
+      state.story = data;
+      paintStory();
+    } catch (err) {
+      if (!opts || !opts.silent) hint("读剧本失败：" + err.message, true);
+    }
+  }
+
+  // 按「S1 场景（约 12 秒）」把正文切成一堆场卡片
+  function storyCards(text) {
+    const out = [];
+    let block = null;
+    for (const raw of String(text || "").split("\n")) {
+      const s = raw.trim();
+      const m = s.match(/^\*{0,2}\s*S(\d+)\s*(.*?)（\s*约\s*(\d+)\s*秒\s*）/);
+      if (m) {
+        if (block) out.push(block);
+        block = { no: m[1], title: m[2].replace(/\*+/g, "").trim(), sec: m[3], rows: [] };
+        continue;
+      }
+      if (block) block.rows.push(raw);
+    }
+    if (block) out.push(block);
+    return out;
+  }
+
+  function storyLine(row) {
+    const t = String(row || "").trim();
+    const isAct = t.startsWith("（") || t.startsWith("(");
+    const html = esc(t).replace(/【产品】/g, '<mark class="studio-mark">产品</mark>');
+    return '<p class="' + (isAct ? "studio-scene-act" : "studio-scene-line") + '">' + html + "</p>";
+  }
+
+  function paintStory() {
+    const box = $s("#studioStory");
+    if (!box) return;
+    const st = state.story;
+    if (!st || !state.episodeId) {
+      box.hidden = true;
+      box.innerHTML = "";
+      return;
+    }
+    box.hidden = false;
+    const meta = st.meta || {};
+    const scenes = meta.scenes || [];
+    const marks = meta.productMarks || [];
+    const problems = (st.check && st.check.problems) || [];
+    const head =
+      '<div class="studio-story-head">' +
+        "<b>剧本</b>" +
+        "<span>" + scenes.length + " 场 · " + (meta.totalSec || 0) + " / " + (st.targetDurationS || 0) + " 秒 · " +
+          (meta.lineCount || 0) + " 句台词</span>" +
+        (marks.length
+          ? '<span class="studio-story-marks">产品露出 ' + marks.length + " 次：" +
+            marks.map((x) => "S" + esc(x.scene)).join(" / ") + "</span>"
+          : '<span class="studio-story-marks none">还没有产品露出</span>') +
+        (st.locked ? '<span class="studio-story-lock on">已锁</span>' : '<span class="studio-story-lock">未锁</span>') +
+        '<button class="studio-act" type="button" data-story-edit>' +
+          (state.storyEditing ? "取消改字" : "改字") + "</button>" +
+      "</div>";
+
+    let body;
+    if (state.storyEditing) {
+      body =
+        '<textarea id="studioStoryEdit" class="studio-story-edit" spellcheck="false">' +
+          esc(st.text || "") + "</textarea>" +
+        '<div class="studio-story-foot">' +
+          '<button class="studio-act on" type="button" data-story-save>保存</button>' +
+          '<span class="studio-story-note">改了剧本 G0 会自动作废，得重新锁一遍。</span>' +
+        "</div>";
+    } else if (!scenes.length) {
+      body =
+        '<div class="studio-empty">这一集还没有剧本。点上方「写剧本」让编导按剧情概要写一份，' +
+        '或者点「改字」自己写。</div>';
+    } else {
+      body =
+        '<div class="studio-story-body">' +
+          storyCards(st.text).map((c) =>
+            '<article class="studio-scene">' +
+              "<header><b>S" + esc(c.no) + "</b><span>" + esc(c.title) + "</span>" +
+                "<em>约 " + esc(c.sec) + " 秒</em>" +
+                '<button class="studio-act" type="button" data-scene-rework="S' + esc(c.no) + '">重写这场</button>' +
+              "</header>" +
+              c.rows.filter((r) => String(r).trim()).map(storyLine).join("") +
+            "</article>").join("") +
+        "</div>";
+    }
+
+    const foot = problems.length
+      ? '<ul class="studio-story-todo">' + problems.map((p) => "<li>" + esc(p) + "</li>").join("") + "</ul>"
+      : '<div class="studio-story-ok">三条硬条件都过了，可以点「锁剧本」。</div>';
+    box.innerHTML = head + body + foot;
+  }
+
+  async function storySave() {
+    const ta = $s("#studioStoryEdit");
+    if (!ta || !state.episodeId) return;
+    try {
+      const res = await req(API + "/episodes/" + encodeURIComponent(state.episodeId) + "/story", {
+        method: "PUT",
+        body: JSON.stringify({ text: ta.value }),
+      });
+      state.story = res;
+      state.storyEditing = false;
+      paintStory();
+      say("剧本已保存");
+      refreshBoard({ silent: true });
+    } catch (err) {
+      hint("存剧本失败：" + err.message, true);
+    }
+  }
+
+  async function storyDispatch(scene, note) {
+    if (!state.episodeId) return;
+    try {
+      const res = await post(API + "/episodes/" + encodeURIComponent(state.episodeId) + "/story", {
+        scene: scene || "",
+        note: note || "",
+      });
+      say(scene ? "已让编导只重写 " + scene + " 这一场" : "已派编导写剧本");
+      if (!res.started) hint("编导正在跑上一轮，这轮没派出去", true);
+      refreshBoard({ silent: true });
+    } catch (err) {
+      hint("派不出去：" + err.message, true);
+    }
+  }
+
+  function sceneReworkDialog(scene) {
+    const meta = (state.story && state.story.meta) || {};
+    const scenes = meta.scenes || [];
+    if (!scenes.length) {
+      hint("这一集还没有场次，先让编导写剧本。", true);
+      return;
+    }
+    const options = scenes.map((s) => ({
+      value: "S" + s.no,
+      label: "S" + s.no + " " + (s.title || "") + "（约 " + s.sec + " 秒）",
+    }));
+    dialog("重写某一场", [
+      {
+        name: "scene", label: "重写哪一场", type: "select",
+        value: scene || options[0].value, options,
+      },
+      {
+        name: "note", label: "想让它怎么改（可不填）", type: "textarea",
+        placeholder: "例如：这场太软，冲突再狠一点；或者产品出现得太晚",
+        note: "只重写选中的这一场，其他场一字不动；编导出 2–3 版，你挑一版替换。",
+      },
+    ], (form) => storyDispatch(form.scene, form.note));
   }
 
   // ---------------------------------------------------------------- 集与板
@@ -265,6 +427,7 @@
       paintShots();
       paintPreview();
       paintCrew();
+      loadStory({ silent: true });
       if (!opts || !opts.silent) hint("");
       paintSidebar();
     } catch (err) {
@@ -486,13 +649,15 @@
     const p = state.project && state.project.project;
     if (!p) return;
     const gateText =
-      key === "G1"
+      key === "G0"
+        ? "锁剧本：之后编导才按这份剧本拆分镜。剧本要改，回来点「改字」再重锁一遍。"
+        : key === "G1"
         ? "锁稿后分镜与台词不再改（要改就回编导重出作业单）。"
         : key === "G2"
           ? "定妆定稿：把 cast.json 里的定妆图与音色按当前文件指纹锁死。换脸换声要重新过这一关。"
           : "过审入库：把这一集写进资产账并置 approved。";
     const ok = await askConfirm({
-      title: key === "G1" ? "确认锁稿" : key === "G2" ? "确认定妆定稿" : "确认过审入库",
+      title: key === "G0" ? "确认锁剧本" : key === "G1" ? "确认锁稿" : key === "G2" ? "确认定妆定稿" : "确认过审入库",
       text: gateText,
       okLabel: "确认通过",
       danger: false,
@@ -596,6 +761,11 @@
       { name: "name", label: "剧名", placeholder: "例如：深夜茶馆" },
       { name: "brand", label: "品牌", placeholder: "选库里已有的品牌名，没有就新建" },
       { name: "product", label: "产品", placeholder: "产品名" },
+      {
+        name: "synopsis", label: "剧情概要（怎么讲这个故事）", type: "textarea",
+        placeholder: "一句话到一段话都行。例如：白月光装委屈泼我一身，我用这支祛斑霜当场拆穿她。",
+        note: "只填这一栏就够开工：其余都有默认值（9:16、单集、60 秒、写实）。钩子不用你写，编导会交 3 句让你挑。剧集必须挂在一个有编导的小组上：派单、返工、首帧放行都发给那个编导。",
+      },
       { name: "aspect", label: "画幅", type: "select", value: "9:16", options: [
         { value: "9:16", label: "9:16 竖屏" }, { value: "16:9", label: "16:9 横屏" }, { value: "1:1", label: "1:1 方图" },
       ] },
@@ -604,10 +774,6 @@
       {
         name: "crewId", label: "承接小组（必选）", type: "select", value: crews[0].value,
         options: crews,
-      },
-      {
-        name: "hook", label: "钩子（黄金 3 秒）", type: "textarea", placeholder: "开场怎么抓人，一句话",
-        note: "剧集必须挂在一个有编导的小组上：派单、返工、首帧放行都发给那个编导。画幅一旦出首帧就不能改；阈值与常量块在配方文件里，不在这里改。",
       },
     ], async (form) => {
       if (!form.crewId) {
@@ -824,11 +990,30 @@
     }
 
     // 阶段按钮：只有当前集在，才按"下一步/重派"两个含义工作
-    const stageMap = { script: "#studioStageScript", casting: "#studioStageCasting" };
+    const stageMap = { story: "#studioStageStory", script: "#studioStageScript", casting: "#studioStageCasting" };
     for (const [stage, sel] of Object.entries(stageMap)) {
       const el = $s(sel);
       if (el) el.addEventListener("click", () => dispatchStage(stage));
     }
+    // 剧本页：改字 / 保存 / 单场重写（委托，重绘也不用重绑）
+    const storyBox = $s("#studioStory");
+    if (storyBox) {
+      storyBox.addEventListener("click", (e) => {
+        if (e.target.closest("[data-story-edit]")) {
+          state.storyEditing = !state.storyEditing;
+          paintStory();
+          return;
+        }
+        if (e.target.closest("[data-story-save]")) {
+          storySave();
+          return;
+        }
+        const one = e.target.closest("[data-scene-rework]");
+        if (one) sceneReworkDialog(one.getAttribute("data-scene-rework"));
+      });
+    }
+    const g0 = $s("#studioG0");
+    if (g0) g0.addEventListener("click", () => gate("G0"));
     // 单集操作条（首帧放行 / 画面 / 字幕 / 剪辑 / 质检 / 新一集）
     for (const stage of ["firstframe", "visual", "subtitle", "editor", "qc"]) {
       const el = $s("[data-studio-dispatch=\"" + stage + "\"]");

@@ -277,6 +277,8 @@
         <div id="studioTitle" class="studio-title"><b>剧集</b><span>左侧选一部剧或新建一部</span></div>
         <div id="studioPip" class="studio-pip"></div>
         <div class="studio-actions">
+          <button id="studioStageStory" class="studio-act" type="button" title="让编导写剧本 story.md（从剧情概要起步）">写剧本</button>
+          <button id="studioG0" class="studio-act" type="button" title="人锁剧本：有台词、时长够 90%、钩子在 3 秒内">锁剧本</button>
           <button id="studioStageScript" class="studio-act" type="button" title="让编导出作业单">分镜</button>
           <button id="studioStageCasting" class="studio-act" type="button" title="让角色工位出定妆与音色">定妆</button>
           <button id="studioG1" class="studio-act" type="button" title="人锁稿：分镜与台词定死">锁定作业单</button>
@@ -298,6 +300,7 @@
       </div>
       <div id="studioProgress" class="studio-progress"></div>
       <div id="studioHint" class="studio-hint"></div>
+      <section id="studioStory" class="studio-story" hidden></section>
       <div class="studio-main">
         <section class="studio-shots" id="studioShots"></section>
         <section class="studio-preview" id="studioPreview"></section>

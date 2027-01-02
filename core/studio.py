@@ -54,6 +54,7 @@ STUDIO_PROJECT_CREW = "/ai/studio/projects/{project_id}/crew"
 STUDIO_EPISODES = "/ai/studio/projects/{project_id}/episodes"
 STUDIO_EPISODE = "/ai/studio/episodes/{episode_id}"
 STUDIO_DISPATCH = "/ai/studio/episodes/{episode_id}/dispatch"
+STUDIO_STORY = "/ai/studio/episodes/{episode_id}/story"
 STUDIO_BOARD = "/ai/studio/episodes/{episode_id}/board"
 STUDIO_REWORK = "/ai/studio/shots/{shot_id}/rework"
 STUDIO_ATTEMPTS = "/ai/studio/shots/{shot_id}/attempts"
@@ -67,6 +68,7 @@ DEFAULT_RECIPE = "drama-realistic"
 
 # 阶段顺序就是流程顺序：前一个没过闸门，后一个不许开工。
 STAGES: tuple[tuple[str, str], ...] = (
+    ("story", "剧本"),
     ("script", "立项·分镜"),
     ("casting", "定妆"),
     ("firstframe", "首帧"),
@@ -80,6 +82,12 @@ STAGE_LABELS = dict(STAGES)
 
 # 每个阶段派给编导的那句话。落点绝对路径由 ``_dispatch_body`` 补在正文第一行。
 STAGE_BRIEF: dict[str, str] = {
+    "story": (
+        "本阶段只写剧本 story.md：分场、谁说什么、动作与画面（只写看到什么，不写特写/推镜/俯拍/转场），"
+        "无台词处明写「（无台词）」，每场标题行带「约 N 秒」，产品出现处标【产品】。"
+        "同时交 3 句钩子，三种不同角度（对手的恶意 / 结果前置 / 身份反差），不要同一句换说法。"
+        "写完停下，等主人改台词并点「锁剧本」。"
+    ),
     "script": (
         "本阶段只写作业单：出 script.json，visual 只填八个格"
         "（size / camera / blocking / beats / emotion / env / type / refs），"
@@ -104,6 +112,19 @@ STAGE_BRIEF: dict[str, str] = {
 }
 
 _SHOT_RE = re.compile(r"(\d+)")
+
+# 剧本（story.md）的落点名与解析口径。剧本是项目第一件产物，独立过 G0，
+# 与分镜作业单 script.json 不是同一个东西——不共名，免得混。
+STORY_NAME = "story.md"
+# 开场 3 秒内要出钩子：中文口播约 4–5 字/秒，3 秒给到 15 字（偏宽，宁宽不误杀）。
+HOOK_MAX_CHARS = 15
+_SCENE_RE = re.compile(r"^\s*\*{0,2}\s*S(\d+)\s*(.*?)（\s*约\s*(\d+)\s*秒\s*）")
+_LINE_RE = re.compile(r"^\s*([^\s（(：:]{1,16})\s*(?:[（(][^）)]*[）)])?\s*[：:]\s*(.+?)\s*$")
+
+
+def _squash(text: str) -> str:
+    """去掉空白、标点与括号，只留字：逐字核对时不该被标点差异绊住。"""
+    return re.sub(r"[\s，。！？、；：,.!?;:\"“”'‘’…—\-（）()【】\[\]]", "", str(text or ""))
 
 
 def _now() -> str:
@@ -286,6 +307,7 @@ class StudioStore:
             raise StudioError(f"这个剧已经存在：{root}")
         project_id = f"prj-{uuid.uuid4().hex[:8]}"
         now = _now()
+        synopsis = str(payload.get("synopsis") or "").strip()
         project = {
             "id": project_id,
             "name": name,
@@ -293,6 +315,7 @@ class StudioStore:
             "brandId": brand_id,
             "product": product_name,
             "productId": product_id,
+            "synopsis": synopsis,
             "crewId": crew_id,
             "directorBotId": director_bot,
             "genre": str(payload.get("genre") or "剧情"),
@@ -304,7 +327,7 @@ class StudioStore:
             "status": "draft",
             "rootDir": str(root),
             "episodes": [],
-            "gates": {"G1": {}, "G2": {}, "G3": {}},
+            "gates": {"G0": {}, "G1": {}, "G2": {}, "G3": {}},
             "hooks": str(payload.get("hook") or ""),
             "sellingPoints": str(payload.get("sellingPoints") or ""),
             "createdAt": now,
@@ -319,12 +342,12 @@ class StudioStore:
         with self._conn() as conn:
             conn.execute(
                 "insert into drama_project (project_id, name, brand_id, brand_name, product_id,"
-                " product_name, crew_id, director_bot_id, genre, aspect, fps, style, recipe_id,"
-                " recipe_version, status, root_dir, created_at, updated_at)"
-                " values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " product_name, crew_id, director_bot_id, synopsis, genre, aspect, fps, style,"
+                " recipe_id, recipe_version, status, root_dir, created_at, updated_at)"
+                " values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     project_id, name, brand_id, brand_name, product_id, product_name, crew_id,
-                    director_bot, project["genre"], project["aspect"], project["fps"],
+                    director_bot, synopsis, project["genre"], project["aspect"], project["fps"],
                     project["style"], recipe_id, project["recipeVersion"], "draft", str(root),
                     now, now,
                 ),
@@ -615,6 +638,156 @@ class StudioStore:
         data["stageLog"] = stages
         _write_json(Path(str(project_row["root_dir"])) / "project.json", data)
 
+    # ------------------------------------------------------------ 剧本
+
+    def _ep_dir_of(self, episode_id: str) -> tuple[Path, dict[str, Any]]:
+        row = self._episode_row(episode_id)
+        return Path(str(row["script_path"])).parent, row
+
+    def story_path(self, episode_id: str) -> Path:
+        ep_dir, _row = self._ep_dir_of(episode_id)
+        return ep_dir / STORY_NAME
+
+    def _parse_story(self, text: str) -> dict[str, Any]:
+        """把 story.md 解析成「几场、几秒、几句台词、第一句是什么」。"""
+        scenes: list[dict[str, Any]] = []
+        lines: list[dict[str, Any]] = []
+        marks: list[dict[str, Any]] = []   # 产品露出点：只用于显示，不参与 G0
+        cur: dict[str, Any] | None = None
+        for raw in str(text or "").splitlines():
+            s = raw.strip()
+            if not s:
+                continue
+            hit = _SCENE_RE.match(s)
+            if hit:
+                cur = {
+                    "no": int(hit.group(1)),
+                    "title": re.sub(r"\*+", "", hit.group(2)).strip(" ·　"),
+                    "sec": int(hit.group(3)),
+                    "lines": 0,
+                }
+                scenes.append(cur)
+                continue
+            if "【产品】" in s and cur is not None:
+                marks.append({"scene": cur["no"], "title": cur["title"]})
+            if s.startswith("（") or s.startswith("("):
+                continue  # 动作行 / 无台词提示
+            m = _LINE_RE.match(s)
+            if not m or cur is None:
+                continue
+            body = m.group(2).strip()
+            if not body or set(body) <= set("…."):
+                continue
+            lines.append({"scene": cur["no"], "speaker": m.group(1), "text": body})
+            cur["lines"] += 1
+        head = lines[0] if lines else None
+        return {
+            "scenes": scenes,
+            "lineCount": len(lines),
+            "totalSec": sum(sc["sec"] for sc in scenes),
+            "firstLine": head,
+            "hookChars": len(_squash(head["text"])) if head else 0,
+            "productMarks": marks,
+        }
+
+    def _check_story(self, parsed: Mapping[str, Any], target_sec: int) -> dict[str, Any]:
+        """G0 的三条硬条件。少一条就不让锁，理由逐条说清。"""
+        problems: list[str] = []
+        scenes = parsed.get("scenes") or []
+        if not scenes:
+            problems.append("还没有场次（场标题行要写成「S1 场景·时间（约 12 秒）」）")
+        if int(parsed.get("lineCount") or 0) <= 0:
+            problems.append("没有台词：通篇只有画面提示，锁不了")
+        need = int(float(target_sec or 60) * 0.9)
+        total = int(parsed.get("totalSec") or 0)
+        if scenes and total < need:
+            problems.append(f"时长不够：当前 {total} 秒，至少要 {need} 秒（目标的 90%）")
+        head = parsed.get("firstLine")
+        if head:
+            if int(head.get("scene") or 0) != 1:
+                problems.append(f"钩子不在开场：第一句台词在第 {head['scene']} 场，要挪进 S1")
+            chars = int(parsed.get("hookChars") or 0)
+            if chars > HOOK_MAX_CHARS:
+                problems.append(f"第一句 {chars} 字，3 秒念不完（上限 {HOOK_MAX_CHARS} 字）")
+        return {"ok": not problems, "problems": problems, "needSec": need}
+
+    def read_story(self, episode_id: str) -> dict[str, Any]:
+        row = self._episode_row(episode_id)
+        ep_dir = Path(str(row["script_path"])).parent
+        path = ep_dir / STORY_NAME
+        text = path.read_text(encoding="utf-8") if path.is_file() else ""
+        target = int(row.get("target_duration_s") or 60)
+        project_row = self._project_row(str(row["project_id"]))
+        gates = self._project_gates(project_row)
+        parsed = self._parse_story(text)
+        return {
+            "episodeId": episode_id,
+            "path": str(path),
+            "exists": path.is_file(),
+            "text": text,
+            "targetDurationS": target,
+            "locked": bool((gates.get("G0") or {}).get(str(episode_id))),
+            "meta": parsed,
+            "check": self._check_story(parsed, target),
+        }
+
+    def save_story(self, episode_id: str, text: str) -> dict[str, Any]:
+        """人直接改字。剧本一变，G0 就作废——人得重新看一眼。"""
+        path = self.story_path(episode_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(text or ""), encoding="utf-8")
+        project_row = self._project_row(str(self._episode_row(episode_id)["project_id"]))
+        root = Path(str(project_row["root_dir"]))
+        data = _read_json(root / "project.json", {}) or {}
+        gates = data.get("gates") if isinstance(data.get("gates"), dict) else {}
+        g0 = gates.get("G0") if isinstance(gates.get("G0"), dict) else {}
+        if str(episode_id) in g0:
+            g0.pop(str(episode_id), None)
+            gates["G0"] = g0
+            data["gates"] = gates
+            _write_json(root / "project.json", data)
+        return self.read_story(episode_id)
+
+    def _scene_block(self, text: str, scene: str) -> str:
+        hit = re.search(r"(\d+)", str(scene or ""))
+        if not hit:
+            return ""
+        want = int(hit.group(1))
+        out: list[str] = []
+        cur: int | None = None
+        for raw in str(text or "").splitlines():
+            m = _SCENE_RE.match(raw.strip())
+            if m:
+                cur = int(m.group(1))
+            if cur == want:
+                out.append(raw)
+            elif out:
+                break
+        return "\n".join(out).strip()
+
+    def dispatch_story(self, episode_id: str, *, scene: str = "", note: str = "") -> dict[str, Any]:
+        """派编导写剧本；给了 scene 就只重写这一场，其余一字不动。"""
+        row = self._episode_row(episode_id)
+        project_row = self._project_row(str(row["project_id"]))
+        if not project_row["director_bot_id"]:
+            raise StudioError("这个剧没绑编导：先给它绑一个 drama7 小组")
+        ep_dir = Path(str(row["script_path"])).parent
+        parts: list[str] = []
+        scene = str(scene or "").strip()
+        if scene:
+            path = ep_dir / STORY_NAME
+            text = path.read_text(encoding="utf-8") if path.is_file() else ""
+            block = self._scene_block(text, scene)
+            if not block:
+                raise StudioError(f"剧本里找不到 {scene} 这一场")
+            parts += [f"只重写 {scene} 这一场，其他场一字不动，出 2–3 版供主人挑：", "", block, ""]
+        if note:
+            parts.append(str(note).strip())
+        body = self._dispatch_body(ep_dir=ep_dir, stage="story", extra="\n".join(parts))
+        started = self._say(str(project_row["director_bot_id"]), body)
+        self.set_episode_stage(episode_id, "story", note=note)
+        return {"ok": True, "started": started, "scene": scene, "body": body}
+
     # ------------------------------------------------------------ 派单
 
     def _dispatch_body(self, *, ep_dir: Path, stage: str, extra: str = "") -> str:
@@ -622,7 +795,10 @@ class StudioStore:
 
         CLI 工位每轮都是新进程、只带 12 条历史，唯一每轮重新注入的通道就是正文，
         所以路径写在这里，不指望它去翻 CREW.md。
+        剧情概要也写在这里：只带落点等于让编导空转，它只会回头问主人要剧本。
         """
+        project = _read_json(ep_dir.parent / "project.json", {}) or {}
+        recipe_id = str((project or {}).get("recipeId") or DEFAULT_RECIPE)
         lines = [
             f"{ep_dir}",
             "",
@@ -630,10 +806,17 @@ class StudioStore:
             STAGE_BRIEF.get(stage, ""),
             "",
             f"落点：{ep_dir}",
+            f"剧本：{ep_dir / STORY_NAME}",
             f"作业单：{ep_dir / 'script.json'}",
             f"角色卡：{ep_dir.parent / 'cast.json'}",
-            f"配方：{self.recipe_path(str((_read_json(ep_dir.parent / 'project.json', {}) or {}).get('recipeId') or DEFAULT_RECIPE))}",
+            f"配方：{self.recipe_path(recipe_id)}",
         ]
+        synopsis = str((project or {}).get("synopsis") or "").strip()
+        if synopsis:
+            lines += ["", f"本剧剧情概要：{synopsis}"]
+        hooks = str((project or {}).get("hooks") or "").strip()
+        if hooks:
+            lines.append(f"已定的钩子：{hooks}")
         if extra:
             lines += ["", extra]
         return "\n".join(lines)
@@ -865,9 +1048,11 @@ class StudioStore:
     # ------------------------------------------------------------ 闸门
 
     def gate(self, gate: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-        key = str(gate or "").upper()
-        if key not in ("G1", "G2", "G3"):
-            raise StudioError("闸门只有 G1 / G2 / G3")
+        key = str(gate or "").upper().strip()
+        if key in ("0", "STORY"):
+            key = "G0"
+        if key not in ("G0", "G1", "G2", "G3"):
+            raise StudioError("闸门只有 G0 / G1 / G2 / G3")
         episode_id = str(payload.get("episodeId") or "")
         project_id = str(payload.get("projectId") or "")
         if not project_id and episode_id:
@@ -880,7 +1065,33 @@ class StudioStore:
         gates = data.get("gates") if isinstance(data.get("gates"), dict) else {}
         note = str(payload.get("note") or "")
 
-        if key == "G1":
+        if key == "G0":
+            if not episode_id:
+                raise StudioError("G0 要指明是哪一集")
+            row = self._episode_row(episode_id)
+            ep_dir = Path(str(row["script_path"])).parent
+            path = ep_dir / STORY_NAME
+            text = path.read_text(encoding="utf-8") if path.is_file() else ""
+            target = int(row.get("target_duration_s") or 60)
+            parsed = self._parse_story(text)
+            check = self._check_story(parsed, target)
+            if not check["ok"]:
+                raise StudioError("剧本还不能锁：" + "；".join(check["problems"]))
+            gates.setdefault("G0", {})[str(episode_id)] = {
+                "at": _now(),
+                "note": note,
+                "scenes": len(parsed["scenes"]),
+                "sec": parsed["totalSec"],
+                "lines": parsed["lineCount"],
+            }
+            detail = {
+                "episodeId": episode_id,
+                "scenes": len(parsed["scenes"]),
+                "sec": parsed["totalSec"],
+                "lines": parsed["lineCount"],
+                "path": str(path),
+            }
+        elif key == "G1":
             if not episode_id:
                 raise StudioError("G1 要指明是哪一集")
             row = self._episode_row(episode_id)
@@ -888,6 +1099,20 @@ class StudioStore:
             script = _read_json(script_path, {}) or {}
             if not (script.get("shots") or []):
                 raise StudioError("这一集还没有作业单，锁不了稿")
+            # 台词必须逐字来自剧本：拆分镜时偷偷改词，到出片才发现就是整集返工。
+            story_path = script_path.parent / STORY_NAME
+            if story_path.is_file():
+                story_text = _squash(story_path.read_text(encoding="utf-8"))
+                bad: list[str] = []
+                for sh in script.get("shots") or []:
+                    line = _squash(str(sh.get("line") or ""))
+                    if line and line not in story_text:
+                        bad.append(str(sh.get("id") or sh.get("shot") or "?"))
+                if bad:
+                    more = "…" if len(bad) > 5 else ""
+                    raise StudioError(
+                        "台词对不上剧本（拆分镜时改了词）：" + "、".join(bad[:5]) + more
+                    )
             script["locked_at"] = _now()
             script["locked_by"] = "human"
             _write_json(script_path, script)
@@ -1072,6 +1297,31 @@ def attach_studio_routes(app: Any, *, studio: StudioStore) -> None:
     def studio_dispatch(episode_id: str, payload: dict[str, Any]) -> Any:
         try:
             return studio.dispatch(episode_id, payload)
+        except (StudioError, ValueError, OSError) as exc:
+            return _fail(exc)
+
+    @app.get(STUDIO_STORY, name="studio.story")
+    def studio_story(episode_id: str) -> Any:
+        try:
+            return {"ok": True, **studio.read_story(episode_id)}
+        except (StudioError, ValueError, OSError) as exc:
+            return _fail(exc)
+
+    @app.put(STUDIO_STORY, name="studio.story.save")
+    def studio_story_save(episode_id: str, payload: dict[str, Any]) -> Any:
+        try:
+            return {"ok": True, **studio.save_story(episode_id, str(payload.get("text") or ""))}
+        except (StudioError, ValueError, OSError) as exc:
+            return _fail(exc)
+
+    @app.post(STUDIO_STORY, name="studio.story.dispatch")
+    def studio_story_dispatch(episode_id: str, payload: dict[str, Any]) -> Any:
+        try:
+            return {"ok": True, **studio.dispatch_story(
+                episode_id,
+                scene=str(payload.get("scene") or ""),
+                note=str(payload.get("note") or ""),
+            )}
         except (StudioError, ValueError, OSError) as exc:
             return _fail(exc)
 

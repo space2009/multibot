@@ -26,6 +26,7 @@ __all__ = [
     "WorktreeError",
     "ensure",
     "remove",
+    "drop_branch",
     "is_repo",
     "branch_for",
     "path_for",
@@ -130,6 +131,21 @@ def remove(repo: str | Path, worker_id: str) -> dict[str, str]:
         raise WorktreeError(_out(done, "git worktree remove 失败"))
     _git(["worktree", "prune"], cwd=root)
     return {"removed": str(path), "branch": branch_for(worker_id)}
+
+
+def drop_branch(repo: str | Path, worker_id: str) -> dict[str, str]:
+    """删掉 worker 的分支。
+
+    只在「改动已经进了主分支」之后调：合并成功后分支就是一份重复的副本，留着的唯一
+    用处是回看 diff 和重试合并，两者都发生在合并之前。``git branch -d`` 只删已并入
+    当前分支的，没合的它会直接拒绝 —— 这道闸放在 git 手里，不靠调用方自觉。
+    """
+    root = Path(str(repo or "").strip())
+    branch = branch_for(worker_id)
+    done = _git(["branch", "-d", branch], cwd=root)
+    if done.returncode != 0:
+        return {"dropped": "", "reason": _out(done, f"{branch} 删不掉")}
+    return {"dropped": branch}
 
 
 def prune(repo: str | Path) -> str:

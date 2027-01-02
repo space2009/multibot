@@ -399,6 +399,7 @@ create table if not exists drama_project (
     product_name    text,
     crew_id         text,                       -- 承接生产的小组（drama7）
     director_bot_id text,                       -- 编导 bot：派单只发给它
+    synopsis        text,                       -- 剧情概要（人填，一句话到一段话都行）
     genre           text,                       -- 剧情
     aspect          text,                       -- 9:16 / 16:9（首帧锁定后不能改）
     fps             integer,
@@ -456,6 +457,11 @@ _SHOT_COLUMNS: tuple[tuple[str, str], ...] = (
     ("attempts", "alter table film_shot add column attempts integer not null default 0"),
     ("fail_class", "alter table film_shot add column fail_class text"),
     ("face_check", "alter table film_shot add column face_check text"),
+)
+
+# 剧集表补列：老库的 drama_project 没有 synopsis（开场只问两件事之后新增的剧情概要）
+_DRAMA_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("synopsis", "alter table drama_project add column synopsis text"),
 )
 
 
@@ -617,6 +623,14 @@ class AssetsStore:
         shot_cols = {r[1] for r in conn.execute("pragma table_info(film_shot)").fetchall()}
         for col, sql in _SHOT_COLUMNS:
             if col not in shot_cols:
+                try:
+                    conn.execute(sql)
+                except sqlite3.OperationalError:
+                    pass
+        # 剧集表：老库里 drama_project 还没有 synopsis 时补上
+        drama_cols = {r[1] for r in conn.execute("pragma table_info(drama_project)").fetchall()}
+        for col, sql in _DRAMA_COLUMNS:
+            if col not in drama_cols:
                 try:
                     conn.execute(sql)
                 except sqlite3.OperationalError:

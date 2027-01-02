@@ -14,8 +14,10 @@ import base64
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +32,7 @@ from .tools import prompt_brief as tools_brief
 
 CHAT_PATH = "/ai/chat"
 ABORT_PATH = "/ai/chat/abort"
+EXPORT_DOC_PATH = "/ai/export/doc"
 SESSIONS_PATH = "/ai/sessions"
 CLEAR_PATH = "/ai/sessions/clear"
 LIVE_PATH = "/ai/chat/live"
@@ -95,6 +98,87 @@ ACT_HINT = """\
 [权限档 · 执行]
 - 可以读写文件、跑命令。动手前先说清要改什么，改完说清改了什么。
 """
+
+# ---- 导出飞书云文档 ----
+# 只做「原样导入」：把一条回答的 Markdown 建成新文档，不改写、不润色、不补写。
+# 依赖 lark-cli 已装且已登录；这台机器上没有就明确报错，不假装成功。
+LARK_CLI_ENV = "MULTIBOT_LARK_CLI"
+
+
+def find_lark_cli() -> str:
+    """按「显式配置 → 连接器 shim → PATH」找 lark-cli；找不到返回空串。"""
+    explicit = (os.environ.get(LARK_CLI_ENV) or "").strip()
+    if explicit and Path(explicit).exists():
+        return explicit
+    raw_data = (os.environ.get("MULTIBOT_DATA") or "").strip()
+    data_dir = Path(raw_data) if raw_data else Path(__file__).resolve().parent.parent / "data"
+    shims = data_dir / "connectors" / "shims"
+    for name in ("lark-cli.cmd", "lark-cli.exe", "lark-cli"):
+        cand = shims / name
+        if cand.exists():
+            return str(cand)
+    return shutil.which("lark-cli") or ""
+
+
+def export_markdown_to_lark(title: str, markdown: str, *, timeout: int = 180) -> dict[str, Any]:
+    """把一段 Markdown 原样建成飞书云文档，返回 {url, documentId, title}。
+
+    失败分三类抛：FileNotFoundError（没有 CLI）、ValueError（正文为空）、RuntimeError（CLI 报错）。
+    """
+    text = str(markdown or "").strip()
+    if not text:
+        raise ValueError("没有可导出的正文")
+    cli = find_lark_cli()
+    if not cli:
+        raise FileNotFoundError(
+            "这台机器上没有找到 lark-cli：先在「连接」里连上飞书，或装一份 lark-cli 再点一次。"
+        )
+    doc_title = re.sub(r"\s+", " ", str(title or "").strip())[:120] or "对话导出"
+    work = Path(tempfile.mkdtemp(prefix="mb-export-"))
+    try:
+        (work / "draft.md").write_text(text, encoding="utf-8")
+        cmd = [
+            cli, "docs", "+create",
+            "--doc-format", "markdown",
+            "--title", doc_title,
+            "--content", "@draft.md",
+            "--as", "user",
+        ]
+        if sys.platform == "win32" and cli.lower().endswith((".cmd", ".bat")):
+            cmd = ["cmd", "/c"] + cmd
+        flags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW：别给它弹黑框
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(work),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                creationflags=flags,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"lark-cli 超时（{timeout}s）：网络或登录态可能有问题") from exc
+        raw = (proc.stdout or "").strip()
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            # 非 JSON 输出：把 stderr 摘要带出去，别只报「失败」。
+            tail = (proc.stderr or raw or "").strip().splitlines()[-4:]
+            raise RuntimeError("lark-cli 没有返回可解析结果：" + (" / ".join(tail) or f"退出码 {proc.returncode}"))
+        if not payload.get("ok"):
+            reason = str(payload.get("error") or payload.get("message") or "").strip()
+            if not reason:
+                reason = " / ".join(str(x) for x in (payload.get("errors") or [])[:2]) or "lark-cli 返回 ok=false"
+            raise RuntimeError(reason)
+        doc = ((payload.get("data") or {}).get("document") or {})
+        url = str(doc.get("url") or "")
+        if not url:
+            raise RuntimeError("文档建好了但没拿到链接，去飞书云空间里找一下「%s」" % doc_title)
+        return {"url": url, "documentId": str(doc.get("document_id") or ""), "title": doc_title}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 # 工具面走本机 `multibot` 命令（core/tools.py），不再是各家 CLI 的 MCP 配置。
@@ -1599,6 +1683,18 @@ class AgentChatService:
                 chat_id, status=status, reason=reason, elapsed_ms=elapsed_ms
             )
             self._note_unread(bot_id=bot_id, chat_id=chat_id, status=status, reason=reason)
+            if status == "aborted":
+                # 被打断的这一轮，正文只在日志里、历史里一个字都没有：下一轮拼 prompt
+                # 时它看不到自己做到哪，表现就是「我插一句话它前面干的活全忘了」。
+                # 所以打断时把它落成一条标了中断的助手记录 —— 下一轮看得见脉络。
+                self._record_aborted_turn(
+                    bot_id=bot_id,
+                    chat_id=chat_id,
+                    record=record,
+                    persona=persona,
+                    depth=depth,
+                    turn_key=turn_key,
+                )
 
     def _note_unread(self, *, bot_id: str, chat_id: str, status: str, reason: str) -> None:
         """给「人」记一条未读：这一轮收完了，但主人当时在不在看，后端不知道。
@@ -1623,6 +1719,113 @@ class AgentChatService:
             self.notify.bump("bot", bot_id, preview=preview or reason)
         except Exception:  # noqa: BLE001 - 记账失败不能影响这一轮的收尾
             logger.warning("记未读失败 bot=%s", bot_id, exc_info=True)
+
+    def _record_aborted_turn(
+        self,
+        *,
+        bot_id: str,
+        chat_id: str,
+        record: bool,
+        persona: str | None,
+        depth: int,
+        turn_key: str,
+    ) -> None:
+        """把被主人中途打断的一轮落进历史，并标出「没做完」。
+
+        为什么非落不可：``_run_turn`` 在取消时直接 raise，落历史那段根本走不到，
+        于是历史里只剩主人问的那句话，它已经说出来的正文全在日志里。下一轮拼 prompt
+        只读历史，它便不知道上一轮做到哪 —— 这就是「插一句话，前面干的活全忘了」。
+
+        只落「主人的一轮对话」：任务回合（record=False）、worker 回合（persona）、
+        深层派活、独立运行槽（turn_key）各有各的账，混进来会让下次聊天串味。
+        """
+        if not record or persona is not None or depth != 0 or turn_key:
+            return
+        body = ""
+        try:
+            body = str(self.journal.text_tail(chat_id).get("assistant") or "").strip()
+        except Exception:  # noqa: BLE001 - 读不到正文也要落标记：至少让下一轮知道被打断过
+            body = ""
+        steps, count = self._aborted_tool_steps(chat_id)
+        # 尾两行是给**下一轮**看的：它只知道「我说过什么」不够，还得知道「我动过什么、
+        # 最后哪一步没返回」，以及被打断之后该怎么接。历史拼 prompt 时只留每条的头尾
+        # （见 _clip_turn_text），所以标记、轨迹、接续指令压成两三行放在最后，别被裁掉。
+        lines = ["〔这一轮被主人中途打断，没有做完〕"]
+        if steps:
+            lines.append(f"已经动过的工具（按先后，只列最后几条）：{steps}")
+        lines.append(
+            "接着做：先 git status、读一遍上面点到的文件，核对自己改到哪一步，沿原方向继续；"
+            "不要从头重做，也不要重复已经完成的改动。"
+        )
+        note = "\n".join(lines)
+        text = f"{body}\n\n{note}" if body else note
+        # 同一轮只落一次：收尾路径只有一条，但重放/重启后再走一遍不该叠出两条。
+        try:
+            turns = self.history(bot_id)
+            if turns and str(turns[-1].get("chatId") or "") == chat_id:
+                if turns[-1].get("aborted"):
+                    return
+        except Exception:  # noqa: BLE001 - 查重失败就照常落，宁可多一条也不丢上下文
+            pass
+        try:
+            self.append(
+                bot_id,
+                {
+                    "id": f"a-{int(time.time() * 1000)}",
+                    "role": "assistant",
+                    "text": text,
+                    "at": datetime.now().isoformat(timespec="seconds"),
+                    "ok": False,
+                    "aborted": True,
+                    "chatId": chat_id,
+                    # 正文只有前半截，过程（工具）仍在日志里，界面靠 chatId 回查。
+                    "toolCount": count,
+                },
+            )
+        except Exception:  # noqa: BLE001 - 落不下来也不能影响收尾
+            logger.warning("落中断轮历史失败 bot=%s chat=%s", bot_id, chat_id, exc_info=True)
+
+    def _aborted_tool_steps(self, chat_id: str, *, limit: int = 6) -> tuple[str, int]:
+        """这一轮被打断时已经动过哪些工具，返回（一行摘要，条数）。
+
+        日志里每个工具落两条（开始 running、结束 ok/error），这里把结束那条合并回
+        它自己那一项。最后仍写着 running 的就是「刚调下去、还没返回就被打断」——
+        这是下一轮最该知道的一件事：半途的那个动作可能只落了一半。
+        """
+        try:
+            events = self.journal.events(chat_id, limit=200_000)
+        except Exception:  # noqa: BLE001 - 日志读不到就当没动过工具
+            return "", 0
+        items: list[dict[str, str]] = []
+        for ev in events:
+            if str(ev.get("type") or "") != "tool":
+                continue
+            name = str(ev.get("name") or "tool")
+            summary = " ".join(str(ev.get("summary") or "").split())
+            if len(summary) > 24:
+                summary = summary[:24] + "…"
+            raw = str(ev.get("status") or "ok")
+            if raw == "running":
+                items.append({"name": name, "summary": summary, "status": "running"})
+                continue
+            done = "error" if raw == "error" else "ok"
+            for row in reversed(items):
+                if row["name"] == name and row["status"] == "running":
+                    row["status"] = done
+                    if summary:
+                        row["summary"] = summary
+                    break
+            else:
+                items.append({"name": name, "summary": summary, "status": done})
+        picked = items[-limit:]
+        if not picked:
+            return "", 0
+        marks = {"ok": "✓", "error": "✗", "running": "（没返回）"}
+        line = " · ".join(
+            " ".join(part for part in (row["name"], row["summary"], marks.get(row["status"], "✓")) if part)
+            for row in picked
+        )
+        return line, len(items)
 
     async def read(
         self, chat_id: str, *, after: int = 0, poll: float = 0.25
@@ -2876,6 +3079,30 @@ def attach_agent_chat_routes(
     def ai_chat_abort(payload: dict[str, Any]) -> dict[str, Any]:
         bot_id = str(payload.get("botId") or "bot-default")
         return {"ok": service.abort(bot_id), "botId": bot_id}
+
+    @app.post(EXPORT_DOC_PATH, name="ai.export.doc")
+    def ai_export_doc(payload: dict[str, Any]) -> Any:
+        """把一条回答原样建成飞书云文档。找不到 CLI / 建失败了，都把原因带回去。"""
+        title = str(payload.get("title") or "")
+        markdown = str(payload.get("markdown") or "")
+        try:
+            out = export_markdown_to_lark(title, markdown)
+        except FileNotFoundError as exc:
+            return JSONResponse(
+                status_code=503,
+                content={"ok": False, "code": "lark_cli_missing", "reason": str(exc)},
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"ok": False, "code": "empty_doc", "reason": str(exc)},
+            )
+        except Exception as exc:  # noqa: BLE001 — CLI 的报错形态不可枚举，原样回给用户
+            return JSONResponse(
+                status_code=502,
+                content={"ok": False, "code": "doc_failed", "reason": str(exc)},
+            )
+        return {"ok": True, **out}
 
 
 __all__ = ["AgentChatService", "attach_agent_chat_routes", "safe_env"]

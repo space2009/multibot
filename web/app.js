@@ -132,6 +132,23 @@ const post = (path, body) =>
 
 // 壳里的 WebView 不放行 <a target="_blank"> 的外部跳转（点了没反应），
 // 所以所有外部链接统一转给后端，由系统默认浏览器打开。
+async function openExternalLink(href) {
+  try {
+    const res = await api(`/ai/open?url=${encodeURIComponent(href)}`);
+    if (res && res.ok) return true;
+  } catch (_) {
+    /* 后端打不开就往下退 */
+  }
+  if (window.open(href, "_blank", "noopener")) return true;
+  try {
+    await navigator.clipboard.writeText(href);
+    toast("已复制链接，粘到浏览器打开");
+  } catch (_) {
+    toast("链接打不开，先手动复制");
+  }
+  return false;
+}
+
 document.addEventListener("click", async (e) => {
   const el = e.target instanceof Element ? e.target.closest("a[href]") : null;
   if (!el) return;
@@ -141,19 +158,7 @@ document.addEventListener("click", async (e) => {
   if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
   e.preventDefault();
   e.stopPropagation();
-  try {
-    const res = await api(`/ai/open?url=${encodeURIComponent(href)}`);
-    if (res && res.ok) return;
-  } catch (_) {
-    /* 后端打不开就往下退 */
-  }
-  if (window.open(href, "_blank", "noopener")) return;
-  try {
-    await navigator.clipboard.writeText(href);
-    toast("已复制链接，粘到浏览器打开");
-  } catch (_) {
-    toast("链接打不开，先手动复制");
-  }
+  await openExternalLink(href);
 });
 
 const initial = (name) => (String(name || "?").trim()[0] || "?").toUpperCase();
@@ -344,11 +349,67 @@ document.addEventListener("keydown", (e) => {
 
 /* ---------------- 弹窗进出场 ---------------- */
 
+/* 面板显示即取数：一个面板/页签要的数据，只由「它正在显示」这件事触发。
+
+   以前每个入口各自凑一套「先拉一把再打开」，还带条件判断，入口一多就必漏：能力商店
+   上次停在「连接」页签时，从按钮打开只会拉连接器，技能清单那次请求压根没发出去，
+   界面就永远停在「正在读取清单…」；同一个弹窗从 toast 跳进来又是另一条路。
+
+   所以入口只负责把面板显示出来，不许再自己写 load。台账 key 是面板 id，或「面板 id:页签」；
+   mode=once 显示过就够（列表类），mode=always 每次显示都重拉（有后台状态的）。
+   失败不记「已加载」，下次显示自动重试，不用额外搓一个「重新加载」按钮。 */
+const paneLoads = new Map();
+
+function paneWire(id, load, opts = {}) {
+  paneLoads.set(id, {
+    load,
+    mode: opts.mode === "always" ? "always" : "once",
+    busy: false,
+    done: false,
+  });
+}
+
+function paneAsk(...ids) {
+  for (const id of ids) {
+    const slot = id && paneLoads.get(id);
+    if (!slot) continue;
+    if (slot.busy || (slot.mode === "once" && slot.done)) return;
+    slot.busy = true;
+    Promise.resolve()
+      .then(slot.load)
+      .then(() => {
+        if (slot.mode === "once") slot.done = true;
+      })
+      .catch(() => {
+        /* 加载函数自己已经把失败写进面板上的提示了；这里只保证下次显示还能再试 */
+      })
+      .finally(() => {
+        slot.busy = false;
+      });
+    return;
+  }
+}
+
 function openDlg(dlg) {
   if (!dlg || dlg.open) return;
   dlg.classList.remove("closing");
   dlg.showModal();
+  // 页签优先（按面板记着的当前页签取数），没有页签就取面板本身。
+  paneAsk(`${dlg.id}:${dlg.dataset.tab || ""}`, dlg.id);
 }
+
+/* 加载函数用返回值报「成没成」：false 就是没读到，台账据此让下次显示再试一次。 */
+function paneOk(load) {
+  return async () => {
+    if (!(await load())) throw new Error("没读到");
+  };
+}
+
+/* 面板注册表：只说「显示时该拉什么」，一个面板一行。新增入口不用来登记。 */
+paneWire("capStore:caps", paneOk(loadStore));
+paneWire("capStore:conn", paneOk(loadConns));
+paneWire("crewStore", paneOk(loadCrewStore), { mode: "always" });
+paneWire("cliPanel", () => openCliPanel(), { mode: "always" });
 
 function closeDlg(dlg) {
   if (!dlg || !dlg.open) return;
@@ -1832,6 +1893,154 @@ function renderInboxNotice(bubble, text) {
   renderCollapsedNotice(bubble, head, rows, lines.join("\n").trim());
 }
 
+/* ---------------- 回答底部的功能条 ---------------- */
+// 一条回答一条功能条：复制 / 转为本地文档 / 转为飞书云文档 / 追问。
+// 原文一律从气泡自己的 .msg-text 上取（流式那轮的累积原文就在 el._raw），
+// 不另存一份，免得流式更新后存的那份还是空的。
+
+const ACT_ICON = {
+  copy:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M6.5 15H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1.5"/></svg>',
+  local:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5v10.5"/><path d="m8 10.5 4 4 4-4"/><path d="M4 17v1.5A2.5 2.5 0 0 0 6.5 21h11a2.5 2.5 0 0 0 2.5-2.5V17"/></svg>',
+  lark:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18a4 4 0 0 1-.4-7.98A5.5 5.5 0 0 1 17.4 9.1 3.9 3.9 0 0 1 17.6 18Z"/><path d="M12 16.5v-4.6"/><path d="m9.9 13.8 2.1-2.1 2.1 2.1"/></svg>',
+  ask:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a7.5 7.5 0 0 1-11 6.7L5 20l1.3-3.7A7.5 7.5 0 1 1 20 12Z"/><path d="m10.2 10.4 3.6 3.6-3.6 3.6" transform="translate(0 -1)"/></svg>',
+};
+
+// 文档标题取正文第一行（去掉标题井号、列表符号、加粗），它是这段回答的主题。
+function docTitleOf(text) {
+  const first = String(text || "")
+    .split("\n")
+    .map((line) =>
+      line
+        .replace(/^\s{0,3}(#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/, "")
+        .replace(/[*_`~]/g, "")
+        .trim()
+    )
+    .find((line) => line);
+  return (first || "对话导出").slice(0, 30);
+}
+
+function buildMsgActions() {
+  const bar = document.createElement("div");
+  bar.className = "msg-acts";
+  const list = [
+    ["copy", "复制"],
+    ["local", "转为本地文档"],
+    ["lark", "转为飞书云文档"],
+    ["ask", "追问"],
+  ];
+  for (const [act, label] of list) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "msg-act";
+    btn.dataset.act = act;
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    btn.innerHTML = ACT_ICON[act];
+    bar.append(btn);
+  }
+  return bar;
+}
+
+// 功能条的动作分发：一条回答的正文、标题都从它自己的气泡里读。
+async function onMsgAction(e) {
+  const btn = e.target instanceof Element ? e.target.closest(".msg-act") : null;
+  if (!btn) return;
+  const wrap = btn.closest(".msg");
+  const textEl = wrap ? wrap.querySelector(".msg-text") : null;
+  const raw = String((textEl && textEl._raw) || "");
+  const title = docTitleOf(raw);
+  const act = btn.dataset.act;
+  if (!raw.trim()) {
+    toast("这条还空着，等它写完再点");
+    return;
+  }
+
+  if (act === "copy") {
+    const ok = await copyPlain(raw);
+    toast(ok ? "已复制这条回答" : "复制没成功，手动选一下正文");
+    return;
+  }
+
+  if (act === "local") {
+    const bot = currentBot();
+    const name = `${bot?.name || "Bot"}-${fileStamp(new Date())}.md`;
+    downloadMarkdown(name, raw);
+    toast(`已存为 ${name}`);
+    return;
+  }
+
+  if (act === "lark") {
+    if (btn.classList.contains("busy")) return;
+    btn.classList.add("busy");
+    try {
+      const data = await post("/ai/export/doc", { title, markdown: raw });
+      toast("已建成飞书文档", { label: "打开", fn: () => openExternalLink(data.url) });
+    } catch (err) {
+      toast(err.message || "建文档失败");
+    } finally {
+      btn.classList.remove("busy");
+    }
+    return;
+  }
+
+  if (act === "ask") {
+    document.querySelectorAll(".msg.asking").forEach((el) => el.classList.remove("asking"));
+    if (wrap) wrap.classList.add("asking");
+    const input = $("#input");
+    if (input) {
+      input.focus();
+      const end = input.value.length;
+      try {
+        input.setSelectionRange(end, end);
+      } catch (_) {
+        /* 光标位置失败不影响输入 */
+      }
+    }
+    $("#hint").textContent = `正在追问这一条：${title}`;
+  }
+}
+
+async function copyPlain(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (_) {
+    /* 无剪贴板权限时退到 execCommand */
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.top = "-1000px";
+  ta.style.opacity = "0";
+  document.body.append(ta);
+  ta.select();
+  const ok = document.execCommand("copy");
+  ta.remove();
+  return ok;
+}
+
+function fileStamp(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
+}
+
+function downloadMarkdown(name, text) {
+  const blob = new Blob([text], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
 function addMessage(role, text, atts, who, synthetic) {
   const wrap = document.createElement("div");
   wrap.className = role === "user" ? "msg me" : "msg ai";
@@ -1872,6 +2081,8 @@ function addMessage(role, text, atts, who, synthetic) {
 
     body.append(name, textEl);
     if (atts && atts.length) body.append(buildAttachmentPreview(atts));
+    // 正文末尾的功能条：只给助手回答挂，合成消息（系统代发/worker 回报）不挂。
+    if (!synthetic) body.append(buildMsgActions());
     wrap.append(av, body);
   }
 
@@ -2141,12 +2352,10 @@ function preferredKey() {
 function setRunning(on) {
   state.running = on;
   $("#btnStop").hidden = !on;
-  $("#btnSend").disabled = on;
-  $("#input").disabled = on;
-  if (!on) {
-    syncSend();
-    renderBots();
-  }
+  // 跑着也不锁输入框和发送键：这是「插话」—— 它还在干，你先打着，发出去那一刻
+  // 由 send() 先停掉这一轮再开新的一轮。锁死输入等于逼人先点中断再打字。
+  syncSend();
+  if (!on) renderBots();
 }
 
 let statusEl = null;
@@ -2670,6 +2879,37 @@ function handleEvent(ev) {
   }
 }
 
+/* 插话的手：停掉正在跑的这一轮，等后端真的松手，再把说话权交回 send()。
+   只喊一声 abort 立刻开新轮是不行的：进程树被杀到状态落库之间有个很短的窗口，
+   那时后端还认为它在跑，新请求会吃一个 bot_busy（409）。所以等到 live 说没在跑。 */
+async function steerInto(key, botId) {
+  const run = runOf(key);
+  // 先掉读者：旧流不断，打断的瞬间还会往旧气泡里补字。
+  closeLive();
+  hideStatus();
+  liveBubble = null;
+  try {
+    await post("/ai/chat/abort", { botId });
+  } catch (err) {
+    $("#hint").textContent = err.message;
+    return false;
+  }
+  run.running = false;
+  run.chatId = null;
+  setRunning(false);
+  // 最多等 4 秒：正常几十毫秒就落定了，等不到说明后端那边卡住，交给用户决定。
+  for (let i = 0; i < 40; i += 1) {
+    await new Promise((done) => setTimeout(done, 100));
+    try {
+      const live = await api(`/ai/chat/live?botId=${encodeURIComponent(botId)}`);
+      if (!live || !live.running) return true;
+    } catch {
+      /* 网络抖一下就再问一次，不在这里判失败 */
+    }
+  }
+  return false;
+}
+
 async function send() {
   const bot = currentBot();
   const input = $("#input");
@@ -2683,11 +2923,17 @@ async function send() {
 
   const key = `bot:${bot.id}`;
   const run = runOf(key);
-  // 它还在回上一条：不顶掉它，把那一轮接回来看清再说。要发新话得先点中断。
+  // 它还在跑：这句话不是排队，是插话 —— 立刻改变方向。
+  // 先停掉这一轮（它已经说出来的那段后端会落成一条「被打断」的历史，下一轮还记得），
+  // 再用这句话开新的一轮，前后接着同一个会话。
   if (run.running || (state.live && state.live.key === key)) {
-    $("#hint").textContent = "它还在回上一条，等它说完或点中断再发。";
-    await syncRunning({ quiet: true });
-    return;
+    $("#hint").textContent = "正在打断上一轮…";
+    const stopped = await steerInto(key, bot.id);
+    if (!stopped) {
+      $("#hint").textContent = "上一轮没停下来，这句话还留在输入框里，稍后再发一次。";
+      return;
+    }
+    $("#hint").textContent = "";
   }
 
   const botId = bot.id;
@@ -2712,6 +2958,8 @@ async function send() {
   run.reconnect = 0;
   setRunning(true);
   $("#hint").textContent = "";
+  // 追问的标记只对「这一条还没发出去」有意义：话一发出就不再是追问状态。
+  document.querySelectorAll(".msg.asking").forEach((el) => el.classList.remove("asking"));
   showStatus(`正在启动 ${bot.cliId}`);
 
   const ctrl = new AbortController();
@@ -2818,6 +3066,7 @@ function historyToMarkdown() {
   return lines.join("\n");
 }
 
+$("#messages").addEventListener("click", onMsgAction);
 $("#messages").addEventListener("scroll", onMessagesScroll);
 
 $("#jumpLatest").addEventListener("click", jumpToLatest);
@@ -3389,9 +3638,8 @@ function renderCrews() {
 
 const crewState = { presets: [] };
 
-async function openCrewStore() {
+function openCrewStore() {
   openDlg($("#crewStore"));
-  await loadCrewStore();
 }
 
 async function loadCrewStore() {
@@ -3402,8 +3650,10 @@ async function loadCrewStore() {
     crewState.presets = data.crews || [];
     note.textContent = data.error ? data.error : `共 ${crewState.presets.length} 个预设`;
     renderCrewStore();
+    return !data.error;
   } catch (err) {
     note.textContent = `读取失败：${err.message}`;
+    return false;
   }
 }
 
@@ -3625,10 +3875,11 @@ const capState = { busy: "", storeRows: [] };
 
 
 
-async function openCapStore() {
-  openDlg($("#capStore"));
+/* 入口只管把面板显示出来：先按上次停的页签摆好，取数交给 openDlg 按页签去做。
+   以前这里写着「是技能页签才拉清单」，页签记忆成连接之后技能清单就再也拉不到了。 */
+function openCapStore() {
   setCapTab(connState.tab);
-  if (connState.tab === "caps") await loadStore();
+  openDlg($("#capStore"));
 }
 
 async function loadStore() {
@@ -3640,8 +3891,10 @@ async function loadStore() {
     const where = data.error ? data.error : `共 ${capState.storeRows.length} 个能力`;
     note.textContent = where;
     renderStore();
+    return !data.error;
   } catch (err) {
     note.textContent = `读取失败：${err.message}`;
+    return false;
   }
 }
 
@@ -3741,7 +3994,6 @@ const connState = {
   busy: "",
   progress: {},
   openedUrl: "",
-  loaded: false,
   tab: (() => {
     try {
       return localStorage.getItem("capTab") === "conn" ? "conn" : "caps";
@@ -3751,6 +4003,9 @@ const connState = {
   })(),
 };
 
+/* 切页签只做三件事：摆好显示、记住它、把「当前页签」写回面板。
+   取数不在这里写死，面板开着就按新页签问一句台账；没开着就等打开时由 openDlg 问。
+   这样「从哪进来」和「该拉什么」解耦了，谁也不用记得补一把请求。 */
 function setCapTab(tab) {
   const want = tab === "conn" ? "conn" : "caps";
   connState.tab = want;
@@ -3762,7 +4017,9 @@ function setCapTab(tab) {
   $$("#capTabs .m-tab").forEach((b) => b.classList.toggle("on", b.dataset.tab === want));
   $("#capPaneCaps").hidden = want !== "caps";
   $("#capPaneConn").hidden = want !== "conn";
-  if (want === "conn" && !connState.loaded) loadConns();
+  const dlg = $("#capStore");
+  dlg.dataset.tab = want;
+  if (dlg.open) paneAsk(`capStore:${want}`);
 }
 
 function connBadge(status) {
@@ -3777,12 +4034,13 @@ async function loadConns() {
   try {
     const data = await api("/ai/connectors");
     connState.rows = data.connectors || [];
-    connState.loaded = true;
     await loadLark();
     note.textContent = data.error ? data.error : "";
     renderConns();
+    return !data.error;
   } catch (err) {
     note.textContent = `读取失败：${err.message}`;
+    return false;
   }
 }
 
@@ -4166,12 +4424,14 @@ async function pollInstall(job) {
   }
 }
 
-$("#btnCliPanel").addEventListener("click", async () => {
-  openDlg($("#cliPanel"));
+/* 打开 CLI 面板要做的取数动作；入口只是 openDlg，动作挂在面板注册表里。 */
+async function openCliPanel() {
   renderCliPanel();
   await loadClis();
   renderCliPanel();
-});
+}
+
+$("#btnCliPanel").addEventListener("click", () => openDlg($("#cliPanel")));
 $("#btnCliPanelClose").addEventListener("click", () => closeDlg($("#cliPanel")));
 $("#btnCliRescan").addEventListener("click", async () => {
   $("#cliPanelNote").textContent = "正在重新检测…";

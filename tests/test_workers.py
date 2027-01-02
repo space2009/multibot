@@ -217,6 +217,13 @@ with tempfile.TemporaryDirectory() as tmp:
     check("没提交的改动也看得见", [f["path"] for f in work["files"]] == ["b.txt"], str(work["files"]))
     merged = runtime.merge(row["id"])
     check("bot 能把工作树合回来", merged.get("state") == "merged" and (repo / "b.txt").is_file(), str(merged))
+    check("合并完工作树目录就清掉",
+          not Path(row["cwd"]).is_dir()
+          and (merged.get("cleaned") or {}).get("state") == "removed", str(merged.get("cleaned")))
+    check("分支也一并清掉（改动已进主分支，留着只是副本）",
+          f"mb/{row['id']}" not in git(["branch", "--list", f"mb/{row['id']}"], repo)
+          and (merged.get("cleaned") or {}).get("branch", {}).get("dropped") == f"mb/{row['id']}",
+          str(merged.get("cleaned")))
     notice = runtime.notice_text("bot-1")
     check("回报进到父 bot", "worker" in notice and "完成" in notice, notice[:120])
     check("回报只进一次", runtime.notice_text("bot-1") == "")
@@ -235,12 +242,13 @@ with tempfile.TemporaryDirectory() as tmp:
     check("旧台账记下被谁顶替", runtime.store.get(second["id"])["replaced_by"] == clone["id"])
     check("重派不降层（仍是第 1 层）", clone.get("depth") == 1, str(clone.get("depth")))
 
-    # 过期清理：把第一个标成很久以前
-    runtime.store.update(row["id"], ended_at=time.time() - 48 * 3600)
+    # 过期清理：合过的那个，目录在合并时就清了；这里拿没合过的 clone 验过期这一条
+    asyncio.run(runtime.stop(clone["id"], reason="验过期清理"))
+    runtime.store.update(clone["id"], ended_at=time.time() - 48 * 3600)
     result = runtime.prune(hours=24)
-    check("过期工作区被清", row["id"] in result["removed"], str(result))
-    check("分支留着", f"mb/{row['id']}" in git(["branch", "--list", f"mb/{row['id']}"], repo))
-    check("台账标 pruned", runtime.store.get(row["id"])["state"] == "pruned")
+    check("过期工作区被清", clone["id"] in result["removed"], str(result))
+    check("分支留着", f"mb/{clone['id']}" in git(["branch", "--list", f"mb/{clone['id']}"], repo))
+    check("台账标 pruned", runtime.store.get(clone["id"])["state"] == "pruned")
 
 # ---------------- 中途通道：进展 / 提问 / 回答 ----------------
 print("中途通道")

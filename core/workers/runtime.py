@@ -695,8 +695,47 @@ class WorkerRuntime:
         except worktree.WorktreeError as exc:
             raise WorkerError("git", str(exc)) from exc
         if result.get("state") in ("merged", "merged_uncommitted"):
+            # 合进去了，工作树目录就没用了：不在这里清，它会在仓库同级一直堆着，
+            # 等到 prune(hours=24) 才收，等于留一堆 wt-worker-* 给人看。
+            cleaned = self._cleanup_worktree(row, merged=result.get("state") == "merged")
+            result = {**result, "cleaned": cleaned}
             self.store.update(worker_id, merged={**result, "at": time.time()})
         return result
+
+    def _cleanup_worktree(self, row: dict[str, Any], *, merged: bool = False) -> dict[str, Any]:
+        """合并成功后立刻清掉隔离目录；已落成提交的合并连分支一起清。
+
+        合之前 ``_snapshot`` 已经把没提交的改动落成提交，分支里是全量的，目录只是一份
+        副本 —— 留着只会让仓库同级堆满 ``wt-worker-*``。分支同理：改动进了主分支之后它
+        就是一份重复的副本，留着唯一的用处是回看 diff 和重试合并，那都发生在合并之前。
+
+        两种不能删的情况：目录里还有没落成提交的文件（只存在于目录里的活）；``--no-commit``
+        合并（``merged_uncommitted``，改动合进工作区但没提交，等于还没落定，分支是退路）。
+        """
+        wid = str(row.get("id") or "")
+        repo = str(row.get("repo") or "")
+        if not repo or str(row.get("isolation") or "") != "worktree":
+            return {"state": "skipped", "reason": "不是隔离工作树"}
+        try:
+            pending = worktree.pending_files(repo, wid)
+        except worktree.WorktreeError as exc:
+            return {"state": "kept", "reason": f"查不到未提交文件：{exc}"}
+        if pending:
+            return {
+                "state": "kept",
+                "reason": f"目录里还有 {len(pending)} 个没提交的文件，先留着："
+                + "、".join(pending[:5]),
+            }
+        path = worktree.path_for(repo, wid)
+        try:
+            worktree.remove(repo, wid)
+        except worktree.WorktreeError as exc:
+            logger.warning("合并后清工作树失败 worker=%s", wid, exc_info=True)
+            return {"state": "failed", "reason": str(exc)}
+        out: dict[str, Any] = {"state": "removed", "path": path.as_posix()}
+        if merged:
+            out["branch"] = worktree.drop_branch(repo, wid)
+        return out
 
     def merge_abort(self, worker_id: str) -> dict[str, Any]:
         row = self.store.get(worker_id)
