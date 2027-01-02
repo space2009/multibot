@@ -166,6 +166,17 @@ def _shot_no(shot_id: str) -> int:
     return int(hits[-1]) if hits else 0
 
 
+_EP_RE = re.compile(r"^ep\d+$", re.IGNORECASE)
+
+
+def _ep_dirs(project_dir: Path) -> list[Path]:
+    """一部剧下面有哪些集：只认名字长得像 epNN 的目录，别的（cast、_sys）都跳过。"""
+    try:
+        return sorted(p for p in project_dir.iterdir() if p.is_dir() and _EP_RE.match(p.name))
+    except OSError:
+        return []
+
+
 class StudioError(RuntimeError):
     """能直接给人看的一句错。"""
 
@@ -866,6 +877,139 @@ class StudioStore:
             raise StudioError(f"派不出去：{exc}") from exc
         return True
 
+    # ---------- 扫盘投影与卡片回写（新形态：不查库、不硬拦） ----------
+
+    def scan(self, bot_id: str = "") -> dict[str, Any]:
+        """扫库根找出所有剧，给对话上的浮层用。
+
+        新形态下编导自己建目录、不插库，所以列表只能从盘上读：见到 ``project.json``
+        就是一个剧。``project.json`` 里写了 ``bot_id`` 的按 bot 过滤；没写的老剧照列，
+        免得看不见。
+        """
+        root = self.library / FILM_DIR
+        rows: list[dict[str, Any]] = []
+        if root.is_dir():
+            for preset in sorted(root.glob(f"*/*/{GENRE_DIR}/*/project.json")):
+                meta = _read_json(preset, None)
+                if not isinstance(meta, dict):
+                    continue
+                owner = str(meta.get("bot_id") or "")
+                if bot_id and owner and owner != bot_id:
+                    continue
+                proj = preset.parent
+                rows.append({
+                    "name": str(meta.get("run") or proj.name),
+                    "dir": str(proj),
+                    "brand": str(meta.get("brand") or ""),
+                    "product": str(meta.get("product") or ""),
+                    "master": str(meta.get("product_master") or ""),
+                    "target": meta.get("target_duration_s") or 0,
+                    "botId": owner,
+                    "episodes": [self._scan_episode(d, proj) for d in _ep_dirs(proj)],
+                })
+        return {"ok": True, "library": str(self.library), "projects": rows}
+
+    def _scan_episode(self, ep: Path, proj: Path) -> dict[str, Any]:
+        """一集的节点投影：每一步有没有产物、闸门过没过。只看文件，不猜。"""
+        state = _read_json(ep / "state.json", {}) or {}
+        if not isinstance(state, dict):
+            state = {}
+        gates = state.get("gates") if isinstance(state.get("gates"), dict) else {}
+        cast = _read_json(proj / "cast.json", {}) or {}
+        chars = cast.get("chars") if isinstance(cast, dict) else None
+        cast_total = len(chars) if isinstance(chars, list) else 0
+        script = _read_json(ep / "script.json", {}) or {}
+        shots = script.get("shots") if isinstance(script, dict) else None
+        total = len(shots) if isinstance(shots, list) else 0
+
+        def _files(sub: str, pattern: str) -> list[str]:
+            d = ep / sub
+            if not d.is_dir():
+                return []
+            return sorted(p.name for p in d.glob(pattern) if p.is_file())
+
+        ff = _files("firstframe", "*.png")
+        media = _files("media", "*.mp4")
+        subs = _files("sub", "*.srt")
+        has_story = (ep / "story.md").is_file()
+        has_script = (ep / "script.json").is_file()
+        has_cast = (proj / "cast.json").is_file()
+        has_manifest = (ep / "manifest.json").is_file()
+        nodes = [
+            {"key": "story", "name": "剧本", "count": 1 if has_story else 0, "total": 1,
+             "files": ["story.md"] if has_story else []},
+            {"key": "script", "name": "分镜", "count": total, "total": total,
+             "files": ["script.json"] if has_script else []},
+            {"key": "casting", "name": "定妆", "count": cast_total, "total": cast_total,
+             "files": ["cast.json"] if has_cast else []},
+            {"key": "firstframe", "name": "首帧", "count": len(ff), "total": total, "files": ff[:12]},
+            {"key": "visual", "name": "画面", "count": len(media), "total": total, "files": media[:12]},
+            {"key": "subtitle", "name": "字幕", "count": len(subs), "total": total, "files": subs[:12]},
+            {"key": "editor", "name": "合成", "count": 1 if has_manifest else 0, "total": 1,
+             "files": ["manifest.json"] if has_manifest else []},
+            {"key": "qc", "name": "质检", "count": 1 if state.get("qc") else 0, "total": 1, "files": []},
+        ]
+        return {
+            "name": ep.name,
+            "dir": str(ep),
+            "stage": str(state.get("stage") or ""),
+            "gates": gates,
+            "nodes": nodes,
+            "shots": total,
+            "updatedAt": str(state.get("updated_at") or ""),
+        }
+
+    def apply_card(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """卡片点完做两件事：把闸门状态写进 ``state.json``，再给编导回一句话。
+
+        后端**不复核硬条件**——闸门是编导的自检清单，人点了就算过。这是 2027-01-02
+        定下来的口径，别在这儿加校验。
+        """
+        dir_text = str(payload.get("dir") or "").strip()
+        gate = str(payload.get("gate") or "").strip().upper()
+        action = str(payload.get("action") or "pass").strip()
+        reason = str(payload.get("reason") or "").strip()
+        if not dir_text:
+            raise StudioError("卡片要带这一集的目录")
+        ep = Path(dir_text)
+        if not ep.is_dir():
+            raise StudioError(f"找不到这一集：{dir_text}")
+        if gate not in ("G0", "G1", "G2", "G3"):
+            raise StudioError(f"不认识的闸门：{gate}")
+        if action not in ("pass", "reject"):
+            raise StudioError(f"不认识的动作：{action}")
+
+        path = ep / "state.json"
+        state = _read_json(path, {}) or {}
+        if not isinstance(state, dict):
+            state = {}
+        gates = state.get("gates")
+        if not isinstance(gates, dict):
+            gates = {}
+        stamp = _now()
+        if action == "pass":
+            gates[gate] = {"by": "human", "at": stamp}
+        else:
+            gates[gate] = {"by": "human", "at": stamp, "rejected": True, "reason": reason}
+        state["gates"] = gates
+        state["updated_at"] = stamp
+        _write_json(path, state)
+
+        proj = _read_json(ep.parent / "project.json", {}) or {}
+        bot_id = str(proj.get("bot_id") or "") if isinstance(proj, dict) else ""
+        notified = False
+        if bot_id and self.chat is not None:
+            text = f"〔闸门〕{'通过' if action == 'pass' else '打回'} {gate}"
+            if reason:
+                text += f"：{reason}"
+            text += f"。这一集的目录：{ep}"
+            try:
+                notified = self._say(bot_id, text)
+            except StudioError:
+                notified = False
+        return {"ok": True, "gate": gate, "action": action, "gates": gates,
+                "notified": notified, "dir": str(ep)}
+
     def rework(self, shot_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         episode_id = str(payload.get("episodeId") or "")
         if not episode_id:
@@ -1344,6 +1488,22 @@ def attach_studio_routes(app: Any, *, studio: StudioStore) -> None:
     def studio_board(episode_id: str) -> Any:
         try:
             return {"ok": True, **studio.board(episode_id)}
+        except (StudioError, ValueError, OSError) as exc:
+            return _fail(exc)
+
+    @app.get("/ai/studio/scan", name="studio.scan")
+    def studio_scan(botId: str = "") -> Any:
+        """浮层用：扫盘列出剧与每集节点。只看文件，不查库。"""
+        try:
+            return studio.scan(botId)
+        except (StudioError, ValueError, OSError) as exc:
+            return _fail(exc)
+
+    @app.post("/ai/studio/card", name="studio.card")
+    def studio_card(payload: dict[str, Any]) -> Any:
+        """确认卡片点完的落点：写 state.json 的闸门，再叫一次编导。"""
+        try:
+            return studio.apply_card(payload)
         except (StudioError, ValueError, OSError) as exc:
             return _fail(exc)
 

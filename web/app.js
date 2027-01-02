@@ -887,12 +887,17 @@ async function enterConversation() {
 async function selectBot(botId) {
   state.currentId = botId;
   if (typeof notifyRead === "function") notifyRead("bot", botId);
+  // 换了 Bot 就换一批剧：浮层立刻重扫，别等轮询。
+  if (window.MBNode) window.MBNode.refresh();
   await enterConversation();
 }
 
 function currentBot() {
   return state.bots.find((b) => b.id === state.currentId) || null;
 }
+
+// 给外挂脚本（节点浮层 overlay.js）读当前 Bot 用，不反向依赖它们。
+window.MBView = { botId: () => state.currentId || "", currentBot };
 
 function menuBot() {
   return state.bots.find((b) => b.id === state.menuBotId) || null;
@@ -2088,6 +2093,8 @@ function addMessage(role, text, atts, who, synthetic) {
 
   $("#messages").append(wrap);
   scrollBottom();
+  // 历史里的 〔卡片〕 立刻渲染成块；流式那条正文还没写完，等 done 再挂（见 handleEvent）。
+  if (textEl && window.MBNode) window.MBNode.mountCards(textEl, text || "");
   updateJumpLatest();
   return textEl;
 }
@@ -2867,6 +2874,11 @@ function handleEvent(ev) {
       hideStatus();
       if (liveBubble && !(liveBubble._raw || "").trim() && ev.text) {
         setMd(liveBubble, ev.text);
+      }
+      if (liveBubble && window.MBNode) {
+        // 编导在正文里弹的 〔卡片〕 要等这一轮写完才拼得全：流式铺字时先不挂。
+        window.MBNode.mountCards(liveBubble, liveBubble._raw || ev.text || "");
+        window.MBNode.refresh();
       }
       if (liveBubble) workFinish(workOf(liveBubble), ev.elapsedMs);
       liveBubble = null;
