@@ -103,6 +103,7 @@ def _call(
     # 谁在调：后端按这个把 worker 列表收成「你自己的」。
     request.add_header("X-Worker-Bot", caller_bot())
     request.add_header("X-Worker-Depth", str(depth()))
+    request.add_header("X-Worker-Chat", caller_chat())
     request.add_header("Content-Type", "application/json")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -464,6 +465,72 @@ def _do_ask(ns: argparse.Namespace) -> str:
     return json.dumps(result, ensure_ascii=False)[:2000]
 
 
+# 确认卡片的等待，跟 ask 完全对齐（默认 600、上限 1800）。数值在这边只能写一遍
+# 字面量：这个文件是被 runpy 当独立脚本跑的，导不进 core.approvals。改动时跟
+# core/approvals.py 的 DEFAULT_WAIT / MAX_WAIT 一起改。
+_CONFIRM_WAIT = 600
+_CONFIRM_WAIT_MAX = 1800
+
+
+def _parse_action(raw: str) -> dict[str, Any]:
+    """``id:标签[:reason]`` → 动作对象。给了 reason 就是要人填理由。"""
+    parts = str(raw or "").split(":")
+    aid = parts[0].strip() if parts else ""
+    if not aid:
+        raise ToolError(f"--action 要写成 id:标签[:reason]，这条是空的")
+    item: dict[str, Any] = {"id": aid, "label": (parts[1].strip() if len(parts) > 1 else "") or aid}
+    if len(parts) > 2 and parts[2].strip().lower() in ("reason", "1", "true", "yes"):
+        item["require_reason"] = True
+    return item
+
+
+def _do_confirm(ns: argparse.Namespace) -> str:
+    title = " ".join(str(ns.title or "").split())
+    if not title:
+        raise ToolError('要说清让人确认什么：--title "锁剧本"')
+    actions = [_parse_action(a) for a in (ns.action or [])]
+    payload: dict[str, Any] = {}
+    if ns.payload:
+        try:
+            payload = json.loads(ns.payload)
+        except ValueError as exc:
+            raise ToolError(f"--payload 要是合法 JSON：{exc}") from exc
+        if not isinstance(payload, dict):
+            raise ToolError("--payload 要是 JSON 对象，例如 '{\"dir\":\"D:\\\\片子\\\\ep01\"}'")
+    wait = int(ns.wait if ns.wait is not None else _CONFIRM_WAIT)
+    wait = max(0, min(wait, _CONFIRM_WAIT_MAX))
+    body: dict[str, Any] = {
+        "title": title,
+        "detail": str(ns.detail or ""),
+        "actions": actions,
+        "payload": payload,
+        "hook": str(ns.hook or ""),
+        "wait": wait,
+    }
+    # 后端那头原地等人，HTTP 超时必须比它大，否则客户端先断（跟 ask 一个道理）。
+    result = _call("POST", "/ai/approvals", body, timeout=wait + 30)
+    card = (result or {}).get("card") if isinstance(result, dict) else None
+    if not isinstance(card, dict):
+        return json.dumps(result, ensure_ascii=False)[:2000]
+    card_id = str(card.get("id") or "")
+    if str(card.get("state")) == "decided":
+        label = card.get("action") or ""
+        for a in card.get("actions") or []:
+            if str(a.get("id")) == str(card.get("action")):
+                label = a.get("label") or label
+                break
+        text = f"确认结果：{label}"
+        if card.get("reason"):
+            text += f" · 理由：{card['reason']}"
+        return text
+    if wait <= 0:
+        return f"卡片已发出：{card_id}（人点完会起你下一轮）"
+    return (
+        f"卡片 {card_id} 已发出，等了 {wait} 秒还没人点。这一轮先收工，"
+        "人点完会起你下一轮 —— 不要自己往下走，也不要重复发卡。"
+    )
+
+
 # ---------- 定义表：唯一的真相 ----------
 
 def _do_conn(ns: argparse.Namespace) -> str:
@@ -803,6 +870,27 @@ SPECS: list[dict[str, Any]] = [
             ("--timeout", {"type": int, "help": "最多等多少秒，默认 600，上限 1800"}),
         ],
         "run": _do_ask,
+    },
+    {
+        "name": "confirm",
+        "scope": "bot",
+        "usage": 'confirm --title "<要人确认什么>" [--detail "<多行说明>"] '
+                 '[--action "pass:通过"] [--action "reject:打回:reason"] '
+                 '[--payload \'{"dir":"…"}\'] [--hook studio] [--wait 600]',
+        "summary": "弹一张确认卡给主人并原地等人点：点完把结果给你；等不到就收工，"
+                   "人点完会起你下一轮。凡是要人点头才能往下走的（闸门、发邮件、删东西、花钱）都用它，"
+                   "别自己编话说「请回复通过」",
+        "args": [
+            ("--title", {"help": "这件事要人确认什么，一句话"}),
+            ("--detail", {"help": "补充说明，可多行"}),
+            ("--action", {"action": "append",
+                          "help": "可选动作，格式 id:标签[:reason]；给了 reason 就要求人填理由。"
+                                  "不给则默认 通过 / 打回（打回要理由）"}),
+            ("--payload", {"help": "任意 JSON 对象，原样存下，人点完原样回给你（放目录、编号这类上下文）"}),
+            ("--hook", {"help": "接入方声明的 hook 名（例如 studio）；不给就只回执不写业务状态"}),
+            ("--wait", {"type": int, "help": "最多等多少秒，默认 600、上限 1800；传 0 表示发完就走"}),
+        ],
+        "run": _do_confirm,
     },
     {
         "name": "list",

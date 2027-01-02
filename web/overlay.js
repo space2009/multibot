@@ -6,8 +6,8 @@
      字色分三层——当前那格最重、已完成中等、未开始最淡，不用任何彩色。格与格之间是 CSS 画的短横。
    - 点节点往上弹窗（不是进二级）：文字显示内容、图片显示缩略图、视频直接能播，
      都走 GET /ai/studio/file（图片/视频靠 ?t= 带票，视频带 Range 能拖）。
-   - 卡片：编导在正文里写 〔卡片〕{...}，渲染成带「通过 / 打回」的块，
-     点完 POST /ai/studio/card，后端写 epNN\state.json 的 gates 再叫一次编导。 */
+   - 确认卡片不在这儿：标题下方的待点项走系统级通道（后端 core/approvals.py +
+     web/approval.js），任何 Bot 都能弹，短剧只是接入方之一。 */
 
 (function () {
   const API = "/ai/studio";
@@ -368,85 +368,6 @@
     } catch (_e) { /* 定位失败不打扰对话 */ }
   }
 
-  // ---------------------------------------------------------------- 确认卡片
-
-  function mountCards(root, raw) {
-    if (!root || !raw || String(raw).indexOf("〔卡片〕") < 0) return;
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
-    const texts = [];
-    while (walker.nextNode()) texts.push(walker.currentNode);
-    for (const t of texts) {
-      const m = /〔卡片〕\s*(\{[\s\S]{0,900}?\})/.exec(t.nodeValue || "");
-      if (!m) continue;
-      let meta = null;
-      try { meta = JSON.parse(m[1]); } catch (_e) { continue; }
-      const before = (t.nodeValue || "").slice(0, m.index);
-      const after = (t.nodeValue || "").slice(m.index + m[0].length);
-      const frag = document.createDocumentFragment();
-      if (before.trim()) frag.append(document.createTextNode(before));
-      frag.append(buildCard(meta));
-      if (after.trim()) frag.append(document.createTextNode(after));
-      t.parentNode.replaceChild(frag, t);
-    }
-  }
-
-  function buildCard(meta) {
-    const gate = String(meta.gate || "").toUpperCase();
-    const dir = String(meta.dir || (state.ep && state.ep.dir) || "");
-    const box = el("div", "gate-card");
-    const head = el("div", "gc-head");
-    head.innerHTML = `<b>闸门 ${esc(gate)} · ${esc(meta.title || "请确认")}</b><span>点完写进 state.json，编导会收到回执</span>`;
-    box.append(head);
-    if (meta.detail) {
-      const d = el("div", "gc-detail", "");
-      d.textContent = String(meta.detail);
-      box.append(d);
-    }
-    if (dir) box.append(el("div", "gc-dir", dir));
-
-    const acts = el("div", "gc-acts");
-    const pass = el("button", "", "通过");
-    pass.type = "button";
-    pass.dataset.act = "pass";
-    const reject = el("button", "", "打回");
-    reject.type = "button";
-    reject.dataset.act = "reject";
-    acts.append(pass, reject);
-    box.append(acts);
-
-    async function send(action) {
-      if (!dir) { box.append(note("这张卡没带目录，没法回写")); return; }
-      if (!gate) { box.append(note("这张卡没带闸门号，没法回写")); return; }
-      let reason = "";
-      if (action === "reject") {
-        reason = (window.prompt("打回理由（会一起给编导）：", "") || "").trim();
-        if (!reason) return;
-      }
-      pass.disabled = true;
-      reject.disabled = true;
-      try {
-        await req(`${API}/card`, {
-          method: "POST",
-          body: JSON.stringify({ dir, gate, action, reason }),
-        });
-        box.classList.add(action === "pass" ? "passed" : "rejected");
-        acts.remove();
-        box.append(note(action === "pass" ? "已通过，编导已收到。" : "已打回：" + reason));
-        refresh();
-      } catch (err) {
-        pass.disabled = false;
-        reject.disabled = false;
-        box.append(note("回写失败：" + (err && err.message ? err.message : err)));
-      }
-    }
-
-    pass.onclick = () => send("pass");
-    reject.onclick = () => send("reject");
-    return box;
-  }
-
-  function note(text) { return el("div", "gc-detail", text); }
-
   // ---------------------------------------------------------------- 起
 
   // 输入框会长高（多行/附件），那条要一直贴着它的上沿：量实际高度写进变量。
@@ -479,7 +400,7 @@
     refresh();
   }
 
-  window.MBNode = { refresh, mountCards };
+  window.MBNode = { refresh };
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", start);
   } else {

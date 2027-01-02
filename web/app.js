@@ -887,8 +887,9 @@ async function enterConversation() {
 async function selectBot(botId) {
   state.currentId = botId;
   if (typeof notifyRead === "function") notifyRead("bot", botId);
-  // 换了 Bot 就换一批剧：浮层立刻重扫，别等轮询。
+  // 换了 Bot 就换一批剧、换一批待点项：浮层立刻重扫，别等轮询。
   if (window.MBNode) window.MBNode.refresh();
+  if (window.MBApproval) window.MBApproval.refresh();
   await enterConversation();
 }
 
@@ -2093,8 +2094,6 @@ function addMessage(role, text, atts, who, synthetic) {
 
   $("#messages").append(wrap);
   scrollBottom();
-  // 历史里的 〔卡片〕 立刻渲染成块；流式那条正文还没写完，等 done 再挂（见 handleEvent）。
-  if (textEl && window.MBNode) window.MBNode.mountCards(textEl, text || "");
   updateJumpLatest();
   return textEl;
 }
@@ -2136,6 +2135,9 @@ async function loadHistory() {
   } catch (err) {
     if (state.currentId !== botId) return;
     $("#messages").innerHTML = `<div class="err">读取会话失败：${err.message}</div>`;
+  } finally {
+    // 历史重画会把对话末尾的卡片栈一并清掉：重画完立刻补回来
+    if (window.MBApproval) window.MBApproval.refresh();
   }
 }
 
@@ -2875,11 +2877,9 @@ function handleEvent(ev) {
       if (liveBubble && !(liveBubble._raw || "").trim() && ev.text) {
         setMd(liveBubble, ev.text);
       }
-      if (liveBubble && window.MBNode) {
-        // 编导在正文里弹的 〔卡片〕 要等这一轮写完才拼得全：流式铺字时先不挂。
-        window.MBNode.mountCards(liveBubble, liveBubble._raw || ev.text || "");
-        window.MBNode.refresh();
-      }
+      if (liveBubble && window.MBNode) window.MBNode.refresh();
+      // 这一轮可能弹了确认卡：待点项在对话末尾，跑完立刻拉一次，不用等轮询
+      if (window.MBApproval) window.MBApproval.refresh();
       if (liveBubble) workFinish(workOf(liveBubble), ev.elapsedMs);
       liveBubble = null;
       runOf(convKey()).running = false;

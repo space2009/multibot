@@ -54,6 +54,7 @@ from core.winquiet import install as install_winquiet  # noqa: E402
 install_winquiet()
 
 from core.auth import AuthService, attach_auth_routes, install_auth_gate  # noqa: E402
+from core.approvals import ApprovalStore, attach_approval_routes  # noqa: E402
 from core.agent_chat import (  # noqa: E402
     FIRST_RUN_KICKOFF,
     AgentChatService,
@@ -370,6 +371,13 @@ def build_app() -> FastAPI:
                          seed_root=ROOT / "docs")
     attach_studio_routes(app, studio=studio)
     app.state.studio = studio
+
+    # 人工确认：系统级通道，任何 Bot 都能弹一张等人点。业务副作用靠 hook 挂进来 ——
+    # 短剧只是第一个接入方（studio 把闸门写进 state.json），通用层不认识剧本。
+    approvals = ApprovalStore(state, chat=chat, bots=bot_store)
+    approvals.register_hook("studio", studio.apply_gate)
+    attach_approval_routes(app, store=approvals)
+    app.state.approvals = approvals
 
     # 账号底座：登录 / 会话 / 验签都归它，云端地址不出后端。
     # state 目录放本机 device-id 和离线宽限账本（auth-cache.json）。

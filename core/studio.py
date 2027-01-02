@@ -1040,16 +1040,23 @@ class StudioStore:
         except OSError as exc:
             raise StudioError(f"读不了：{exc}") from exc
 
-    def apply_card(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """卡片点完做两件事：把闸门状态写进 ``state.json``，再给编导回一句话。
+    def apply_gate(self, card: Mapping[str, Any]) -> dict[str, Any]:
+        """确认卡片的 studio 侧副作用：把闸门状态写进 ``state.json``。
+
+        注册在 ``core/approvals.py`` 的 hook 表里（名字 ``studio``）。通用层只管
+        「谁点了哪个动作」，写业务状态是接入方自己的事；回执也由通用层统一发，
+        这里不再叫编导 —— 叫醒的动作只有一份，别长两个。
 
         后端**不复核硬条件**——闸门是编导的自检清单，人点了就算过。这是 2027-01-02
         定下来的口径，别在这儿加校验。
         """
+        payload = card.get("payload") or {}
+        if not isinstance(payload, Mapping):
+            raise StudioError("卡片的 payload 不是对象，认不出是哪一集")
         dir_text = str(payload.get("dir") or "").strip()
         gate = str(payload.get("gate") or "").strip().upper()
-        action = str(payload.get("action") or "pass").strip()
-        reason = str(payload.get("reason") or "").strip()
+        action = str(card.get("action") or "pass").strip()
+        reason = str(card.get("reason") or "").strip()
         if not dir_text:
             raise StudioError("卡片要带这一集的目录")
         ep = Path(dir_text)
@@ -1075,21 +1082,7 @@ class StudioStore:
         state["gates"] = gates
         state["updated_at"] = stamp
         _write_json(path, state)
-
-        proj = _read_json(ep.parent / "project.json", {}) or {}
-        bot_id = str(proj.get("bot_id") or "") if isinstance(proj, dict) else ""
-        notified = False
-        if bot_id and self.chat is not None:
-            text = f"〔闸门〕{'通过' if action == 'pass' else '打回'} {gate}"
-            if reason:
-                text += f"：{reason}"
-            text += f"。这一集的目录：{ep}"
-            try:
-                notified = self._say(bot_id, text)
-            except StudioError:
-                notified = False
-        return {"ok": True, "gate": gate, "action": action, "gates": gates,
-                "notified": notified, "dir": str(ep)}
+        return {"gate": gate, "action": action, "dir": str(ep)}
 
     def rework(self, shot_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         episode_id = str(payload.get("episodeId") or "")
@@ -1627,14 +1620,6 @@ def attach_studio_routes(app: Any, *, studio: StudioStore) -> None:
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
         headers["Content-Length"] = str(length)
         return StreamingResponse(body(), status_code=206, media_type=mtype, headers=headers)
-
-    @app.post("/ai/studio/card", name="studio.card")
-    def studio_card(payload: dict[str, Any]) -> Any:
-        """确认卡片点完的落点：写 state.json 的闸门，再叫一次编导。"""
-        try:
-            return studio.apply_card(payload)
-        except (StudioError, ValueError, OSError) as exc:
-            return _fail(exc)
 
     @app.post(STUDIO_REWORK, name="studio.rework")
     def studio_rework(shot_id: str, payload: dict[str, Any]) -> Any:

@@ -279,35 +279,86 @@
   box-shadow: 0 18px 48px rgba(0, 0, 0, .35);
 }
 
-/* ---- 对话里的确认卡片（编导弹的闸门）。卡片是消息，不是浮层 ---- */
-.gate-card {
-  margin: 8px 0 2px;
+/* ---- 对话末尾的人工确认卡片：任何 Bot 都能弹，这里只认字段不认业务 ----
+   待点：左边一道实心竖线，动作按钮一实一虚；已点：竖线退成浅线，卡退成只读快照。
+   状态只靠深浅，不用彩色。 ---- */
+.approval-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+}
+.approval-stack[hidden] { display: none; }
+
+.ap-card {
   border: 1px solid var(--line-2, rgba(28, 26, 22, .13));
-  border-left: 3px solid var(--warn, #8A6A3B);
-  border-radius: 9px;
-  padding: 10px 12px;
+  border-left: 3px solid var(--ink, #1C1B18);
+  border-radius: 10px;
+  padding: 11px 13px;
   background: var(--surface, #FBFAF8);
   display: flex;
   flex-direction: column;
   gap: 7px;
+  max-width: 640px;
 }
-.gate-card.passed { border-left-color: var(--ok, #4F7A5E); }
-.gate-card.rejected { border-left-color: var(--danger, #FF3B30); }
-.gate-card .gc-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
-.gate-card .gc-head b { font-size: 12.5px; }
-.gate-card .gc-head span { font-size: 11px; color: var(--ink-3, #8C8880); }
-.gate-card .gc-detail { font-size: 12px; color: var(--ink-2, #5F5C55); white-space: pre-wrap; }
-.gate-card .gc-dir { font-size: 10.5px; color: var(--ink-3, #8C8880); word-break: break-all; }
-.gate-card .gc-acts { display: flex; gap: 8px; }
-.gate-card .gc-acts button {
+.ap-card.done {
+  border-left-color: var(--line-2, rgba(28, 26, 22, .13));
+  background: transparent;
+}
+.ap-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.ap-title { font-size: 12.5px; color: var(--ink, #1C1B18); }
+.ap-card.done .ap-title { color: var(--ink-2, #5F5C55); font-weight: 500; }
+.ap-detail {
+  font-size: 12px;
+  color: var(--ink-2, #5F5C55);
+  white-space: pre-wrap;
+  line-height: 1.6;
+}
+.ap-card.done .ap-detail { color: var(--ink-3, #8C8880); }
+.ap-meta { font-size: 10.5px; color: var(--ink-3, #8C8880); word-break: break-all; }
+
+.ap-acts { display: flex; gap: 8px; justify-content: flex-end; }
+.ap-btn {
   border: 1px solid var(--line-2, rgba(28, 26, 22, .13));
   background: var(--raised, #fff);
-  color: var(--ink, #1C1B18);
+  color: var(--ink-2, #5F5C55);
   border-radius: 7px;
-  padding: 4px 12px;
+  padding: 4px 13px;
   font-size: 12px;
+  font-family: inherit;
   cursor: pointer;
+  transition: color .15s ease, border-color .15s ease, opacity .15s ease;
 }
-.gate-card .gc-acts button[data-act="pass"] { border-color: var(--ok, #4F7A5E); color: var(--ok, #4F7A5E); }
-.gate-card .gc-acts button[data-act="reject"]:hover { border-color: var(--danger, #FF3B30); color: var(--danger, #FF3B30); }
-.gate-card .gc-acts button:disabled { opacity: .5; cursor: default; }
+.ap-btn:hover { color: var(--ink, #1C1B18); }
+.ap-btn.primary {
+  background: var(--ink, #1C1B18);
+  border-color: var(--ink, #1C1B18);
+  color: #fff;
+}
+.ap-btn.primary:hover { opacity: .86; color: #fff; }
+.ap-btn:disabled { opacity: .45; cursor: default; }
+
+.ap-reason { display: flex; gap: 8px; align-items: flex-start; }
+.ap-reason textarea {
+  flex: 1;
+  min-height: 30px;
+  resize: vertical;
+  border: 1px solid var(--line-2, rgba(28, 26, 22, .13));
+  border-radius: 7px;
+  background: var(--raised, #fff);
+  color: var(--ink, #1C1B18);
+  font: inherit;
+  font-size: 12px;
+  padding: 5px 8px;
+  outline: none;
+}
+.ap-reason textarea:focus { border-color: var(--ink-3, #8C8880); }
+
+.ap-done {
+  font-size: 11.5px;
+  color: var(--ink-3, #8C8880);
+  padding-left: 9px;
+  border-left: 2px solid var(--line-2, rgba(28, 26, 22, .13));
+}
+.ap-hint { font-size: 11px; color: var(--ink-3, #8C8880); }
+.ap-err { font-size: 11px; color: var(--warn, #8A6A3B); }
