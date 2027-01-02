@@ -26,7 +26,7 @@
 
 三道闸门（人点，Bot 只能产 draft / review）：
 
-- G1 锁稿：分镜与台词定死，``script.json`` 记 ``locked_at``；
+- G1 锁脚本：分镜与台词定死，``script.json`` 记 ``locked_at``；
 - G2 定妆：锁 ``cast.json`` 的 image / voice_ref 路径 + sha256（**不含首帧**，
   首帧在 G2 之后才出，第一批 3 镜由人过一眼放行）；
 - G3 过审：写 ``review`` 流水、置 ``approved``，并把这一集收进资产账。
@@ -91,7 +91,7 @@ STAGE_BRIEF: dict[str, str] = {
     "script": (
         "本阶段只写作业单：出 script.json，visual 只填八个格"
         "（size / camera / blocking / beats / emotion / env / type / refs），"
-        "并停下等主人过「锁稿」。"
+        "并停下等主人过「锁脚本」。"
     ),
     "casting": (
         "本阶段派给角色工位：每角色出 3–4 张定妆候选挑 1 + 一条音色样音，"
@@ -243,26 +243,31 @@ class StudioStore:
             raise StudioError(f"没有这一集：{episode_id}")
         return dict(row)
 
-    def _resolve_product(self, brand: str, product: str) -> tuple[str, str, str, str]:
-        """品牌/产品都走资产库那张账：没有就建，有就复用（号由后端发，人不编号）。"""
-        bname = str(brand or "").strip()
-        pname = str(product or "").strip()
-        if not bname or not pname:
-            raise StudioError("品牌和产品都要填")
-        brands = self.assets.brands().get("brands") or []
-        row = next((b for b in brands if str(b.get("name")) == bname), None)
-        if row is None:
-            row = self.assets.create_brand(bname)
-        brand_id = str(row.get("brand_id") or row.get("id") or "")
-        products = self.assets.products().get("products") or []
+    def _product_by_id(self, product_id: str) -> tuple[str, str, str, str]:
+        """产品只从资产库里选：不新建，也不靠名字反推目录。
+
+        为什么断掉手打：手打一个和磁盘目录差一个字的名字，资产库会新建一个空产品号、
+        再建一套空目录，编导拿着这个空目录只看到零张图，产品样子全靠编。
+        """
+        pid = str(product_id or "").strip()
+        if not pid:
+            raise StudioError("先选一个产品：产品来自资产库，不在这里新建")
+        rows = self.assets.products().get("rows") or []
         hit = next(
-            (p for p in products
-             if str(p.get("name")) == pname and str(p.get("brand_id")) == brand_id),
+            (r for r in rows if str(r.get("product_id")) == pid and r.get("registered")),
             None,
         )
         if hit is None:
-            hit = self.assets.create_product(brand=bname, name=pname)
-        return brand_id, bname, str(hit.get("product_id") or hit.get("id") or ""), pname
+            raise StudioError(f"资产库里没有这个产品：{pid}")
+        brand_name = str(hit.get("brand_name") or "").strip()
+        product_name = str(hit.get("name") or "").strip()
+        if not brand_name or not product_name:
+            raise StudioError("这个产品缺品牌或名字，先回资产库补齐")
+        return str(hit.get("brand_id") or ""), brand_name, pid, product_name
+
+    def product_dir_of(self, brand_name: str, product_name: str) -> Path:
+        """产品资产目录（里面是包装图、动作参考）。派单要把这个绝对路径给编导。"""
+        return self.assets.product_dir(brand_name, product_name)
 
     def _crew_director(self, crew_id: str) -> dict[str, Any]:
         """从小组里找编导。编导是"唯一对外的人"，所以派单只发给它。"""
@@ -296,8 +301,9 @@ class StudioStore:
         name = str(payload.get("name") or "").strip()
         if not name:
             raise StudioError("剧名必填")
-        brand_id, brand_name, product_id, product_name = self._resolve_product(
-            str(payload.get("brand") or ""), str(payload.get("product") or "")
+        crew_id, director_bot = self._crew_required(str(payload.get("crewId") or ""))
+        brand_id, brand_name, product_id, product_name = self._product_by_id(
+            str(payload.get("productId") or "")
         )
         recipe_id = str(payload.get("recipeId") or DEFAULT_RECIPE)
         recipe = self.ensure_recipe(recipe_id)
@@ -811,6 +817,15 @@ class StudioStore:
             f"角色卡：{ep_dir.parent / 'cast.json'}",
             f"配方：{self.recipe_path(recipe_id)}",
         ]
+        brand_name = str((project or {}).get("brand") or "").strip()
+        product_name = str((project or {}).get("product") or "").strip()
+        if brand_name and product_name:
+            # 产品样子只有这一处来源：编导每轮都是新进程，路径必须写进正文。
+            lines += [
+                "",
+                f"产品：{brand_name} · {product_name}",
+                f"产品资产：{self.product_dir_of(brand_name, product_name)}",
+            ]
         synopsis = str((project or {}).get("synopsis") or "").strip()
         if synopsis:
             lines += ["", f"本剧剧情概要：{synopsis}"]

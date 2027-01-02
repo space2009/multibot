@@ -652,12 +652,12 @@
       key === "G0"
         ? "锁剧本：之后编导才按这份剧本拆分镜。剧本要改，回来点「改字」再重锁一遍。"
         : key === "G1"
-        ? "锁稿后分镜与台词不再改（要改就回编导重出作业单）。"
+        ? "锁脚本后分镜与台词不再改（要改就回编导重出作业单）。"
         : key === "G2"
           ? "定妆定稿：把 cast.json 里的定妆图与音色按当前文件指纹锁死。换脸换声要重新过这一关。"
           : "过审入库：把这一集写进资产账并置 approved。";
     const ok = await askConfirm({
-      title: key === "G0" ? "确认锁剧本" : key === "G1" ? "确认锁稿" : key === "G2" ? "确认定妆定稿" : "确认过审入库",
+      title: key === "G0" ? "确认锁剧本" : key === "G1" ? "确认锁脚本" : key === "G2" ? "确认定妆定稿" : "确认过审入库",
       text: gateText,
       okLabel: "确认通过",
       danger: false,
@@ -750,6 +750,21 @@
     }));
   }
 
+  async function productOptions() {
+    // 产品只从资产库里选：手打一个差一个字的名字会建出空目录，编导拿着看零张图。
+    let rows = [];
+    try {
+      const data = await req("/ai/assets/products");
+      rows = (data.rows || []).filter((r) => r.registered && r.dir);
+    } catch (_) {
+      rows = [];
+    }
+    return rows.map((r) => ({
+      value: r.product_id,
+      label: (r.brand_name ? r.brand_name + " · " : "") + r.name,
+    }));
+  }
+
   async function newProjectDialog() {
     const crews = await crewOptions();
     if (!crews.length) {
@@ -757,14 +772,21 @@
       hint("先去「小组」建一个 drama7 生产小组，回来再建剧集。", true);
       return;
     }
+    const products = await productOptions();
+    if (!products.length) {
+      hint("资产库里还没有产品：先去「资产」建一个产品、把包装图放进去，回来再建剧集。", true);
+      return;
+    }
     dialog("新建剧集", [
       { name: "name", label: "剧名", placeholder: "例如：深夜茶馆" },
-      { name: "brand", label: "品牌", placeholder: "选库里已有的品牌名，没有就新建" },
-      { name: "product", label: "产品", placeholder: "产品名" },
+      {
+        name: "productId", label: "产品（来自资产库）", type: "select", value: products[0].value,
+        options: products,
+      },
       {
         name: "synopsis", label: "剧情概要（怎么讲这个故事）", type: "textarea",
         placeholder: "一句话到一段话都行。例如：白月光装委屈泼我一身，我用这支祛斑霜当场拆穿她。",
-        note: "只填这一栏就够开工：其余都有默认值（9:16、单集、60 秒、写实）。钩子不用你写，编导会交 3 句让你挑。剧集必须挂在一个有编导的小组上：派单、返工、首帧放行都发给那个编导。",
+        note: "只填这一栏就够开工：其余都有默认值（9:16、单集、60 秒、写实）。钩子不用你写，编导会交 3 句让你挑。产品只能从资产库选，编导拿着那个目录自己进去看包装图。剧集必须挂在一个有编导的小组上：派单、返工、首帧放行都发给那个编导。",
       },
       { name: "aspect", label: "画幅", type: "select", value: "9:16", options: [
         { value: "9:16", label: "9:16 竖屏" }, { value: "16:9", label: "16:9 横屏" }, { value: "1:1", label: "1:1 方图" },
@@ -778,6 +800,10 @@
     ], async (form) => {
       if (!form.crewId) {
         hint("得选一个承接小组，不选就建不了。", true);
+        return;
+      }
+      if (!form.productId) {
+        hint("得选一个产品，不选就建不了。", true);
         return;
       }
       try {

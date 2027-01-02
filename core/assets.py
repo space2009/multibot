@@ -423,7 +423,7 @@ create table if not exists drama_episode (
     target_duration_s integer,
     script_path     text,
     final_asset_id  text,
-    locked_at       text,                            -- G1 锁稿时间
+    locked_at       text,                            -- G1 锁脚本时间
     created_at      text,
     updated_at      text
 );
